@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -63,6 +64,19 @@ PUBLIC_COMMANDS = (
     "validate",
 )
 INTERNAL_COMMANDS = ("_job",)
+# Closed set of work item phases (schemas/defs.json `phase`, docs/interface.md Work item).
+PHASES = (
+    "pending",
+    "applying",
+    "starting",
+    "working",
+    "in_review",
+    "merged",
+    "stopped",
+    "failed",
+)
+# schemas/defs.json `decision_ids` maxItems.
+MAX_DECISION_IDS = 16
 
 
 class UsageError(Exception):
@@ -77,6 +91,10 @@ class _Parser(argparse.ArgumentParser):
     """ArgumentParser that raises instead of printing usage and exiting."""
 
     def error(self, message: str) -> NoReturn:
+        # argparse lists every registered subcommand in "invalid choice"; the internal ones
+        # are registered without help, so keep them out of the text too.
+        for name in INTERNAL_COMMANDS:
+            message = message.replace(f", '{name}'", "").replace(f"'{name}', ", "")
         raise UsageError(message)
 
 
@@ -102,11 +120,13 @@ def _hook(value: str) -> str:
 
 def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
     """Add the global flags. On a subparser (``suppress``) unset flags stay unset, so a value
-    given before the command is not overwritten by the subparser's defaults."""
+    given before the command is not overwritten by the subparser's defaults. The repeatable
+    flags land in ``*_after`` there and `_merge_repeatable` joins them to the earlier values."""
 
     def default(value: Any) -> Any:
         return argparse.SUPPRESS if suppress else value
 
+    suffix = "_after" if suppress else ""
     parser.add_argument(
         "--json", action="store_true", default=default(False), help="emit JSON output"
     )
@@ -126,6 +146,7 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> Non
         action="append",
         metavar="ID",
         default=default(None),
+        dest=f"decision_id{suffix}",
     )
     parser.add_argument(
         "--hook",
@@ -133,8 +154,17 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> Non
         action="append",
         metavar="NAME=CMD",
         default=default(None),
+        dest=f"hook{suffix}",
         help="add a hook for this invocation",
     )
+
+
+def _merge_repeatable(args: argparse.Namespace) -> None:
+    """Join a repeatable flag given before the command with the one given after it."""
+    for name in ("decision_id", "hook"):
+        after = args.__dict__.pop(f"{name}_after", None)
+        if after:
+            setattr(args, name, [*(getattr(args, name) or []), *after])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -144,7 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
     def command(name: str, help_text: str | None = None) -> argparse.ArgumentParser:
-        p = sub.add_parser(name, help=help_text, allow_abbrev=False)
+        # A `help` keyword, even None, adds a --help entry; leave it out to hide a command.
+        if help_text is None:
+            p = sub.add_parser(name, allow_abbrev=False)
+        else:
+            p = sub.add_parser(name, help=help_text, allow_abbrev=False)
         _add_global_flags(p, suppress=True)
         return p
 
@@ -166,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = command("list", "list work items")
     p.add_argument("--board", metavar="B")
-    p.add_argument("--phase", action="append", metavar="P")
+    p.add_argument("--phase", action="append", choices=PHASES, metavar="P")
     p.add_argument("--needs-attention", action="store_true")
     p.add_argument("--label", action="append", metavar="k=v")
     p.add_argument("--pr", metavar="PR")
@@ -208,9 +242,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("validate", "check the configuration and the sibling tools")
     p.add_argument("--probe", action="store_true")
 
-    p = command("_job", "internal")
-    # argparse has no public way to hide a subcommand: drop its help entry (the parser stays).
-    sub._choices_actions.pop()  # pyright: ignore[reportPrivateUsage]
+    # No help text: argparse then lists no entry for it, which hides the internal command.
+    p = command("_job")
     p.add_argument("work_id", metavar="WORK_ID")
 
     return parser
@@ -220,6 +253,8 @@ def _check_combinations(args: argparse.Namespace) -> None:
     """Cross-flag rules that need no other tool or state."""
     if args.quiet and args.verbose:
         raise UsageError("--quiet and --verbose cannot be combined", "invalid_combination")
+    if args.decision_id and len(args.decision_id) > MAX_DECISION_IDS:
+        raise UsageError(f"at most {MAX_DECISION_IDS} --decision-id values are accepted")
     if args.hook and args.command not in HOOK_COMMANDS:
         raise UsageError(f"--hook is not accepted by {args.command}")
     if args.command == "start" and args.auto:
@@ -268,8 +303,8 @@ def _fail(
 ) -> int:
     if as_json:
         text = json.dumps(error_envelope(code, message, reason=reason, details=details))
-        print(text)
         print(text, file=sys.stderr)
+        print(text)
     else:
         suffix = f" ({reason})" if reason else ""
         # TODO(#7): route untrusted text through the output sanitizer.
@@ -295,11 +330,69 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
 }
 
 
-def main(argv: list[str] | None = None) -> int:
-    arguments = list(sys.argv[1:] if argv is None else argv)
+def parse_arguments(arguments: list[str]) -> argparse.Namespace:
+    """Parse and check one invocation; raises `UsageError`."""
+    args = build_parser().parse_args(arguments)
+    _merge_repeatable(args)
+    _check_combinations(args)
+    return args
+
+
+_VALUE_OPTIONS: frozenset[str] | None = None
+
+
+def _value_options() -> frozenset[str]:
+    """Every option string, global or per command, that takes a value."""
+    global _VALUE_OPTIONS
+    if _VALUE_OPTIONS is None:
+        parser = build_parser()
+        parsers = [parser]
+        for action in parser._actions:  # pyright: ignore[reportPrivateUsage]
+            if isinstance(action, argparse._SubParsersAction):  # pyright: ignore
+                parsers.extend(action.choices.values())
+        _VALUE_OPTIONS = frozenset(
+            option
+            for p in parsers
+            for action in p._actions  # pyright: ignore[reportPrivateUsage]
+            if action.nargs != 0 and not isinstance(action, argparse._SubParsersAction)  # pyright: ignore
+            for option in action.option_strings
+        )
+    return _VALUE_OPTIONS
+
+
+def wants_json(arguments: list[str]) -> bool:
+    """Whether ``--json`` was given as a flag: before any ``--`` and not as an option's value.
+
+    Used for usage errors, where no parsed namespace exists."""
+    value_options = _value_options()
+    skip = False
+    for token in arguments:
+        if token == "--":
+            return False
+        if skip:
+            skip = False
+        elif token == "--json":
+            return True
+        elif token in value_options:
+            skip = True
+    return False
+
+
+def _flush_stdout() -> None:
+    """Flush stdout; when it cannot be written (a full disk, a closed pipe) discard the rest so
+    the interpreter's exit flush does not replace the exit code with 120."""
     try:
-        args = build_parser().parse_args(arguments)
-        _check_combinations(args)
+        sys.stdout.flush()
+    except OSError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+
+
+def _run(arguments: list[str]) -> int:
+    try:
+        args = parse_arguments(arguments)
     except UsageError as exc:
         return _fail(
             EXIT_USAGE,
@@ -307,6 +400,16 @@ def main(argv: list[str] | None = None) -> int:
             str(exc),
             reason=exc.reason,
             details=None,
-            as_json="--json" in arguments,
+            as_json=wants_json(arguments),
         )
     return HANDLERS[args.command](args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        code = _run(arguments)
+    except OSError:
+        code = EXIT_INTERNAL
+    _flush_stdout()
+    return code

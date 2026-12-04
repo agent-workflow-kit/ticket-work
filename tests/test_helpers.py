@@ -1,11 +1,13 @@
+import json
 import os
+import subprocess
 from pathlib import Path
 
 import jsonschema
 import pytest
 
 from tests import helpers
-from tests.helpers import assert_golden, validate_against
+from tests.helpers import assert_golden, isolated_env, validate_against
 
 
 def test_every_cli_schema_compiles() -> None:
@@ -58,5 +60,29 @@ def test_golden_update_mode_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert os.environ[helpers.UPDATE_ENV] == "1"
 
 
-def test_path_is_empty_in_tests() -> None:
-    assert os.environ["PATH"] == ""
+def test_path_is_an_absolute_nonexistent_directory() -> None:
+    path = os.environ["PATH"]
+    assert path != "" and ":" not in path
+    assert Path(path).is_absolute() and not Path(path).exists()
+
+
+def test_child_env_has_private_home_and_nonexistent_path(tmp_path: Path) -> None:
+    env = isolated_env(tmp_path)
+    assert Path(env["PATH"]).is_absolute() and not Path(env["PATH"]).exists()
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        assert Path(env[name]).is_relative_to(tmp_path)
+
+
+def test_executable_in_cwd_is_not_launchable(tmp_path: Path) -> None:
+    probe = tmp_path / "probe"
+    probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    probe.chmod(0o755)
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(["probe"], cwd=tmp_path, env=isolated_env(tmp_path), check=False)
+
+
+def test_every_schema_is_a_valid_draft_2020_12_schema() -> None:
+    paths = sorted(helpers.SCHEMAS_DIR.rglob("*.json"))
+    assert paths
+    for path in paths:
+        jsonschema.Draft202012Validator.check_schema(json.loads(path.read_text(encoding="utf-8")))

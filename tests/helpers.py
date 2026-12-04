@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -56,15 +57,32 @@ def assert_golden(name: str, actual: str) -> None:
     assert actual == path.read_text(encoding="utf-8")
 
 
+def isolated_env(root: Path) -> dict[str, str]:
+    """A child environment with nothing inherited: PATH names one absolute nonexistent directory
+    (an empty PATH string means the current directory) and HOME and every XDG directory live
+    under ``root``."""
+    return {
+        "PATH": str(root / "no-such-bin"),
+        "HOME": str(root / "home"),
+        "XDG_CONFIG_HOME": str(root / "xdg-config"),
+        "XDG_STATE_HOME": str(root / "xdg-state"),
+        "XDG_DATA_HOME": str(root / "xdg-data"),
+        "XDG_CACHE_HOME": str(root / "xdg-cache"),
+    }
+
+
 def run_cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
-    """Run ``python -m ticket_work`` in a child with an empty PATH and no inherited environment."""
-    env = {"PATH": "", "HOME": str(ROOT), "XDG_CONFIG_HOME": str(ROOT)}
-    return subprocess.run(
-        [sys.executable, "-m", "ticket_work", *args],
-        input=stdin,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-        check=False,
-    )
+    """Run ``python -m ticket_work`` in a child with an isolated, nonexistent-dir PATH and a
+    private HOME and XDG tree (a fresh temporary directory per call)."""
+    with tempfile.TemporaryDirectory(prefix="ticket-work-test-") as tmp:
+        root = Path(tmp)
+        return subprocess.run(
+            [sys.executable, "-m", "ticket_work", *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            env=isolated_env(root),
+            cwd=root,
+            timeout=60,
+            check=False,
+        )

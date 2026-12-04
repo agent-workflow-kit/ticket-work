@@ -43,7 +43,7 @@ pythonVersion = "3.12"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["live: needs real models/hosts/credentials; never run in CI"]
-addopts = "-m 'not live'"
+addopts = "--strict-markers -m 'not live'"
 
 [tool.semantic_release]
 version_toml = ["pyproject.toml:project.version"]

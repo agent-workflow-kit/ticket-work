@@ -1,11 +1,17 @@
+import argparse
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import tomllib
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
-from tests.helpers import ROOT, assert_golden, run_cli, validate_against
-from ticket_work.cli import main
+from tests.helpers import ROOT, assert_golden, isolated_env, run_cli, validate_against
+from ticket_work.cli import UsageError, build_parser, main, parse_arguments
 
 # One valid invocation per documented command form (docs/interface.md, Commands).
 VALID_INVOCATIONS: list[list[str]] = [
@@ -195,10 +201,20 @@ def test_not_implemented_without_json_names_the_command(
     assert "not_implemented" in captured.err and "show" in captured.err
 
 
-@pytest.mark.parametrize("hostile", ["--json", "\x00", "é☃", "A" * 100_000, "$(true)", "; true"])
+@pytest.mark.parametrize("hostile", ["\x00", "é☃", "A" * 100_000, "$(true)", "; true"])
 def test_hostile_arguments_never_crash(hostile: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["--json", "show", hostile]) in (1, 2)
-    json.loads(capsys.readouterr().out)
+    assert main(["--json", "show", hostile]) == 1
+    assert _envelope(capsys.readouterr().out)["reason"] == "not_implemented"
+
+
+def test_dash_dash_json_is_a_positional_after_the_separator(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # `--json` after `--` is the KEY, not the flag: text mode, no JSON on stdout.
+    assert main(["show", "--", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not_implemented" in captured.err
 
 
 def test_process_exit_codes_with_empty_path() -> None:
@@ -216,3 +232,192 @@ def test_live_marker_is_registered_and_deselected_by_default() -> None:
     options = config["tool"]["pytest"]["ini_options"]
     assert any(m.startswith("live:") for m in options["markers"])
     assert "-m 'not live'" in options["addopts"]
+
+
+def _parse(*argv: str) -> argparse.Namespace:
+    return parse_arguments(list(argv))
+
+
+def test_repeatable_flags_before_and_after_the_command_are_merged_in_order() -> None:
+    args = _parse(
+        "--decision-id", "a", "--hook", "post-link=x", "sync",
+        "--decision-id", "b", "--hook", "post-status=y",
+    )  # fmt: skip
+    assert args.decision_id == ["a", "b"]
+    assert args.hook == ["post-link=x", "post-status=y"]
+
+
+def test_repeatable_flags_given_once_or_never() -> None:
+    assert _parse("sync").decision_id is None
+    assert _parse("sync", "--decision-id", "b").decision_id == ["b"]
+    assert _parse("--decision-id", "a", "sync").decision_id == ["a"]
+    assert _parse("--hook", "post-link=x", "sync").hook == ["post-link=x"]
+
+
+def test_scalar_flags_later_value_wins() -> None:
+    assert _parse("--actor", "human:a", "sync", "--actor", "human:b").actor == "human:b"
+    assert _parse("--actor", "human:a", "sync").actor == "human:a"
+    assert _parse("--config", "one", "sync", "--config", "two").config == "two"
+
+
+def test_global_flags_parse_to_values() -> None:
+    args = _parse("--json", "--yes", "--dry-run", "--verbose", "sync")
+    assert (args.json, args.yes, args.dry_run, args.verbose, args.quiet) == (
+        True,
+        True,
+        True,
+        True,
+        False,
+    )
+    assert _parse("sync", "--quiet").quiet is True
+    assert _parse("--json", "sync", "KEY").key == "KEY"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--actor", "--json", "sync"],
+        ["--config", "--json", "sync"],
+        ["--decision-id", "--json", "sync"],
+        ["start", "--board", "--json"],
+    ],
+    ids=lambda a: " ".join(a),
+)
+def test_json_consumed_as_an_option_value_does_not_select_json(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "invalid_argument" in captured.err
+
+
+def test_json_flag_still_selects_json_on_usage_errors(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["sync", "--bogus", "--json"]) == 2
+    assert _envelope(capsys.readouterr().out)["code"] == "invalid_argument"
+    assert main(["--json=", "x"]) == 2  # not the flag: unknown option, text mode
+    assert capsys.readouterr().out == ""
+
+
+def test_phase_is_a_closed_set() -> None:
+    schema = json.loads((ROOT / "schemas" / "defs.json").read_text(encoding="utf-8"))
+    phases = schema["$defs"]["phase"]["enum"]
+    for phase in phases:
+        assert _parse("list", "--phase", phase).phase == [phase]
+    with pytest.raises(UsageError):
+        _parse("list", "--phase", "nonsense")
+
+
+def test_decision_id_count_is_capped_at_the_schema_maximum(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    schema = json.loads((ROOT / "schemas" / "defs.json").read_text(encoding="utf-8"))
+    cap = schema["$defs"]["decision_ids"]["maxItems"]
+    ids = [x for i in range(cap + 1) for x in ("--decision-id", f"d{i}")]
+    assert main(["--json", *ids[:-2], "sync"]) == 1  # exactly the cap
+    capsys.readouterr()
+    assert main(["--json", *ids, "sync"]) == 2
+    assert _envelope(capsys.readouterr().out)["code"] == "invalid_argument"
+    # split across both positions still counts the total
+    assert main(["--json", *ids[:2], "sync", *ids[2:]]) == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["prune", "--item", "X", "--older-than", "30d"],
+        ["prune", "--older-than"],
+        ["sync", "--quiet", "--verbose"],
+        ["export", "--after-seq", "abc"],
+        ["cron", "install", "--start-interval", "7m"],
+        ["cron", "install", "--sync-interval", "0m"],
+        ["start", "--mode", "interactive", "--mode", "weird"],
+        ["list", "--phase", "nonsense"],
+    ],
+    ids=lambda a: " ".join(a),
+)
+def test_more_usage_errors(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--json", *argv]) == 2
+    validate_against("cli/error.json", json.loads(capsys.readouterr().out))
+
+
+def test_quiet_after_the_command_is_accepted(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["sync", "--quiet"]) == 1
+    capsys.readouterr()
+
+
+def test_duplicate_scalar_flags_are_accepted_and_the_last_wins() -> None:
+    assert _parse("start", "--board", "a", "--board", "b").board == "b"
+    assert _parse("start", "--mode", "interactive", "--mode", "headless").mode == "headless"
+
+
+def test_unknown_command_error_hides_the_internal_command(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["bogus"]) == 2
+    err = capsys.readouterr().err
+    assert "invalid choice" in err and "validate" in err
+    assert "_job" not in err
+    assert "_job" not in build_parser().format_help()
+
+
+def test_internal_command_still_parses() -> None:
+    assert _parse("_job", "w1").work_id == "w1"
+
+
+def test_unwritable_stdout_keeps_the_intended_exit_code(tmp_path: Path) -> None:
+    if not os.path.exists("/dev/full"):
+        pytest.skip("needs /dev/full")
+    cases = [(["--json", "sync"], 1), (["--json", "bogus"], 2), (["--version"], None)]
+    for argv, expected in cases:
+        with open("/dev/full", "w", encoding="utf-8") as full:
+            done = subprocess.run(
+                [sys.executable, "-m", "ticket_work", *argv],
+                stdout=full,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=isolated_env(tmp_path),
+                cwd=tmp_path,
+                timeout=60,
+                check=False,
+            )
+        if expected is not None:
+            assert done.returncode == expected, done.stderr
+            assert json.loads(done.stderr)["error"]["code"] in ("internal", "invalid_argument")
+
+
+def test_live_marked_tests_are_deselected_by_default(tmp_path: Path) -> None:
+    (tmp_path / "test_sample.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            def test_plain():
+                pass
+
+            @pytest.mark.live
+            def test_needs_network():
+                raise AssertionError("must not run")
+            """
+        ),
+        encoding="utf-8",
+    )
+    options = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"][
+        "pytest"
+    ]["ini_options"]
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers = live: x\naddopts = {}\n".format(options["addopts"]),
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--strict-markers", "-q"],
+        cwd=tmp_path,
+        env={**isolated_env(tmp_path), "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "1 passed" in done.stdout and "1 deselected" in done.stdout
