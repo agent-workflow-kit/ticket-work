@@ -563,7 +563,7 @@ The schema files under `schemas/` are the field lists; this section names each s
 
 ## Configuration
 
-`~/.config/ticket-work/config.yaml` plus `config.d/*.yaml` (design guide §5), validated at load (`schemas/config.json`, `config.example.yaml`). Precedence: flags, `repos.<id>`, environment, global config, defaults. Top-level and board objects are closed: a key the implementation adds needs an interface change first.
+`$XDG_CONFIG_HOME/ticket-work/config.yaml` (only an absolute `XDG_CONFIG_HOME` counts; otherwise `~/.config/ticket-work/config.yaml`, with `~` the home directory taken from `HOME`) plus `config.d/*.yaml` (design guide §5), validated at load (`schemas/config.json`, `config.example.yaml`). Precedence: flags, `repos.<id>`, environment, global config, defaults. Top-level and board objects are closed: a key the implementation adds needs an interface change first.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -607,7 +607,7 @@ The schema files under `schemas/` are the field lists; this section names each s
 | `restore_on_failure` | `true` | run the restore flow |
 | `retention.work` | `90d` | `prune` age |
 | `retention.pending` | `30d` | `prune` age for resolved pending records |
-| `hooks.<name>` | `[]` | hook lists; entries `{cmd, timeout (seconds or duration, 1 to 600), async}` |
+| `hooks.<name>` | `[]` | hook lists; entries `{cmd, timeout, async}` where `timeout` is integer seconds or a duration, either way 1 to 600 seconds (`1s` to `600s`, `1m` to `10m`, `1000ms` to `600000ms`) |
 | `tools.<name>` | the tool's name | executable path per sibling |
 | `repos.<id>` | none | per-repository overrides of `agent.*` (all keys), `cleanup.teardown` and `restore_on_failure` only |
 

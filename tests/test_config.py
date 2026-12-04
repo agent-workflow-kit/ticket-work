@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -178,12 +181,13 @@ def test_dropin_null_replaces_a_value(conf: Path) -> None:
     assert load().data["agent"]["model"] is None
 
 
-def test_dropins_ignore_other_extensions_hidden_files_and_directories(conf: Path) -> None:
+def test_dropins_ignore_other_extensions_and_hidden_files(conf: Path) -> None:
     write(conf / "config.d" / "10.yaml", "start: {scan_limit: 7}\n")
     write(conf / "config.d" / "20.yml", "start: {scan_limit: 8}\n")
     write(conf / "config.d" / "30.yaml.bak", "start: {scan_limit: 9}\n")
     write(conf / "config.d" / ".40.yaml", "start: {scan_limit: 10}\n")
-    (conf / "config.d" / "sub.yaml").mkdir()
+    (conf / "config.d" / ".50.yaml").mkdir()
+    (conf / "config.d" / "sub.d").mkdir()
     assert load().data["start"]["scan_limit"] == 7
 
 
@@ -525,25 +529,58 @@ def test_invalid_environment_value_names_the_variable_and_never_echoes_it(
     assert info.value.key == key
     assert info.value.source == name
     assert name in str(info.value)
-    assert value == "" or value not in str(info.value) or value in name
+    exc = info.value
+    for shown in (str(exc), repr(exc), json.dumps(exc.details()), repr(exc.__cause__)):
+        assert value == "" or value not in shown
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
+def _env_variants(key: str) -> list[str]:
+    """Spellings that are not the documented variable of ``key``."""
+    name = cfg.env_name(key)
+    body = name.removeprefix(cfg.ENV_PREFIX)
+    return [
+        "ticket_work_" + body.lower(),
+        cfg.ENV_PREFIX + body.lower(),
+        cfg.ENV_PREFIX + body.title(),
+        cfg.ENV_PREFIX + body.replace("__", "_"),
+        cfg.ENV_PREFIX + body.replace("__", "."),
+        cfg.ENV_PREFIX + body + "_",
+        cfg.ENV_PREFIX + "_" + body,
+        cfg.ENV_PREFIX + body + " ",
+        name + "X",
+        "X" + name,
+        cfg.ENV_PREFIX + cfg.ENV_PREFIX + body,
+    ]
 
 
 def test_unlisted_variables_have_no_effect_property() -> None:
-    """Every schema key outside the closed list, in its documented env spelling, is ignored."""
+    """Every schema key outside the closed list, in its documented env spelling, is ignored,
+    and so is every misspelling of a listed variable."""
     baseline = load(env={}).data
-    unlisted = [p for p in cfg.schema_key_paths() if p not in cfg.ENV_OVERRIDE_KEYS]
+    all_keys = cfg.schema_key_paths()
+    unlisted = [p for p in all_keys if p not in cfg.ENV_OVERRIDE_KEYS]
     assert "agent.sandbox" in unlisted and "claim.orphan_after" in unlisted
     assert len(unlisted) > 20
+    assert set(cfg.ENV_OVERRIDE_KEYS) <= set(all_keys)
+    # Documented spelling of the unlisted keys.
     env = {cfg.env_name(p): "hostile-value" for p in unlisted}
-    env.update({"TICKET_WORK_" + p.replace(".", "_").upper(): "x" for p in unlisted})
     env.update({"TICKET_WORK_UPDATE_GOLDEN": "1", "TICKET_WORK_HOOK": "x", "TICKET_WORK_ID": "x"})
-    env.update({"ticket_work_sync__overlap": "9h", "TICKET_WORK_sync__overlap": "9h"})
-    env.update({"TICKET_WORK_SYNC__OVERLAP ": "9h", "XTICKET_WORK_SYNC__OVERLAP": "9h"})
-    # Spelling variants of the listed keys are not the listed variables.
-    env.update({"TICKET_WORK_SYNC_OVERLAP": "9h", "TICKET_WORK_JOBS__KILL_GRACE_": "9h"})
     config = load(env=env)
     assert config.data == baseline
     assert config.env_applied == ()
+    # Variants of every key, listed or not, one variable at a time.
+    checked = 0
+    for key in all_keys:
+        for variant in _env_variants(key):
+            if variant in cfg.ENV_OVERRIDES:  # e.g. "instance" has no "__" to replace
+                continue
+            config = load(env={variant: "9h"})
+            assert config.data == baseline, variant
+            assert config.env_applied == (), variant
+            checked += 1
+    assert checked > 200
 
 
 def test_unlisted_safety_variables_do_not_change_the_effective_value() -> None:
@@ -562,7 +599,10 @@ def test_unlisted_safety_variables_do_not_change_the_effective_value() -> None:
     assert config.effective("defaults.confirm") == "ask"
 
 
-def test_only_xdg_and_listed_variables_are_read() -> None:
+def test_environment_lookups_use_only_xdg_and_listed_names() -> None:
+    """The mapping handed to the loader is only asked for XDG_CONFIG_HOME and the listed names
+    (the home directory comes from the process through ``Path.home()``, not from this mapping)."""
+
     class Spy(dict[str, str]):
         seen: list[str]
 
@@ -665,3 +705,277 @@ def test_deep_merge_does_not_mutate_its_arguments() -> None:
     merged["a"]["b"].append(9)
     assert base == {"a": {"b": [1]}, "c": 1}
     assert over == {"a": {"b": [2], "d": 3}}
+
+
+# ---------------------------------------------------------------- round 1 fixes
+
+
+def _error_for(text: str, conf: Path) -> ConfigError:
+    write(conf / "config.yaml", text)
+    with pytest.raises(ConfigError) as info:
+        load()
+    return info.value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "start: {scan_limit: " + "9" * 5000 + "}\n",
+        "sync: {overlap: 2001-13-45}\n",
+        "start: {scan_limit: !!int abc}\n",
+        "claim: {renew_below: !!float abc}\n",
+    ],
+)
+def test_scalar_constructor_failures_are_config_errors(conf: Path, text: str) -> None:
+    error = _error_for(text, conf)
+    assert str(conf / "config.yaml") in str(error)
+    assert "line 1" in str(error)
+    assert "9" * 50 not in str(error)
+    assert "abc" not in str(error)
+
+
+def test_huge_number_in_data_does_not_crash_the_message() -> None:
+    assert len(cfg._show(10**5000)) <= cfg.MAX_SHOWN  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ConfigError) as info:
+        cfg.validate_data({"start": {"scan_limit": 10**5000}})
+    assert info.value.key == "start.scan_limit"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "start: {scan_limit: " + "9" * 5000 + "}\n",
+        "sync: {overlap: 2001-13-45}\n",
+        "start: {scan_limit: !!int abc}\n",
+        "claim: {renew_below: !!float abc}\n",
+    ],
+)
+def test_scalar_constructor_failures_exit_two_through_the_cli(tmp_path: Path, text: str) -> None:
+    from tests.helpers import run_cli
+
+    path = write(tmp_path / "bad.yaml", text)
+    result = run_cli("--json", "--config", str(path), "list")
+    assert result.returncode == 2, result.stderr
+    assert json.loads(result.stdout)["error"]["reason"] == "invalid_config"
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("text", "fragment"),
+    [
+        ("a: &x 1\n", "aliases and anchors"),
+        ("a: &x {b: 1}\n", "aliases and anchors"),
+        ("a: &x [1]\n", "aliases and anchors"),
+        ("base: {x: 1}\nstart:\n  <<: {scan_limit: 2}\n", "merge keys"),
+        ("start:\n  <<: {scan_limit: 2}\n  max_pending: 3\n", "merge keys"),
+        ("start:\n  <<: {max_pending: 2}\n  max_pending: 3\n", "merge keys"),
+    ],
+)
+def test_anchors_and_merge_keys_are_refused(conf: Path, text: str, fragment: str) -> None:
+    write(conf / "config.yaml", text)
+    with pytest.raises(ConfigError, match=fragment):
+        load()
+
+
+def test_quoted_merge_marker_is_an_ordinary_key(conf: Path) -> None:
+    error = _error_for("start: {'<<': 1}\n", conf)
+    assert error.key == "start.<<"
+
+
+def _skip_if_root() -> None:
+    if os.geteuid() == 0:
+        pytest.skip("permission bits do not bind root")
+
+
+def test_unreadable_explicit_config_is_an_error(tmp_path: Path) -> None:
+    _skip_if_root()
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    target = write(locked / "c.yaml", "")
+    locked.chmod(0o600)
+    try:
+        with pytest.raises(ConfigError) as info:
+            load(path=target)
+    finally:
+        locked.chmod(0o700)
+    assert info.value.key == "--config"
+    assert info.value.source == str(target)
+    assert "Permission denied" in str(info.value)
+
+
+def test_unsearchable_config_directory_is_an_error_not_a_silent_skip(conf: Path) -> None:
+    _skip_if_root()
+    write(conf / "config.yaml", "start: {scan_limit: 7}\n")
+    conf.chmod(0o600)
+    try:
+        with pytest.raises(ConfigError) as info:
+            load()
+    finally:
+        conf.chmod(0o700)
+    assert "Permission denied" in str(info.value)
+
+
+def test_unsearchable_dropin_directory_is_an_error_not_dropped_dropins(conf: Path) -> None:
+    _skip_if_root()
+    write(conf / "config.d" / "10.yaml", "start: {scan_limit: 7}\n")
+    (conf / "config.d").chmod(0o444)
+    try:
+        with pytest.raises(ConfigError) as info:
+            load()
+    finally:
+        (conf / "config.d").chmod(0o700)
+    assert "Permission denied" in str(info.value)
+
+
+def test_stat_failure_other_than_missing_is_a_config_error(
+    conf: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.12 ``exists()`` raises PermissionError; the loader must not."""
+    write(conf / "config.yaml", "")
+    real = os.stat
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(path).endswith("config.yaml"):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(cfg.os, "stat", refuse)
+    with pytest.raises(ConfigError, match="Permission denied"):
+        load()
+
+
+def test_directory_named_like_a_dropin_is_an_error(conf: Path) -> None:
+    (conf / "config.d" / "sub.yaml").mkdir(parents=True)
+    with pytest.raises(ConfigError, match="not a regular file") as info:
+        load()
+    assert info.value.source == str(conf / "config.d" / "sub.yaml")
+
+
+def test_fifo_named_like_a_dropin_is_an_error_and_does_not_block(conf: Path) -> None:
+    (conf / "config.d").mkdir(parents=True)
+    os.mkfifo(conf / "config.d" / "10.yaml")
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load()
+
+
+def test_symlink_to_a_directory_dropin_is_not_called_broken(conf: Path, tmp_path: Path) -> None:
+    (conf / "config.d").mkdir(parents=True)
+    (conf / "config.d" / "10.yaml").symlink_to(tmp_path)
+    with pytest.raises(ConfigError) as info:
+        load()
+    assert "not a regular file" in str(info.value)
+    assert "broken" not in str(info.value)
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/zero"), reason="needs /dev/zero")
+def test_symlink_to_a_device_dropin_is_refused(conf: Path) -> None:
+    (conf / "config.d").mkdir(parents=True)
+    (conf / "config.d" / "10.yaml").symlink_to("/dev/zero")
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load()
+
+
+def test_explicit_config_that_is_a_directory_or_fifo_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load(path=tmp_path)
+    fifo = tmp_path / "f.yaml"
+    os.mkfifo(fifo)
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load(path=fifo)
+
+
+def test_main_file_broken_symlink_and_fifo_are_errors(conf: Path) -> None:
+    conf.mkdir(parents=True)
+    (conf / "config.yaml").symlink_to(conf / "gone")
+    with pytest.raises(ConfigError, match="broken symbolic link"):
+        load()
+    (conf / "config.yaml").unlink()
+    os.mkfifo(conf / "config.yaml")
+    with pytest.raises(ConfigError, match="not a file"):
+        load()
+    assert stat.S_ISFIFO(os.stat(conf / "config.yaml").st_mode)
+
+
+def test_env_error_leaves_no_value_in_cause_or_context() -> None:
+    with pytest.raises(ConfigError) as info:
+        load(env={"TICKET_WORK_SYNC__OVERLAP": "sekrit-value"})
+    exc = info.value
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert "sekrit-value" not in repr(exc.__cause__) + repr(exc.__context__)
+
+
+def test_map_key_pattern_failure_names_the_key_itself(conf: Path) -> None:
+    error = key_of(
+        "boards:\n  Bad Name:\n    site: s1\n    repos: [{match: {}, repo: r, base: b}]\n", conf
+    )
+    assert error.key == "boards.Bad Name"
+
+
+def test_control_characters_report_a_reason_and_position(conf: Path) -> None:
+    write(conf / "config.yaml", "start: {scan_limit: 1}\nme: {name: \x07}\n")
+    with pytest.raises(ConfigError) as info:
+        load()
+    message = str(info.value)
+    assert "special characters are not allowed" in message
+    assert "position" in message
+    assert "\x07" not in message
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1", "30", "600", "1s", "30s", "600s", "1m", "10m", "1000ms", "600000ms"],
+)
+def test_hook_timeout_accepts_one_to_six_hundred_seconds(conf: Path, value: str) -> None:
+    write(conf / "config.yaml", f"hooks: {{post-link: [{{cmd: x, timeout: '{value}'}}]}}\n")
+    if value.isdigit():
+        write(conf / "config.yaml", f"hooks: {{post-link: [{{cmd: x, timeout: {value}}}]}}\n")
+    assert load().data["hooks"]["post-link"][0]["timeout"] == (
+        int(value) if value.isdigit() else value
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0", "601", "0s", "601s", "10ms", "999ms", "600001ms", "11m", "1h", "1d", "999999w", "0m"],
+)
+def test_hook_timeout_rejects_everything_else(conf: Path, value: str) -> None:
+    literal = value if value.isdigit() else f"'{value}'"
+    error = _error_for(f"hooks: {{post-link: [{{cmd: x, timeout: {literal}}}]}}\n", conf)
+    assert error.key == "hooks.post-link[0].timeout"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["start: {max_pending: 2.0}\n", "start: {scan_limit: 5.0}\n", "start: {scan_limit: 1e1}\n"],
+)
+def test_integer_keys_reject_floats(conf: Path, text: str) -> None:
+    error = _error_for(text, conf)
+    assert error.key is not None and error.key.startswith("start.")
+    assert "integer" in str(error)
+
+
+def test_integer_keys_still_reject_bool_and_accept_ints(conf: Path) -> None:
+    assert _error_for("start: {scan_limit: true}\n", conf).key == "start.scan_limit"
+    write(conf / "config.yaml", "start: {scan_limit: 6}\n")
+    assert load().data["start"]["scan_limit"] == 6
+
+
+def test_effective_refuses_setting_sources_and_repo_sections(conf: Path) -> None:
+    write(conf / "config.yaml", REPO_CONFIG)
+    config = load()
+    with pytest.raises(ValueError, match="setting_sources"):
+        config.effective("agent.setting_sources")
+    with pytest.raises(ValueError, match="setting_sources"):
+        config.effective("agent.setting_sources", repo_id="host/o/r")
+    with pytest.raises(ValueError, match="leaf"):
+        config.effective("agent", repo_id="host/o/r")
+    assert config.effective("agent")["mode"] == "headless"
+    assert config.effective("agent.mode", repo_id="host/o/r") == "interactive"
+
+
+def test_board_check_errors_carry_the_source_files(conf: Path) -> None:
+    text = BOARD + "  other:\n    site: s1\n    repos:\n      - {match: {}, repo: r, base: b}\n"
+    error = key_of(text, conf)
+    assert error.source == str(conf / "config.yaml")
+    never = "defaults: {confirm: never}\n" + BOARD + "    status_map:\n      started: {to: A}\n"
+    assert key_of(never, conf).source == str(conf / "config.yaml")

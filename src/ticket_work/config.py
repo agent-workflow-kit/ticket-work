@@ -8,21 +8,26 @@ order), the defaults.
 Rules this module keeps:
 
 - Only the closed list in ``ENV_OVERRIDES`` is read from the environment; every other variable
-  is ignored, and nothing else of the environment is read except ``XDG_CONFIG_HOME``.
+  is ignored, and nothing else of the environment mapping is read except ``XDG_CONFIG_HOME``
+  (an absolute path; anything else is ignored). Without it the config directory is
+  ``~/.config/ticket-work``, where ``~`` is the home directory ``Path.home()`` finds (``HOME``).
 - Every failure is a ``ConfigError`` that names the key (or the file or variable). Values from
   the environment are never echoed, only the variable name.
-- YAML is read with a closed loader: no aliases, no duplicate keys, string keys only, finite
-  numbers, one bounded file at a time.
+- YAML is read with a closed loader: no aliases, anchors or merge keys, no duplicate keys, string
+  keys only, finite numbers, one bounded file at a time. Files must be regular files (symbolic
+  links are followed); any other kind, or a file that cannot be examined, is an error.
 """
 
 from __future__ import annotations
 
 import copy
+import errno
 import math
 import os
 import pwd
 import re
 import socket
+import stat
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,7 +216,16 @@ def _fullmatch_pattern(
         yield ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
-_Validator = _jsonschema_validators.extend(Draft202012Validator, {"pattern": _fullmatch_pattern})
+def _is_integer(_checker: Any, instance: Any) -> bool:
+    """JSON Schema's ``integer`` accepts 2.0; a config integer must be an int (never a bool)."""
+    return isinstance(instance, int) and not isinstance(instance, bool)
+
+
+_Validator = _jsonschema_validators.extend(
+    Draft202012Validator,
+    {"pattern": _fullmatch_pattern},
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_integer),
+)
 _VALIDATOR: Any = None
 
 
@@ -228,7 +242,10 @@ def _validator() -> Any:
 
 def _show(value: object) -> str:
     """A short, escaped rendering of a value for a message (never raw control characters)."""
-    text = repr(value)
+    try:
+        text = repr(value)
+    except (ValueError, OverflowError):  # an int beyond the interpreter's digit limit
+        return "<number too large to show>"
     return text if len(text) <= MAX_SHOWN else text[: MAX_SHOWN - 3] + "..."
 
 
@@ -253,6 +270,9 @@ def _dotted(path: list[Any] | tuple[Any, ...]) -> str:
 def _describe(error: ValidationError) -> list[tuple[str, str]]:
     """(key, message) pairs of one schema error; the key is the offending config key."""
     path = list(error.absolute_path)
+    if "propertyNames" in error.schema_path and isinstance(error.instance, str):
+        # The failing instance is a map key: report that key, not the map.
+        path = [*path, error.instance]
     if error.validator == "additionalProperties" and error.validator_value is False:
         known = set(error.schema.get("properties", {}))  # type: ignore[union-attr]
         node = error.instance
@@ -311,7 +331,16 @@ def validate_data(data: Any, *, source: str | None = None) -> None:
 
 
 def _check_finite(node: Any, source: str | None, path: tuple[Any, ...] = ()) -> None:
-    """Reject NaN and infinity (a JSON Schema bound check lets NaN through)."""
+    """Reject NaN, infinity (a JSON Schema bound check lets NaN through) and integers too large
+    to report (their ``repr`` fails)."""
+    if isinstance(node, int) and not isinstance(node, bool) and node.bit_length() > 63:
+        key = _dotted(path)
+        raise ConfigError(
+            f"invalid config: {key}: number is out of range",
+            key=key or None,
+            source=source,
+            errors=[{"key": key, "message": "number is out of range"}],
+        )
     if isinstance(node, float) and not math.isfinite(node):
         key = _dotted(path)
         raise ConfigError(
@@ -336,18 +365,35 @@ class _ClosedLoader(yaml.SafeLoader):
     """SafeLoader without aliases, duplicate keys or non-string keys."""
 
     def compose_node(self, parent: Any, index: Any) -> Any:
-        if self.check_event(yaml.AliasEvent):
-            event = self.peek_event()
+        event: Any = self.peek_event()
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None) is not None:
             raise yaml.constructor.ConstructorError(
-                None, None, "aliases and anchors are not allowed", event.start_mark
+                None,
+                None,
+                "aliases and anchors are not allowed",
+                event.start_mark,  # pyright: ignore[reportArgumentType]
             )
         return super().compose_node(parent, index)
 
+    def construct_object(self, node: Any, deep: bool = False) -> Any:
+        # PyYAML's scalar constructors raise plain ValueError, OverflowError and TypeError on
+        # values such as a 5000-digit int, 2001-13-45 or `!!int abc`; the value is never echoed.
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, OverflowError, TypeError):
+            tag = str(node.tag).rsplit(":", 1)[-1]
+            raise yaml.constructor.ConstructorError(
+                None, None, f"invalid {tag} value", node.start_mark
+            ) from None
+
     def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
         if isinstance(node, yaml.MappingNode):
-            self.flatten_mapping(node)
             seen: set[Any] = set()
             for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    raise yaml.constructor.ConstructorError(
+                        None, None, "merge keys (<<) are not allowed", key_node.start_mark
+                    )
                 key = self.construct_object(key_node, deep=True)
                 if not isinstance(key, str):
                     raise yaml.constructor.ConstructorError(
@@ -393,6 +439,9 @@ def load_yaml_file(path: Path) -> dict[str, Any]:
         mark = getattr(exc, "problem_mark", None)
         line = f" line {mark.line + 1}" if mark is not None else ""
         problem = getattr(exc, "problem", None) or exc.__class__.__name__
+        if isinstance(exc, yaml.reader.ReaderError):
+            # str(exc) would echo the offending character; the reason and position do not.
+            problem = f"{exc.reason} at position {exc.position}"
         raise ConfigError(f"invalid YAML in {path}{line}: {problem}", source=str(path)) from exc
     except RecursionError as exc:
         raise ConfigError(f"config file {path} is nested too deeply", source=str(path)) from exc
@@ -429,9 +478,31 @@ def config_dir(env: Mapping[str, str]) -> Path:
     return base / CONFIG_DIR_NAME
 
 
+def _classify(path: Path, *, key: str | None = None) -> str:
+    """What ``path`` is once symbolic links are followed: ``"file"`` (a regular file),
+    ``"missing"``, ``"broken_link"`` (a symbolic link whose target does not exist) or ``"other"``
+    (a directory, FIFO, device, ...). Any other failure to examine it is a ``ConfigError``."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            try:
+                os.lstat(path)
+            except OSError:
+                return "missing"
+            return "broken_link"
+        raise ConfigError(
+            f"cannot examine {path}: {exc.strerror or exc.__class__.__name__}",
+            key=key,
+            source=str(path),
+        ) from None
+    return "file" if stat.S_ISREG(mode) else "other"
+
+
 def _dropin_files(directory: Path) -> list[Path]:
-    """``*.yaml`` files of ``config.d`` in lexical order; hidden files and directories are
-    skipped, a broken symbolic link is an error."""
+    """``*.yaml`` files of ``config.d`` in lexical order; hidden files and other extensions are
+    skipped. Everything else named ``*.yaml`` must be a regular file (after symbolic links): a
+    broken link, a directory, a FIFO or a file that cannot be examined is an error."""
     try:
         entries = sorted(os.listdir(directory))
     except FileNotFoundError:
@@ -448,10 +519,13 @@ def _dropin_files(directory: Path) -> list[Path]:
         if name.startswith(".") or not name.endswith(".yaml"):
             continue
         path = directory / name
-        if path.is_file():
+        kind = _classify(path)
+        if kind == "file":
             files.append(path)
-        elif path.is_symlink():
+        elif kind == "broken_link":
             raise ConfigError(f"drop-in {path} is a broken symbolic link", source=str(path))
+        elif kind == "other":
+            raise ConfigError(f"drop-in {path} is not a regular file", source=str(path))
     if len(files) > MAX_DROPINS:
         raise ConfigError(
             f"{directory} holds more than {MAX_DROPINS} drop-ins", source=str(directory)
@@ -490,14 +564,18 @@ def apply_env_overrides(
         candidate = deep_merge(out, _nest(key, value))
         try:
             validate_data(candidate)
-        except ConfigError as exc:
-            # Name the variable, never its value.
+            valid = True
+        except ConfigError:
+            valid = False
+        if not valid:
+            # Raised outside the handler so neither __cause__ nor __context__ holds the value's
+            # own error message. Name the variable, never its value.
             raise ConfigError(
                 f"invalid config: {key}: environment variable {name} is not valid for this key",
                 key=key,
                 source=name,
                 errors=[{"key": key, "message": f"environment variable {name} is not valid"}],
-            ) from exc
+            )
         out = candidate
         applied.append(name)
     return out, tuple(applied)
@@ -538,7 +616,11 @@ class Config:
         return copy.deepcopy(node)
 
     def is_set(self, key: str) -> bool:
-        """Whether a file or an environment variable set this key (a default does not count)."""
+        """Whether a file or an environment variable set this key (a default does not count).
+
+        API for #10 and #24 (e.g. the ``global_setting_sources_unattended`` notice); not used
+        inside the loader.
+        """
         node: Any = self.explicit
         for part in key.split("."):
             if not isinstance(node, dict) or part not in node:
@@ -549,9 +631,19 @@ class Config:
     def effective(self, key: str, *, repo_id: str | None = None, flag: Any = None) -> Any:
         """Precedence for one key: ``flag`` (when not ``None``), then ``repos.<repo_id>`` (only
         for the keys that table may override), then the environment, the global config and the
-        defaults."""
+        defaults.
+
+        ``key`` is a leaf key. ``agent.setting_sources`` is refused (``ValueError``): its value
+        depends on the run mode, so ask ``setting_sources()``. With ``repo_id`` a section key
+        such as ``agent`` is refused too, because the per-repository override is looked up per
+        leaf; without ``repo_id`` a section is returned as is.
+        """
+        if key == "agent.setting_sources":
+            raise ValueError("agent.setting_sources depends on the run mode: use setting_sources()")
         if flag is not None:
             return copy.deepcopy(flag)
+        if repo_id is not None and isinstance(self.get(key), dict):
+            raise ValueError(f"{key} is a section: ask for a leaf key")
         if repo_id is not None and key.startswith(REPO_OVERRIDE_PREFIXES):
             node: Any = self.data.get("repos", {}).get(repo_id, {})
             for part in key.split("."):
@@ -585,14 +677,14 @@ class Config:
         return list(DEFAULT_INTERACTIVE_SETTING_SOURCES)
 
     def rule_confirm(self, rule: Mapping[str, Any]) -> str:
-        """A status-map rule's confirm value: its own, else ``defaults.confirm``."""
+        """A status-map rule's confirm value: its own, else ``defaults.confirm``.
+
+        API for the status-map work of #10 and #24; not used inside the loader.
+        """
         return rule.get("confirm") or self.data["defaults"]["confirm"]
 
-    def board_names(self) -> list[str]:
-        return list(self.data["boards"])
 
-
-def _check_boards(data: dict[str, Any]) -> None:
+def _check_boards(data: dict[str, Any], source: str | None = None) -> None:
     """Rules JSON Schema cannot express: one board per site, no ``never`` for ``started``."""
     boards: dict[str, Any] = data.get("boards", {})
     owner: dict[str, str] = {}
@@ -604,6 +696,7 @@ def _check_boards(data: dict[str, Any]) -> None:
             raise ConfigError(
                 f"invalid config: {key}: {message}",
                 key=key,
+                source=source,
                 errors=[{"key": key, "message": message}],
             )
         owner[site] = name
@@ -620,6 +713,7 @@ def _check_boards(data: dict[str, Any]) -> None:
                 raise ConfigError(
                     f"invalid config: {key}: {message}",
                     key=key,
+                    source=source,
                     errors=[{"key": key, "message": message}],
                 )
 
@@ -657,9 +751,16 @@ def load_config(
     merged: dict[str, Any] = {}
     if path is not None:
         explicit_path = Path(path)
-        if not explicit_path.is_file():
+        kind = _classify(explicit_path, key="--config")
+        if kind in ("missing", "broken_link"):
             raise ConfigError(
-                f"--config file {explicit_path} does not exist or is not a file",
+                f"--config file {explicit_path} does not exist",
+                key="--config",
+                source=str(explicit_path),
+            )
+        if kind == "other":
+            raise ConfigError(
+                f"--config file {explicit_path} is not a regular file",
                 key="--config",
                 source=str(explicit_path),
             )
@@ -667,17 +768,21 @@ def load_config(
     else:
         directory = config_dir(environ)
         main_file = directory / CONFIG_FILE_NAME
-        if main_file.exists() or main_file.is_symlink():
-            if not main_file.is_file():
-                raise ConfigError(f"{main_file} is not a file", source=str(main_file))
+        main_kind = _classify(main_file)
+        if main_kind == "broken_link":
+            raise ConfigError(f"{main_file} is a broken symbolic link", source=str(main_file))
+        if main_kind == "other":
+            raise ConfigError(f"{main_file} is not a file", source=str(main_file))
+        if main_kind == "file":
             files.append(main_file)
         files.extend(_dropin_files(directory / DROPIN_DIR_NAME))
     for file in files:
         merged = deep_merge(merged, load_yaml_file(file))
-    validate_data(merged, source=", ".join(str(f) for f in files) or None)
+    source = ", ".join(str(f) for f in files) or None
+    validate_data(merged, source=source)
     explicit, applied = apply_env_overrides(merged, environ)
     data = _with_defaults(explicit, hostname=hostname, user=user)
-    _check_boards(data)
+    _check_boards(data, source)
     return Config(data=data, explicit=explicit, files=tuple(files), env_applied=applied)
 
 

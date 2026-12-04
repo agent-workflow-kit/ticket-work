@@ -308,12 +308,16 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
     import fcntl
     import termios
 
-    master, slave = pty.openpty()
+    try:
+        master, slave = pty.openpty()
+    except OSError as exc:
+        pytest.skip(f"no pty available: {exc}")
 
     def attach() -> None:
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
+    # subprocess.run kills exactly the child it started (by its own handle) when the timeout hits.
     try:
         child = subprocess.run(
             [sys.executable, "-m", "ticket_work", "--json", "sync", "--yes"],
@@ -327,6 +331,11 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
             timeout=60,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise  # a hang is a failure, never a skip
+    except subprocess.SubprocessError as exc:
+        # preexec_fn failed in the child (no controlling terminal can be set up here).
+        pytest.skip(f"cannot attach a controlling terminal: {exc}")
     finally:
         os.close(master)
         os.close(slave)
