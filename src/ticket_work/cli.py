@@ -17,6 +17,7 @@ from typing import Any, NoReturn, TextIO
 
 from . import __version__
 from .context import ContextError, build_context
+from .sanitize import sanitize_text
 
 PROG = "ticket-work"
 DESCRIPTION = (
@@ -314,8 +315,9 @@ def _fail(
         _print_quietly(text, sys.stdout)
     else:
         suffix = f" ({reason})" if reason else ""
-        # TODO(#7): route untrusted text through the output sanitizer.
-        _print_quietly(f"{PROG}: error: {code}{suffix}: {message}", sys.stderr)
+        # The message may quote user input (an argument, a configuration key or value).
+        line = sanitize_text(f"{PROG}: error: {code}{suffix}: {message}")
+        _print_quietly(line, sys.stderr)
     return exit_code
 
 

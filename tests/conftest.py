@@ -27,6 +27,8 @@ def private_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    for name in [n for n in os.environ if n.startswith("TICKET_WORK_")]:
+    for name in [
+        n for n in os.environ if n.startswith("TICKET_WORK_") and n != "TICKET_WORK_UPDATE_GOLDEN"
+    ]:
         monkeypatch.delenv(name)
     return home
