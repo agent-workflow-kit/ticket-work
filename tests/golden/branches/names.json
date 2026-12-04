@@ -1,0 +1,56 @@
+[
+  {
+    "key": "AB-1",
+    "title": "Follow up to PROJ-1 regression",
+    "issue_type": "Task",
+    "branch": "feat/AB-1-follow-up-to-regression"
+  },
+  {
+    "key": "AB-2",
+    "title": "Fix PROJ-10 and PROJ-1",
+    "issue_type": "Bug",
+    "branch": "fix/AB-2-fix-and"
+  },
+  {
+    "key": "AB-3",
+    "title": "\uff30\uff32\uff2f\uff2a\uff0d\uff11 fullwidth key",
+    "issue_type": "Story",
+    "branch": "feature/AB-3-fullwidth-key"
+  },
+  {
+    "key": "AB-4",
+    "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa PROJ-12abc",
+    "issue_type": "Task",
+    "branch": "feat/AB-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-proj"
+  },
+  {
+    "key": "AB-5",
+    "title": "Fix 404 page",
+    "issue_type": "Bug",
+    "branch": "fix/AB-5-page"
+  },
+  {
+    "key": "AB-6",
+    "title": "",
+    "issue_type": null,
+    "branch": "feat/AB-6-ticket"
+  },
+  {
+    "key": "AB-7",
+    "title": "../../etc/passwd -rf",
+    "issue_type": "Task",
+    "branch": "feat/AB-7-etc-passwd-rf"
+  },
+  {
+    "key": "AB-8",
+    "title": "\u202eRTL\u202c title with \ud83d\ude00",
+    "issue_type": "Epic",
+    "branch": "feat/AB-8-rtl-title-with"
+  },
+  {
+    "key": "AB-9",
+    "title": "Long title word word word word word word word word word word word word word word word word word word word word ",
+    "issue_type": "Story",
+    "branch": "feature/AB-9-long-title-word-word-word-word-word-word"
+  }
+]
