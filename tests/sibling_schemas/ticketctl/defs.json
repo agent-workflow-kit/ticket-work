@@ -1,0 +1,2254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ticketctl/defs.json",
+  "title": "ticketctl shared definitions",
+  "description": "Not an output on its own. Shared definitions referenced by the CLI, hook, audit and log schemas. config.json embeds its own copies.",
+  "$defs": {
+    "key": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*-[0-9]+$",
+      "maxLength": 64,
+      "description": "Ticket key, upper case: PROJECT-NUMBER."
+    },
+    "project_key": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*$",
+      "maxLength": 64
+    },
+    "site_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+      "description": "A configured site name."
+    },
+    "provider_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+      "description": "The provider's own id."
+    },
+    "account_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9:_.-]{1,128}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ts": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC ISO 8601 with Z, to the second."
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "actor": {
+      "type": "string",
+      "pattern": "^(?:human|auto):[A-Za-z0-9._@-]{1,64}$"
+    },
+    "decision_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:@/-]{1,128}$"
+    },
+    "decision_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision_id"
+      },
+      "maxItems": 16
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{8,64}$",
+      "description": "Shared by the records of one command."
+    },
+    "dedupe_key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:@/-]{1,128}$",
+      "description": "Caller-chosen, never secret."
+    },
+    "numeric_id": {
+      "type": "string",
+      "pattern": "^[0-9]{1,18}$",
+      "description": "Transition, sprint, board and attachment ids."
+    },
+    "warning_code": {
+      "enum": [
+        "closed_ticket",
+        "assign_added",
+        "other_sprints_dropped",
+        "sprint_moved",
+        "body_near_limit",
+        "duplicate_dedupe_matches",
+        "assign_skipped",
+        "audit_incomplete",
+        "decision_ids_truncated"
+      ]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/warning_code"
+      },
+      "uniqueItems": true
+    },
+    "status_category": {
+      "enum": [
+        "new",
+        "indeterminate",
+        "done"
+      ]
+    },
+    "sprint_state": {
+      "enum": [
+        "future",
+        "active",
+        "closed"
+      ]
+    },
+    "action": {
+      "enum": [
+        "transition",
+        "comment",
+        "create",
+        "update",
+        "sprint_add",
+        "sprint_remove",
+        "link_add",
+        "link_remove",
+        "comment_edit",
+        "comment_delete",
+        "attachment_add",
+        "resolution_backfill"
+      ]
+    },
+    "step_kind": {
+      "enum": [
+        "assign",
+        "transition",
+        "set_fields",
+        "add_comment",
+        "create",
+        "sprint_add",
+        "sprint_remove",
+        "add_link",
+        "remove_link",
+        "edit_comment",
+        "delete_comment",
+        "add_attachment",
+        "set_resolution"
+      ]
+    },
+    "hook_name": {
+      "enum": [
+        "pre-transition",
+        "post-transition",
+        "pre-comment",
+        "post-comment",
+        "pre-create",
+        "post-create",
+        "pre-update",
+        "post-update",
+        "pre-sprint",
+        "post-sprint",
+        "pre-link",
+        "post-link",
+        "pre-comment-edit",
+        "post-comment-edit",
+        "pre-comment-delete",
+        "post-comment-delete",
+        "pre-attachment-add",
+        "post-attachment-add",
+        "pre-resolution-backfill",
+        "post-resolution-backfill"
+      ]
+    },
+    "error_code": {
+      "enum": [
+        "internal",
+        "usage",
+        "invalid_config",
+        "not_found",
+        "vetoed",
+        "invalid_request",
+        "auth_required",
+        "bad_credentials",
+        "forbidden",
+        "rejected",
+        "unavailable",
+        "timeout",
+        "outcome_unknown",
+        "rate_limited",
+        "provider_changed",
+        "partial",
+        "lookup_incomplete",
+        "confirmation_required",
+        "escalated",
+        "stale_ticket",
+        "precondition_failed",
+        "no_such_transition",
+        "sprint_closed",
+        "already_exists",
+        "declined",
+        "read_only",
+        "ambiguous_site",
+        "ambiguous_field",
+        "ambiguous_transition",
+        "ambiguous_board",
+        "ambiguous_sprint",
+        "not_ticketctl_comment",
+        "restricted_comment",
+        "human_comment"
+      ]
+    },
+    "error_reason": {
+      "enum": [
+        "human_only",
+        "yes_requires_expect_plan",
+        "dedupe_key_required",
+        "stdin_conflict",
+        "invalid_combination",
+        "missing_option",
+        "invalid_argument",
+        "config_invalid",
+        "no_sites",
+        "account_mismatch",
+        "invalid_query",
+        "unknown_field",
+        "not_editable",
+        "invalid_value",
+        "needs_resolution",
+        "missing_required_fields",
+        "node_not_allowed",
+        "body_too_large",
+        "empty_body",
+        "unknown_site",
+        "invalid_key",
+        "mixed_sites",
+        "invalid_file",
+        "secret_in_body",
+        "cursor_invalid",
+        "cursor_expired",
+        "stale_ticket",
+        "precondition_failed",
+        "no_such_transition",
+        "sprint_closed",
+        "already_exists",
+        "declined",
+        "read_only",
+        "not_ticketctl_comment",
+        "restricted_comment",
+        "human_comment",
+        "locked",
+        "audit_failed",
+        "hooks_unavailable"
+      ]
+    },
+    "incomplete": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$"
+      },
+      "uniqueItems": true,
+      "description": "Parts cut off or unavailable: links, comments, attachments, links.unreadable, <part>.truncated, <part>.invalid_id, fields.<name>, and for the changelog: changelog, changelog.invalid_id, changelog.truncated."
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "category": {
+          "$ref": "#/$defs/status_category"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "category"
+      ]
+    },
+    "account": {
+      "type": "object",
+      "properties": {
+        "account_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/account_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "display_name": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account_id",
+        "display_name"
+      ]
+    },
+    "sprint_ref": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "state": {
+          "$ref": "#/$defs/sprint_state"
+        },
+        "start": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "end": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "state",
+        "start",
+        "end"
+      ]
+    },
+    "sprint": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "state": {
+          "$ref": "#/$defs/sprint_state"
+        },
+        "start": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "end": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "board": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "state",
+        "start",
+        "end",
+        "board"
+      ]
+    },
+    "parent": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/key"
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 4096,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "type",
+        "title"
+      ]
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "direction": {
+          "enum": [
+            "inward",
+            "outward"
+          ],
+          "description": "Relative to this ticket: inward means this ticket is the target of the link type's inward phrase (for Blocks, is blocked by); outward means it is the source."
+        },
+        "key": {
+          "$ref": "#/$defs/key"
+        },
+        "status_category": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/status_category"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 4096,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "direction",
+        "key",
+        "status_category",
+        "summary"
+      ]
+    },
+    "comment": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/provider_id"
+        },
+        "author": {
+          "$ref": "#/$defs/account"
+        },
+        "own": {
+          "type": "boolean"
+        },
+        "created": {
+          "$ref": "#/$defs/ts"
+        },
+        "updated": {
+          "$ref": "#/$defs/ts"
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 1000000,
+          "x-untrusted": true
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "dedupe_key_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authored_by_ticketctl": {
+          "type": "boolean"
+        },
+        "actor_kind": {
+          "enum": [
+            "auto",
+            "human",
+            null
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "author",
+        "own",
+        "created",
+        "updated",
+        "body",
+        "truncated",
+        "dedupe_key_sha256",
+        "body_sha256",
+        "authored_by_ticketctl",
+        "actor_kind"
+      ]
+    },
+    "transition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/numeric_id"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "to": {
+          "$ref": "#/$defs/status"
+        },
+        "required_fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "kind": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "allowed_values": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "kind"
+            ]
+          }
+        },
+        "has_screen": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "to",
+        "required_fields",
+        "has_screen"
+      ]
+    },
+    "step": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/step_kind"
+        },
+        "account": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "assign: me, none or an account id."
+        },
+        "transition_id": {
+          "$ref": "#/$defs/numeric_id"
+        },
+        "to": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "body_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "body_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sprint": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "project": {
+          "$ref": "#/$defs/project_key"
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "link_type": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "add_link and remove_link: the link type's name."
+        },
+        "direction": {
+          "enum": [
+            "inward",
+            "outward"
+          ],
+          "description": "add_link and remove_link: relative to the ticket, as in the ticket object's links."
+        },
+        "other": {
+          "$ref": "#/$defs/key",
+          "description": "add_link and remove_link: the ticket at the other end."
+        },
+        "link_id": {
+          "$ref": "#/$defs/provider_id",
+          "description": "remove_link: the provider's id of the link."
+        },
+        "comment_id": {
+          "$ref": "#/$defs/provider_id"
+        },
+        "file_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "file_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resolution": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "set_resolution: the canonical resolution name."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "One provider call in plain terms; only the properties that apply to the kind are present."
+    },
+    "change": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "from": {
+          "x-untrusted": true,
+          "description": "Current value (any JSON); rich text in full."
+        },
+        "to": {
+          "x-untrusted": true,
+          "description": "New value (any JSON); rich text in full."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "from",
+        "to"
+      ]
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "site": {
+          "$ref": "#/$defs/site_name"
+        },
+        "key": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actor": {
+          "$ref": "#/$defs/actor"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/change"
+          }
+        },
+        "warnings": {
+          "$ref": "#/$defs/warnings"
+        },
+        "dedupe_key": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/dedupe_key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dedupe_match": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Provider id or key of the object a dedupe lookup found."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "site",
+        "key",
+        "actor",
+        "steps",
+        "changes",
+        "warnings",
+        "dedupe_key",
+        "dedupe_match",
+        "plan_sha256"
+      ],
+      "description": "The plan of a write; key is null for create. plan_sha256 covers the canonical JSON of v, action, site, key, intent and only the facts the plan reads (see Plan object). An empty steps array is the plan of an unchanged run."
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "site": {
+          "$ref": "#/$defs/site_name"
+        },
+        "key": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changed": {
+          "type": "boolean",
+          "description": "true when a provider write landed: result ok, and partial inside its envelope; false for unchanged."
+        },
+        "result": {
+          "enum": [
+            "ok",
+            "partial",
+            "unchanged"
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/step_kind"
+              },
+              "status": {
+                "enum": [
+                  "done",
+                  "skipped",
+                  "failed"
+                ]
+              },
+              "code": {
+                "$ref": "#/$defs/error_code"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "status"
+            ]
+          }
+        },
+        "already_posted": {
+          "type": "boolean"
+        },
+        "reused": {
+          "type": "boolean"
+        },
+        "comment_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/provider_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attachment_id": {
+          "$ref": "#/$defs/numeric_id",
+          "description": "attachment-add only: the id of the attachment that was uploaded, or, for an unchanged result, the identical one that already exists. Absent for every other command."
+        },
+        "attempt_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/attempt_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision_ids": {
+          "$ref": "#/$defs/decision_ids"
+        },
+        "warnings": {
+          "$ref": "#/$defs/warnings"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "site",
+        "key",
+        "url",
+        "changed",
+        "result",
+        "steps",
+        "already_posted",
+        "reused",
+        "comment_id",
+        "attempt_id",
+        "decision_ids",
+        "warnings"
+      ],
+      "description": "The outcome of a write. On exit 0 result is ok or unchanged; partial appears only inside details.result of an exit 12 envelope with code partial. A step code is the error code of a failed step. key and url are null only when a create landed and the provider's answer held no valid key. A no-op carries steps [], the existing comment_id (already_posted) or the existing key (reused). Nothing is rolled back. attachment_id is present only for attachment-add."
+    },
+    "error_body": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/error_code"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 4096,
+          "x-untrusted": true
+        },
+        "reason": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/error_reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "retry_after_s": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        },
+        "site": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/site_name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/key"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "details": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/error_details"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "reason",
+        "retryable",
+        "retry_after_s",
+        "outcome_unknown",
+        "site",
+        "key",
+        "details"
+      ],
+      "description": "reason is required for exits 2 (usage, invalid_config), 20 (equal to the code) and 22 (invalid_request); null otherwise, except locked (unavailable), audit_failed and hooks_unavailable (internal).",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "usage"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "human_only",
+                  "yes_requires_expect_plan",
+                  "dedupe_key_required",
+                  "stdin_conflict",
+                  "invalid_combination",
+                  "missing_option",
+                  "invalid_argument"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "invalid_config"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "config_invalid",
+                  "no_sites",
+                  "account_mismatch"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "invalid_request"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "invalid_query",
+                  "unknown_field",
+                  "not_editable",
+                  "invalid_value",
+                  "needs_resolution",
+                  "missing_required_fields",
+                  "node_not_allowed",
+                  "body_too_large",
+                  "empty_body",
+                  "unknown_site",
+                  "invalid_key",
+                  "mixed_sites",
+                  "invalid_file",
+                  "secret_in_body",
+                  "cursor_invalid",
+                  "cursor_expired"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "unavailable"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  null,
+                  "locked"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "internal"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  null,
+                  "audit_failed",
+                  "hooks_unavailable"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "stale_ticket"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "stale_ticket"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "precondition_failed"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "precondition_failed"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "no_such_transition"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "no_such_transition"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "sprint_closed"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "sprint_closed"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "already_exists"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "already_exists"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "declined"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "declined"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "read_only"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "read_only"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "not_ticketctl_comment"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "not_ticketctl_comment"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "restricted_comment"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "restricted_comment"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "human_comment"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "human_comment"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "usage",
+                  "invalid_config",
+                  "invalid_request",
+                  "unavailable",
+                  "internal",
+                  "stale_ticket",
+                  "precondition_failed",
+                  "no_such_transition",
+                  "sprint_closed",
+                  "already_exists",
+                  "declined",
+                  "read_only",
+                  "not_ticketctl_comment",
+                  "restricted_comment",
+                  "human_comment"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "error_details": {
+      "type": "object",
+      "properties": {
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "x-untrusted": true
+          },
+          "description": "Candidate names; for an unknown issue type on create, the valid types."
+        },
+        "available_targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "x-untrusted": true
+          }
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/attempt_id"
+        },
+        "field": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "x-untrusted": true
+          }
+        },
+        "option": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "plan": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/plan"
+            },
+            {
+              "$ref": "#/$defs/bulk_plan"
+            }
+          ]
+        },
+        "result": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/result"
+            },
+            {
+              "$ref": "#/$defs/bulk_result"
+            }
+          ]
+        },
+        "hook": {
+          "$ref": "#/$defs/hook_name"
+        },
+        "escalated_hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hook_name"
+          },
+          "uniqueItems": true
+        },
+        "hook_stderr": {
+          "type": "string",
+          "maxLength": 4096,
+          "x-untrusted": true
+        },
+        "decision_ids": {
+          "$ref": "#/$defs/decision_ids"
+        },
+        "existing_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+        },
+        "existing_key": {
+          "$ref": "#/$defs/key"
+        },
+        "current_status": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "expected_status": {
+          "type": "string",
+          "maxLength": 256,
+          "x-untrusted": true
+        },
+        "reason_hint": {
+          "enum": [
+            "needs_assignee"
+          ]
+        },
+        "required_fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "kind": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "allowed_values": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "kind"
+            ]
+          }
+        },
+        "token_env": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+        },
+        "errorMessages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 4096,
+            "x-untrusted": true
+          }
+        },
+        "field_errors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096,
+            "x-untrusted": true
+          },
+          "x-untrusted": true,
+          "description": "The provider's field errors, keyed by field."
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/key"
+              },
+              "error": {
+                "$ref": "#/$defs/error_body"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "error"
+            ]
+          },
+          "description": "get with several keys, none readable: the per-key errors, the same shape as get.json."
+        },
+        "rate_limit": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "remaining": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "limit",
+            "remaining"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [],
+      "description": "The structured part of an error; which keys appear depends on the code."
+    },
+    "ticket": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/key"
+        },
+        "site": {
+          "$ref": "#/$defs/site_name"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "id": {
+          "$ref": "#/$defs/provider_id"
+        },
+        "requested_key": {
+          "$ref": "#/$defs/key"
+        },
+        "type": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "subtask": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "subtask"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 4096,
+          "x-untrusted": true
+        },
+        "description": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 1000000,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Untrusted Markdown rendered from the provider's rich text."
+        },
+        "description_adf": {
+          "oneOf": [
+            {
+              "type": "object",
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only with --include-adf. A sanitized copy of the provider's document; null when the ticket has no description."
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "resolution": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "assignee": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reporter": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "rank": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "rank"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "estimate": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "acceptance_criteria": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 1000000,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "x-untrusted": true
+          }
+        },
+        "sprints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sprint_ref"
+          }
+        },
+        "parent": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/parent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "epic": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/parent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/link"
+          }
+        },
+        "blocked": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "by": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/key"
+              },
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "by"
+          ]
+        },
+        "due_date": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolved": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "comments": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/comment"
+              }
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "items",
+            "total",
+            "truncated"
+          ]
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/provider_id"
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 1024,
+                "x-untrusted": true
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mime": {
+                "type": "string",
+                "maxLength": 256
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "size",
+              "mime"
+            ]
+          }
+        },
+        "fields": {
+          "type": "object",
+          "x-untrusted": true,
+          "description": "The configured extra fields, converted by schema; keys are the configured extra names."
+        },
+        "incomplete": {
+          "$ref": "#/$defs/incomplete"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "site"
+      ],
+      "description": "The ticket object. get and search print it; only the requested --fields (and key and site) are present, so every other property is optional."
+    },
+    "changelog_value": {
+      "description": "One side of a changed field: null (no value), text, a list of labels, an account (assignee, reporter) or a list of sprints. The kind follows the field, never the content.",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "maxLength": 1000000,
+          "x-untrusted": true
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "x-untrusted": true
+          },
+          "maxItems": 1000
+        },
+        {
+          "$ref": "#/$defs/account"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "name": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 256,
+                    "x-untrusted": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name"
+            ]
+          },
+          "maxItems": 1000
+        }
+      ]
+    },
+    "changelog_item": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "x-untrusted": true,
+          "description": "The logical or extra field name when the site maps the field, else the provider's display name; never a custom field id."
+        },
+        "from": {
+          "$ref": "#/$defs/changelog_value"
+        },
+        "to": {
+          "$ref": "#/$defs/changelog_value"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "from",
+        "to"
+      ]
+    },
+    "changelog_entry": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/provider_id"
+        },
+        "author": {
+          "$ref": "#/$defs/account"
+        },
+        "created": {
+          "$ref": "#/$defs/ts"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/changelog_item"
+          },
+          "maxItems": 200
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "author",
+        "created",
+        "items"
+      ]
+    },
+    "audit_action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/action"
+        },
+        {
+          "const": "bulk"
+        }
+      ],
+      "description": "An audit record's action: a write action, or bulk for the batch record of sprint add-many and sprint remove-many."
+    },
+    "audit_step_kind": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/step_kind"
+        },
+        {
+          "const": "bulk"
+        }
+      ],
+      "description": "An audit record's step kind: a plan step kind, or bulk for the batch record."
+    },
+    "bulk_action": {
+      "enum": [
+        "sprint_add",
+        "sprint_remove"
+      ],
+      "description": "The actions a batch can run."
+    },
+    "bulk_plan": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/bulk_action"
+        },
+        "site": {
+          "$ref": "#/$defs/site_name"
+        },
+        "actor": {
+          "$ref": "#/$defs/actor"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "changing": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "description": "The tickets whose plan has steps."
+        },
+        "tickets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/plan"
+          },
+          "description": "Each ticket's own plan object, in the order given; one with empty steps is unchanged."
+        },
+        "plan_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "site",
+        "actor",
+        "count",
+        "changing",
+        "tickets",
+        "plan_sha256"
+      ],
+      "description": "The combined plan of sprint add-many and sprint remove-many. plan_sha256 is the sha256 of the canonical JSON of {v: 1, bulk: true, action, site, tickets: [{key, plan_sha256}]}."
+    },
+    "bulk_result": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/bulk_action"
+        },
+        "site": {
+          "$ref": "#/$defs/site_name"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "plan_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "true when no ticket is failed, outcome_unknown or not_run; the only case of exit 0."
+        },
+        "changed": {
+          "type": "boolean",
+          "description": "true when any ticket's provider write landed."
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            },
+            "outcome_unknown": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            },
+            "not_run": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ok",
+            "unchanged",
+            "failed",
+            "outcome_unknown",
+            "not_run"
+          ]
+        },
+        "tickets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/key"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "unchanged",
+                  "failed",
+                  "outcome_unknown",
+                  "not_run"
+                ]
+              },
+              "result": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/result"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "error": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/error_body"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "status",
+              "result",
+              "error"
+            ]
+          }
+        },
+        "attempt_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/attempt_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "$ref": "#/$defs/warnings"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "site",
+        "count",
+        "plan_sha256",
+        "complete",
+        "changed",
+        "counts",
+        "tickets",
+        "attempt_id",
+        "warnings"
+      ],
+      "description": "The outcome of sprint add-many and sprint remove-many: exit 0 only when complete. Otherwise it is printed in details.result of an exit 12 envelope. status ok: a write landed; unchanged: nothing was sent; failed: a definite error (error); outcome_unknown: the write may have landed and is never resent; not_run: stopped by an earlier failure. result is the single-ticket result object for ok and unchanged."
+    }
+  }
+}

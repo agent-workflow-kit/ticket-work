@@ -1,0 +1,8 @@
+{
+  "repo": "host.example/org/repo",
+  "clone_path": "/work/repo",
+  "common_dir": "/work/repo",
+  "source": "config",
+  "fetch_url": "fetch_url",
+  "default_branch": "default_branch"
+}

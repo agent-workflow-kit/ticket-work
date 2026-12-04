@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.fakes import FakeTools
 
 
 @pytest.fixture(autouse=True)
@@ -32,3 +35,17 @@ def private_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     ]:
         monkeypatch.delenv(name)
     return home
+
+
+@pytest.fixture
+def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeTools]:
+    """The six fake sibling binaries on an otherwise empty PATH.
+
+    Teardown kills a fake that is still hanging (exactly the PIDs it logged) and fails the test
+    when a fake answered with something that does not fit the pinned sibling schemas.
+    """
+    tools = FakeTools(tmp_path / "fakes")
+    monkeypatch.setenv("PATH", str(tools.bin))
+    yield tools
+    tools.stop_leftovers()
+    assert tools.violations() == []

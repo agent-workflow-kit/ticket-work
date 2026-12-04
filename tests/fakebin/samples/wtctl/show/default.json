@@ -1,0 +1,42 @@
+{
+  "id": "wt-abcdefgh",
+  "object_type": "worktree",
+  "owned": false,
+  "state": "active",
+  "repo": "host.example/org/repo",
+  "clone_path": "/work/repo",
+  "common_dir": "/work/repo",
+  "admin_dir": "/work/repo",
+  "common_id": "1:2",
+  "dir_id": "1:2",
+  "base_dir": null,
+  "root_id": null,
+  "path": "/work/repo",
+  "name": "main",
+  "branch": "text",
+  "created_branch": false,
+  "base": "base",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_at_create": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "source": null,
+  "depth": null,
+  "fetch_url": "fetch_url",
+  "remote": "remote",
+  "labels": [],
+  "holders": [],
+  "sparse": [
+    "sparse"
+  ],
+  "baseline_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "bootstrap": {
+    "state": "none",
+    "steps": [],
+    "created_paths_count": 0
+  },
+  "created": "2026-11-03T10:00:00Z",
+  "updated": "2026-11-03T10:00:00Z",
+  "missing_since": null,
+  "removed_at": null,
+  "last_error": null
+}

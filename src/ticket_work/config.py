@@ -26,7 +26,6 @@ import math
 import os
 import pwd
 import re
-import socket
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -122,9 +121,10 @@ def _os_user() -> str:
 
 
 def _hostname() -> str:
+    # os.uname, not the socket module: only the gateway may touch sockets.
     try:
-        return socket.gethostname()
-    except OSError:
+        return os.uname().nodename
+    except (AttributeError, OSError):
         return ""
 
 

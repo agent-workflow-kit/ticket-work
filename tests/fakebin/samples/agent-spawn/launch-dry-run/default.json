@@ -1,0 +1,49 @@
+{
+  "dry_run": true,
+  "resume": false,
+  "agent_settings": {
+    "kind": "implement",
+    "mode": "interactive",
+    "placement": "window",
+    "term_placement": "left",
+    "name": "implement abcdef",
+    "repo": "host.example/org/repo",
+    "worktree": "new",
+    "branch": "feature",
+    "base": "main",
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "detach": false,
+    "worktree_name": "wt",
+    "no_bootstrap": false,
+    "copy_env": false,
+    "cwd": "session-dir",
+    "labels": [],
+    "skill": "skill",
+    "has_prompt": false,
+    "input_names": [],
+    "plugin_dirs": [],
+    "promote": false,
+    "ephemeral": false,
+    "wait": false,
+    "wait_timeout": null
+  },
+  "reads_third_party": false,
+  "session_plan": {},
+  "would_refuse": null,
+  "tools": {
+    "claude-session": [
+      "claude-session"
+    ],
+    "termctl": [
+      "termctl"
+    ],
+    "wtctl": [
+      "wtctl"
+    ]
+  },
+  "worktree_plan": {},
+  "term_plan": {},
+  "session_start_argv": [],
+  "hooks": [],
+  "warnings": []
+}
