@@ -12,6 +12,8 @@ from typing import Any
 
 from . import actor as actor_module
 from .config import Config, ConfigError, load_config
+from .gateway import Gateway
+from .store import Store
 
 
 class ContextError(Exception):
@@ -32,10 +34,17 @@ class Context:
     config_error: ConfigError | None
     actor: str
     tty: bool
+    gateway: Gateway | None = None
 
     @property
     def human(self) -> bool:
         return actor_module.is_human(self.actor)
+
+    def open_store(self) -> Store:
+        """The state store of this configuration's ``instance``; ``StateError`` when the state
+        directory is unsafe, newer than this tool, or was created for another instance."""
+        assert self.config is not None
+        return Store.open(self.config.data["instance"])
 
 
 def _config_context_error(exc: ConfigError) -> ContextError:
@@ -59,6 +68,7 @@ def build_context(args: argparse.Namespace) -> Context:
         config_error=config_error,
         actor=actor_module.resolve_actor(args.actor, me_name, tty=tty),
         tty=tty,
+        gateway=Gateway.from_config(config.data) if config is not None else None,
     )
     _check_human_only(args, context)
     _check_boards(args, context)
