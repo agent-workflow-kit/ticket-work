@@ -387,6 +387,49 @@ def test_unwritable_stdout_keeps_the_intended_exit_code(tmp_path: Path) -> None:
             assert json.loads(done.stderr)["error"]["code"] in ("internal", "invalid_argument")
 
 
+def test_unbuffered_unwritable_stdout_keeps_the_computed_usage_exit_code(tmp_path: Path) -> None:
+    if not os.path.exists("/dev/full"):
+        pytest.skip("needs /dev/full")
+    with open("/dev/full", "w", encoding="utf-8") as full:
+        done = subprocess.run(
+            [sys.executable, "-m", "ticket_work", "--json", "bogus"],
+            stdout=full,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**isolated_env(tmp_path), "PYTHONUNBUFFERED": "1"},
+            cwd=tmp_path,
+            timeout=60,
+            check=False,
+        )
+    assert done.returncode == 2, done.stderr
+    assert json.loads(done.stderr)["error"]["code"] == "invalid_argument"
+
+
+def test_unwritable_stderr_keeps_the_intended_exit_code(tmp_path: Path) -> None:
+    if not os.path.exists("/dev/full"):
+        pytest.skip("needs /dev/full")
+    with open("/dev/full", "w", encoding="utf-8") as full:
+        done = subprocess.run(
+            [sys.executable, "-m", "ticket_work", "sync"],
+            stdout=subprocess.PIPE,
+            stderr=full,
+            text=True,
+            env=isolated_env(tmp_path),
+            cwd=tmp_path,
+            timeout=60,
+            check=False,
+        )
+    assert done.returncode == 1
+
+
+def test_usage_error_does_not_edit_echoed_user_input() -> None:
+    with pytest.raises(UsageError) as info:
+        parse_arguments(["a, '_job'"])
+    message = str(info.value)
+    assert "a, '_job'" in message
+    assert "'validate')" in message
+
+
 def test_live_marked_tests_are_deselected_by_default(tmp_path: Path) -> None:
     (tmp_path / "test_sample.py").write_text(
         textwrap.dedent(

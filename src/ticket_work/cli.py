@@ -12,8 +12,8 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
-from typing import Any, NoReturn
+from collections.abc import Callable, Iterator
+from typing import Any, NoReturn, TextIO
 
 from . import __version__
 
@@ -91,11 +91,15 @@ class _Parser(argparse.ArgumentParser):
     """ArgumentParser that raises instead of printing usage and exiting."""
 
     def error(self, message: str) -> NoReturn:
-        # argparse lists every registered subcommand in "invalid choice"; the internal ones
-        # are registered without help, so keep them out of the text too.
-        for name in INTERNAL_COMMANDS:
-            message = message.replace(f", '{name}'", "").replace(f"'{name}', ", "")
         raise UsageError(message)
+
+
+class _VisibleChoices(dict[str, argparse.ArgumentParser]):
+    """Subcommand choices whose iteration, which argparse lists in "invalid choice", skips the
+    internal commands; lookup, membership and `values()` still include them."""
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name in super().__iter__() if name not in INTERNAL_COMMANDS)
 
 
 def _actor(value: str) -> str:
@@ -246,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("_job")
     p.add_argument("work_id", metavar="WORK_ID")
 
+    # Parsing uses the original name map; only the listing in error text changes.
+    sub.choices = _VisibleChoices(sub.choices)  # pyright: ignore[reportAttributeAccessIssue]
     return parser
 
 
@@ -301,15 +307,23 @@ def _fail(
     details: dict[str, Any] | None,
     as_json: bool,
 ) -> int:
+    # An unwritable stream must not replace the computed exit code.
     if as_json:
         text = json.dumps(error_envelope(code, message, reason=reason, details=details))
-        print(text, file=sys.stderr)
-        print(text)
+        _print_quietly(text, sys.stderr)
+        _print_quietly(text, sys.stdout)
     else:
         suffix = f" ({reason})" if reason else ""
         # TODO(#7): route untrusted text through the output sanitizer.
-        print(f"{PROG}: error: {code}{suffix}: {message}", file=sys.stderr)
+        _print_quietly(f"{PROG}: error: {code}{suffix}: {message}", sys.stderr)
     return exit_code
+
+
+def _print_quietly(text: str, stream: TextIO) -> None:
+    try:
+        print(text, file=stream)
+    except OSError:
+        pass
 
 
 def _not_implemented(args: argparse.Namespace) -> int:
@@ -378,16 +392,21 @@ def wants_json(arguments: list[str]) -> bool:
     return False
 
 
-def _flush_stdout() -> None:
-    """Flush stdout; when it cannot be written (a full disk, a closed pipe) discard the rest so
-    the interpreter's exit flush does not replace the exit code with 120."""
+def _flush_stream(stream: TextIO) -> None:
+    """Flush a stream; when it cannot be written (a full disk, a closed pipe) discard the rest
+    so the interpreter's exit flush does not replace the exit code with 120."""
     try:
-        sys.stdout.flush()
+        stream.flush()
     except OSError:
         try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
         except (OSError, ValueError):
             pass
+
+
+def _flush_streams() -> None:
+    _flush_stream(sys.stdout)
+    _flush_stream(sys.stderr)
 
 
 def _run(arguments: list[str]) -> int:
@@ -411,5 +430,5 @@ def main(argv: list[str] | None = None) -> int:
         code = _run(arguments)
     except OSError:
         code = EXIT_INTERNAL
-    _flush_stdout()
+    _flush_streams()
     return code
