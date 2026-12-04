@@ -169,7 +169,7 @@ Every lower tool failure is wrapped as exit 12 with `tool`, `lower_code` and `lo
 
 ## Dependencies of the tool itself
 
-`pyyaml` (config; the standard library cannot read YAML) and `pydantic` (config validation), as every tool of the set; everything else is the standard library (`argparse`, `sqlite3`, `subprocess`). No TUI in 0.x.
+`pyyaml` (config; the standard library cannot read YAML) and `pydantic` (config validation), as every tool of the set; everything else is the standard library (`argparse`, `sqlite3`, `subprocess`). No TUI in 0.x. Development only: `jsonschema` (with its `referencing` dependency) validates every `--json` output, hook payload and record against `schemas/` in tests; it is not a runtime dependency.
 
 ## Platforms
 
