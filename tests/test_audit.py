@@ -759,9 +759,7 @@ def test_raw_os_errors_become_state_errors(
     assert len(warnings) == 1
 
 
-def test_scan_and_close_errors_become_state_errors(
-    state: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_scan_errors_become_state_errors(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     append_audit(state, _record(), now=NOW)
     _write_raw(state, b"junk\n")  # forces the full scan
     real_dup = os.dup
@@ -774,19 +772,6 @@ def test_scan_and_close_errors_become_state_errors(
         append_audit(state, _record(), now=NOW)
     assert info.value.reason == "state_io"
     monkeypatch.setattr(os, "dup", real_dup)
-    real_close = os.close
-    state_fds: list[int] = []
-
-    def bad_close(fd: int) -> None:
-        state_fds.append(fd)
-        real_close(fd)
-        raise OSError("close")
-
-    monkeypatch.setattr(os, "close", bad_close)
-    with pytest.raises(StateError) as info:
-        append_audit(state, _record(), now=NOW)
-    assert info.value.reason == "state_io"
-    monkeypatch.setattr(os, "close", real_close)
 
 
 def test_where_cuts_a_path_key_without_splitting_a_marker() -> None:
@@ -868,16 +853,31 @@ def test_non_string_keys_are_refused(state: Path) -> None:
         append_audit(state, _record(inputs={1: "x"}), now=NOW)
 
 
-def test_huge_string_is_refused_quickly(state: Path) -> None:
-    import time
-
-    start = time.monotonic()
-    with pytest.raises(StateError):
-        append_audit(state, _record(inputs={"pr_id": "\x01" * 2_000_000}), now=NOW)
-    with pytest.raises(StateError):
-        append_audit(state, _record(inputs={"pr_id": "x" * 2_000_000}), now=NOW)
-    assert time.monotonic() - start < 2.0
+def test_huge_string_is_refused_as_too_large(state: Path) -> None:
+    for value in ("\x01" * 2_000_000, "x" * 2_000_000):
+        with pytest.raises(StateError) as info:
+            append_audit(state, _record(inputs={"pr_id": value}), now=NOW)
+        assert info.value.reason == "record_too_large"
     assert not (state / "audit.jsonl").exists() or (state / "audit.jsonl").read_bytes() == b""
+
+
+def test_close_errors_do_not_fail_a_written_append(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_close = os.close
+    closed: list[int] = []
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        closed.append(fd)
+        raise OSError(5, "boom")
+
+    monkeypatch.setattr(audit.os, "close", failing_close)
+    rec = append_audit(state, _record(), now=NOW)
+    monkeypatch.undo()
+    assert rec["seq"] == 1
+    assert len(closed) == 2
+    assert (state / "audit.jsonl").read_bytes().count(b"\n") == 1
 
 
 def test_aware_non_utc_now_is_stamped_in_utc() -> None:

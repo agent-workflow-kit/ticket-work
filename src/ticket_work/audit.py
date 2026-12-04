@@ -167,10 +167,11 @@ def _lock(fd: int, timeout: float) -> None:
 
 
 def _close(fd: int) -> None:
+    """Cleanup close: data is already written and synced, so a failure must not mask anything."""
     try:
         os.close(fd)
-    except OSError as exc:
-        raise StateError("state_io", "cannot close the file") from exc
+    except OSError:
+        pass
 
 
 def _open_file(dir_fd: int, name: str) -> tuple[int, bool]:
