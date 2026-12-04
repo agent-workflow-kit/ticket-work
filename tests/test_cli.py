@@ -427,7 +427,12 @@ def test_usage_error_does_not_edit_echoed_user_input() -> None:
         parse_arguments(["a, '_job'"])
     message = str(info.value)
     assert "a, '_job'" in message
-    assert "'validate')" in message
+    # The choices list (whose quoting differs between Python versions) names the public
+    # commands and never the internal one.
+    assert "choose from" in message
+    choices = message.split("choose from", 1)[1]
+    assert "validate" in choices
+    assert "_job" not in choices
 
 
 def test_live_marked_tests_are_deselected_by_default(tmp_path: Path) -> None:
