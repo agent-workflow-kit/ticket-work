@@ -38,11 +38,27 @@ def _unsafe(why: str) -> StateError:
     return StateError("unsafe_state_dir", f"the state directory is not safe: {why}")
 
 
+def _make_parents(path: Path) -> None:
+    """Create the missing ancestors of the state directory with mode 0700 (``Path.mkdir`` would
+    create them with the default mode). An existing ancestor is left as it is."""
+    missing: list[Path] = []
+    while not path.exists():
+        missing.append(path)
+        if path.parent == path:
+            break
+        path = path.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+
+
 def open_state_dir(path: Path, *, create: bool = True) -> int:
     """Open ``path`` as a directory descriptor after the safety checks; the caller closes it."""
     if create:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _make_parents(path.parent)
             os.mkdir(path, 0o700)
         except FileExistsError:
             pass
@@ -58,6 +74,9 @@ def open_state_dir(path: Path, *, create: bool = True) -> int:
             raise _unsafe("it belongs to another user")
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise _unsafe("it is writable by group or others")
+    except OSError as exc:
+        os.close(fd)
+        raise StateError("state_io", "cannot inspect the state directory") from exc
     except BaseException:
         os.close(fd)
         raise

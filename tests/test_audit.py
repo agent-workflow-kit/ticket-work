@@ -7,14 +7,16 @@ import multiprocessing
 import os
 import re
 import stat
-from datetime import UTC, datetime
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.helpers import SCHEMAS_DIR, assert_golden, validate_against
-from ticket_work import audit
+from ticket_work import audit, schemafiles, statedir
 from ticket_work.audit import Attempt, StateError, append_audit, append_log
 from ticket_work.statedir import state_dir_path
 
@@ -560,3 +562,395 @@ def test_log_seq_is_independent_of_audit_seq(state: Path) -> None:
     append_audit(state, _record(), now=NOW)
     append_log(state, LOG_RECORDS[1], now=NOW)
     assert _lines(state, "log.jsonl")[0]["seq"] == 1
+
+
+# --- review round 1 ------------------------------------------------------------------------
+
+
+def _write_raw(state: Path, data: bytes) -> None:
+    with (state / "audit.jsonl").open("ab") as fh:
+        fh.write(data)
+
+
+def test_state_dir_rule_is_pinned_0755_accepted_0775_refused(state: Path) -> None:
+    state.mkdir()
+    state.chmod(0o755)
+    assert append_audit(state, _record(), now=NOW)["seq"] == 1
+    state.chmod(0o775)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "unsafe_state_dir"
+
+
+@pytest.mark.parametrize("mode", [0o660, 0o602, 0o666])
+def test_existing_file_writable_by_group_or_others_is_refused(state: Path, mode: int) -> None:
+    append_audit(state, _record(), now=NOW)
+    (state / "audit.jsonl").chmod(mode)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "unsafe_state_dir"
+    assert len((state / "audit.jsonl").read_text().splitlines()) == 1
+
+
+def test_existing_log_file_writable_by_others_warns(state: Path) -> None:
+    assert append_log(state, LOG_RECORDS[1], now=NOW, warn=lambda _m: None) is None
+    (state / "log.jsonl").chmod(0o666)
+    assert append_log(state, LOG_RECORDS[1], now=NOW, warn=lambda _m: None) is not None
+
+
+@pytest.mark.parametrize(
+    ("result", "changed"),
+    [
+        ("attempted", False),
+        ("attempted", True),
+        ("unknown", True),
+        ("unknown", False),
+        ("ok", None),
+        ("failed", None),
+        ("partial", None),
+    ],
+)
+def test_changed_rule_is_enforced_by_the_writer(
+    state: Path, result: str, changed: bool | None
+) -> None:
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(result=result, changed=changed), now=NOW)
+    assert info.value.reason == "record_invalid"
+    assert not (state / "audit.jsonl").exists() or (state / "audit.jsonl").read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("result", "changed"),
+    [("attempted", None), ("unknown", None), ("ok", True), ("failed", False), ("partial", True)],
+)
+def test_changed_rule_accepts_the_valid_pairs(
+    state: Path, result: str, changed: bool | None
+) -> None:
+    assert append_audit(state, _record(result=result, changed=changed), now=NOW)["seq"] == 1
+
+
+@pytest.mark.parametrize("bad", [5, None, [1], "text", b"x"])
+def test_non_mapping_record_raises_state_error(state: Path, bad: Any) -> None:
+    with pytest.raises(StateError) as info:
+        append_audit(state, bad, now=NOW)
+    assert info.value.reason == "record_invalid"
+    assert append_log(state, bad, warn=lambda _m: None) is not None
+
+
+def test_nothing_in_src_prints_outside_the_cli_and_the_audit_writer() -> None:
+    src = Path(audit.__file__).parent
+    pattern = re.compile(r"\bprint\(|sys\.stdout|sys\.stderr\.write|sys\.stderr\)")
+    offenders = [
+        f"{path.name}:{number}"
+        for path in sorted(src.glob("*.py"))
+        if path.name not in {"cli.py", "audit.py"}
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert offenders == []
+
+
+def test_parent_that_is_a_regular_file_is_a_state_io_error(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("")
+    for path in (blocker / "state", blocker / "a" / "state"):
+        with pytest.raises(StateError) as info:
+            statedir.open_state_dir(path)
+        assert info.value.reason == "state_io"
+
+
+def test_missing_parent_directories_are_created_0700(tmp_path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        target = tmp_path / "a" / "b" / "state"
+        os.close(statedir.open_state_dir(target))
+    finally:
+        os.umask(old)
+    for directory in (tmp_path / "a", tmp_path / "a" / "b", target):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def _record_fsyncs(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Every fsync call, as 'is the descriptor a directory'."""
+    seen: list[bool] = []
+    real = os.fsync
+
+    def spy(fd: int) -> None:
+        seen.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    return seen
+
+
+def test_directory_is_synced_when_the_first_record_is_an_unsynced_outcome(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _record_fsyncs(monkeypatch)
+    append_audit(state, _record(result="ok", changed=True), now=NOW)
+    assert seen == [True]
+    seen.clear()
+    append_audit(state, _record(result="ok", changed=True), now=NOW)
+    assert seen == []
+
+
+def test_directory_is_synced_when_the_first_record_is_a_log_record(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _record_fsyncs(monkeypatch)
+    assert append_log(state, LOG_RECORDS[1], now=NOW) is None
+    assert seen == [True]
+
+
+def test_directory_is_synced_when_an_empty_file_already_exists(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state.mkdir(mode=0o700)
+    (state / "audit.jsonl").touch(mode=0o600)
+    seen = _record_fsyncs(monkeypatch)
+    append_audit(state, _record(), now=NOW)
+    assert seen == [False]  # an existing file: no new directory entry to flush
+
+
+def test_failed_directory_sync_of_an_attempted_record_is_an_error(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.fsync
+
+    def spy(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("disk")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "state_io"
+
+
+def test_log_warn_callback_that_raises_never_propagates(state: Path) -> None:
+    def boom(_message: str) -> None:
+        raise RuntimeError("callback")
+
+    message = append_log(state, {"event": "nonsense"}, warn=boom)
+    assert message is not None
+
+
+@pytest.mark.parametrize("failing_call", [1, 2, 3])
+def test_raw_os_errors_become_state_errors(
+    state: Path, monkeypatch: pytest.MonkeyPatch, failing_call: int
+) -> None:
+    real = os.fstat
+    calls = []
+
+    def flaky(fd: int) -> os.stat_result:
+        calls.append(fd)
+        if len(calls) == failing_call:
+            raise OSError("fstat")
+        return real(fd)
+
+    monkeypatch.setattr(os, "fstat", flaky)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason in {"state_io"}
+    calls.clear()
+    warnings: list[str] = []
+    assert append_log(state, LOG_RECORDS[1], warn=warnings.append) is not None
+    assert len(warnings) == 1
+
+
+def test_scan_and_close_errors_become_state_errors(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    append_audit(state, _record(), now=NOW)
+    _write_raw(state, b"junk\n")  # forces the full scan
+    real_dup = os.dup
+
+    def bad_dup(fd: int) -> int:
+        raise OSError("dup")
+
+    monkeypatch.setattr(os, "dup", bad_dup)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "state_io"
+    monkeypatch.setattr(os, "dup", real_dup)
+    real_close = os.close
+    state_fds: list[int] = []
+
+    def bad_close(fd: int) -> None:
+        state_fds.append(fd)
+        real_close(fd)
+        raise OSError("close")
+
+    monkeypatch.setattr(os, "close", bad_close)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "state_io"
+    monkeypatch.setattr(os, "close", real_close)
+
+
+def test_where_cuts_a_path_key_without_splitting_a_marker() -> None:
+    class Err:
+        absolute_path = ("inputs", "\x01" * 30)
+
+    where = audit._where(Err())
+    assert len(where.split(".", 1)[1]) <= 64
+    assert re.sub(r"<U\+[0-9A-F]{4}>|<truncated>", "", where).count("<") == 0
+
+
+def test_top_level_failures_are_described_without_a_fake_field_name(state: Path) -> None:
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(extra=1), now=NOW)
+    assert str(info.value) == "record has an unknown field"
+    record = _record()
+    del record["actor"]
+    with pytest.raises(StateError) as info:
+        append_audit(state, record, now=NOW)
+    assert "record field record" not in str(info.value)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(actor="x"), now=NOW)
+    assert str(info.value) == "record field actor is invalid"
+
+
+@pytest.mark.parametrize(
+    "last",
+    [b'{"seq":true}', b'{"seq":9007199254740993}', b'{"seq":0}', b'{"seq":-4}', b'{"seq":2.5}'],
+)
+def test_last_line_with_an_unusable_seq_is_ignored_with_a_full_scan(
+    state: Path, last: bytes
+) -> None:
+    append_audit(state, _record(), now=NOW)
+    append_audit(state, _record(), now=NOW)
+    _write_raw(state, last + b"\n")
+    assert append_audit(state, _record(), now=NOW)["seq"] == 3
+
+
+def test_torn_tail_that_parses_with_a_low_seq_still_triggers_the_full_scan(state: Path) -> None:
+    for _ in range(3):
+        append_audit(state, _record(), now=NOW)
+    _write_raw(state, b'{"v":1,"seq":1}')  # parses, but has no newline: torn
+    assert append_audit(state, _record(), now=NOW)["seq"] == 4
+
+
+def test_oversized_line_in_the_scan_is_skipped_whole(state: Path) -> None:
+    append_audit(state, _record(), now=NOW)
+    # The text after the first scan chunk is itself valid JSON; it is part of the long line.
+    _write_raw(state, b"x" * audit._SCAN_LINE + b'{"seq":50}\n')
+    assert append_audit(state, _record(), now=NOW)["seq"] == 2
+
+
+def test_record_over_the_size_limit_is_refused(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audit, "MAX_RECORD_BYTES", 100)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "record_too_large"
+    assert not (state / "audit.jsonl").exists() or (state / "audit.jsonl").read_bytes() == b""
+
+
+def test_encoder_refuses_nan_and_infinity() -> None:
+    header: dict[str, object] = {"v": 1, "seq": 1, "ts": "1970-01-01T00:00:00Z"}
+    for value in (float("nan"), float("inf")):
+        with pytest.raises(StateError):
+            audit._encode("audit.json", header, {"inputs": {"pr_id": value}})
+
+
+def test_clean_sanitizes_string_keys_and_leaves_other_keys() -> None:
+    assert audit._clean({"a\x1b": "v\x07", 1: ("x", "\n")}) == {
+        "a<U+001B>": "v<U+0007>",
+        1: ["x", " "],
+    }
+
+
+def test_non_string_keys_are_refused(state: Path) -> None:
+    with pytest.raises(StateError):
+        append_audit(state, _record(inputs={1: "x"}), now=NOW)
+
+
+def test_huge_string_is_refused_quickly(state: Path) -> None:
+    import time
+
+    start = time.monotonic()
+    with pytest.raises(StateError):
+        append_audit(state, _record(inputs={"pr_id": "\x01" * 2_000_000}), now=NOW)
+    with pytest.raises(StateError):
+        append_audit(state, _record(inputs={"pr_id": "x" * 2_000_000}), now=NOW)
+    assert time.monotonic() - start < 2.0
+    assert not (state / "audit.jsonl").exists() or (state / "audit.jsonl").read_bytes() == b""
+
+
+def test_aware_non_utc_now_is_stamped_in_utc() -> None:
+    now = datetime(2026, 12, 4, 23, 30, 0, tzinfo=timezone(timedelta(hours=5)))
+    assert audit._timestamp(now) == "2026-12-04T18:30:00Z"
+
+
+def test_owner_check_of_the_state_dir(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state.mkdir(mode=0o700)
+    real = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real + 1)
+    with pytest.raises(StateError) as info:
+        statedir.open_state_dir(state)
+    assert info.value.reason == "unsafe_state_dir"
+
+
+def test_owner_check_of_the_audit_file(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    append_audit(state, _record(), now=NOW)
+    real = os.geteuid()
+    calls = iter([real])  # the state directory check sees the real user, the file check not
+    monkeypatch.setattr(os, "geteuid", lambda: next(calls, real + 1))
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "unsafe_state_dir"
+
+
+def test_audit_file_that_is_not_a_regular_file_is_refused(state: Path) -> None:
+    state.mkdir(mode=0o700)
+    os.mkfifo(state / "audit.jsonl", 0o600)
+    with pytest.raises(StateError) as info:
+        append_audit(state, _record(), now=NOW)
+    assert info.value.reason == "unsafe_state_dir"
+
+
+def test_schemafiles_patterns_match_the_whole_string_and_bool_is_no_integer() -> None:
+    check = schemafiles.validator("audit.json")
+    probe = {"v": 1, "seq": 1, "ts": "1970-01-01T00:00:00Z", **_record()}
+    assert check.is_valid(probe)
+    assert not check.is_valid({**probe, "actor": "human:me\n"})
+    assert not check.is_valid({**probe, "seq": True})
+    assert not check.is_valid({**probe, "seq": 1.0})
+
+
+_CRASH_SCRIPT = """
+import os, sys
+from pathlib import Path
+from ticket_work.audit import Attempt
+Attempt.begin(Path(sys.argv[1]), actor="auto:cron", decision_id=["d-1"], target="s:K-1",
+              action="launch", inputs={"work_id": "s:K-1"})
+os._exit(0)
+"""
+
+
+def test_crash_after_the_attempted_record_leaves_a_clean_resumable_file(
+    state: Path, tmp_path: Path
+) -> None:
+    env = {
+        "PATH": str(tmp_path / "no-such-bin"),
+        "HOME": str(tmp_path / "home"),
+        "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+        "PYTHONPATH": str(Path(audit.__file__).parent.parent),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", _CRASH_SCRIPT, str(state)],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    raw = (state / "audit.jsonl").read_bytes()
+    assert raw.endswith(b"\n")
+    (line,) = _lines(state)
+    assert line["result"] == "attempted" and line["seq"] == 1
+    assert append_audit(state, _record(result="ok", changed=True), now=NOW)["seq"] == 2

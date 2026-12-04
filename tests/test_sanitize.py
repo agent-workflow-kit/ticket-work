@@ -179,3 +179,28 @@ def test_sanitize_text_explicit_limit() -> None:
     out = sanitize_text("abcdefghijklmnopqrstuvwxyz", limit=20)
     assert len(out) == 20
     assert out.endswith(TRUNCATED)
+
+
+_EXPLICIT_CODE_POINTS = (
+    [0x034F, 0x115F, 0x1160, 0x16FE4, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFFFC]
+    + list(range(0x180B, 0x1810))
+    + list(range(0xFE00, 0xFE10))
+    + list(range(0xE0100, 0xE01F0))
+)
+
+
+@pytest.mark.parametrize("cp", _EXPLICIT_CODE_POINTS, ids=lambda cp: f"U+{cp:04X}")
+def test_every_explicit_invisible_code_point_is_a_marker(cp: int) -> None:
+    assert sanitize_line(f"a{chr(cp)}b") == f"a<U+{cp:04X}>b"
+
+
+@pytest.mark.parametrize("cp", [0x034E, 0x180A, 0x1810, 0xFE10])
+def test_neighbors_of_the_ranges_stay_visible(cp: int) -> None:
+    assert sanitize_line(f"a{chr(cp)}b") == f"a{chr(cp)}b"
+
+
+def test_sanitize_text_cuts_exactly_at_the_limit_whatever_the_overshoot() -> None:
+    for extra in (1, 2, 5, 3 * 20):
+        out = sanitize_text("\r\n" * (20 + extra), limit=20)
+        assert len(out) == 20 and out.endswith(TRUNCATED)
+    assert sanitize_text("\r\n" * 20, limit=20) == " " * 20

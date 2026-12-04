@@ -32,7 +32,7 @@ from typing import Any
 from jsonschema.exceptions import best_match
 
 from . import schemafiles
-from .sanitize import sanitize_line
+from .sanitize import cap_text, sanitize_line
 from .statedir import StateError, open_state_dir
 
 AUDIT_FILE = "audit.jsonl"
@@ -68,25 +68,47 @@ def _timestamp(now: datetime | None) -> str:
 # --- cleaning and validation -------------------------------------------------------------------
 
 
+def _line(text: str) -> str:
+    # Sanitizing never shortens text by more than half (CRLF to one character), so a string of
+    # more than twice the record limit cannot fit a record: refuse it without processing it.
+    if len(text) > 2 * MAX_RECORD_BYTES:
+        raise StateError("record_too_large", "the record is too large")
+    return sanitize_line(text)
+
+
 def _clean(node: object) -> object:
     """Sanitize every string (and key) of a JSON-like tree as a line."""
     if isinstance(node, str):
-        return sanitize_line(node)
+        return _line(node)
     if isinstance(node, Mapping):
-        return {(sanitize_line(k) if isinstance(k, str) else k): _clean(v) for k, v in node.items()}
+        return {(_line(k) if isinstance(k, str) else k): _clean(v) for k, v in node.items()}
     if isinstance(node, list | tuple):
         return [_clean(v) for v in node]
     return node
 
 
 def _where(error: Any) -> str:
-    parts = [p if isinstance(p, int) else sanitize_line(str(p))[:64] for p in error.absolute_path]
-    return ".".join(str(p) for p in parts) or "record"
+    parts = [
+        p if isinstance(p, int) else cap_text(sanitize_line(str(p)), 64)[0]
+        for p in error.absolute_path
+    ]
+    return ".".join(str(p) for p in parts)
+
+
+def _describe(error: Any) -> str:
+    where = _where(error)
+    if where:
+        return f"record field {where} is invalid"
+    if error.validator == "additionalProperties":
+        return "record has an unknown field"
+    return "record is invalid"
 
 
 def _prepare(schema_name: str, record: Mapping[str, object]) -> dict[str, object]:
     """The cleaned record, validated with placeholder header fields. The message of a failure
     names the field, never its value."""
+    if not isinstance(record, Mapping):
+        raise StateError("record_invalid", "the record must be a mapping")
     if any(k in record for k in _HEADER):
         raise StateError("record_invalid", "the caller must not set v, seq or ts")
     try:
@@ -97,7 +119,11 @@ def _prepare(schema_name: str, record: Mapping[str, object]) -> dict[str, object
     except (RecursionError, TypeError, AssertionError) as exc:
         raise StateError("record_invalid", "the record cannot be validated") from exc
     if error is not None:
-        raise StateError("record_invalid", f"record field {_where(error)} is invalid")
+        raise StateError("record_invalid", _describe(error))
+    if schema_name == "audit.json":
+        # `changed` is null while the outcome is not known (attempted, unknown), else a boolean.
+        if (cleaned["result"] in ("attempted", "unknown")) != (cleaned["changed"] is None):
+            raise StateError("record_invalid", "record field changed is invalid")
     return cleaned
 
 
@@ -140,20 +166,38 @@ def _lock(fd: int, timeout: float) -> None:
             raise StateError("state_io", "cannot lock the file") from exc
 
 
-def _open_file(dir_fd: int, name: str) -> int:
-    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+def _close(fd: int) -> None:
     try:
-        fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+        os.close(fd)
+    except OSError as exc:
+        raise StateError("state_io", "cannot close the file") from exc
+
+
+def _open_file(dir_fd: int, name: str) -> tuple[int, bool]:
+    """Open (creating) the file; the flag tells whether this call created it."""
+    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+    created = True
+    try:
+        try:
+            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            created = False
+            fd = os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:
         raise StateError("state_io", f"cannot open {name}") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             raise StateError("unsafe_state_dir", f"{name} is not a regular file of this user")
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise StateError("unsafe_state_dir", f"{name} is writable by group or others")
+    except OSError as exc:
+        os.close(fd)
+        raise StateError("state_io", f"cannot inspect {name}") from exc
     except BaseException:
         os.close(fd)
         raise
-    return fd
+    return fd, created
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -177,16 +221,19 @@ def _seq_of(line: bytes) -> int | None:
 
 def _scan_max_seq(fd: int) -> int:
     best = 0
-    with os.fdopen(os.dup(fd), "rb") as fh:
-        fh.seek(0)
-        while piece := fh.readline(_SCAN_LINE):
-            if not piece.endswith(b"\n") and len(piece) == _SCAN_LINE:
-                while (rest := fh.readline(_SCAN_LINE)) and not rest.endswith(b"\n"):
-                    pass
-                continue
-            seq = _seq_of(piece)
-            if seq is not None:
-                best = max(best, seq)
+    try:
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            fh.seek(0)
+            while piece := fh.readline(_SCAN_LINE):
+                if not piece.endswith(b"\n") and len(piece) == _SCAN_LINE:
+                    while (rest := fh.readline(_SCAN_LINE)) and not rest.endswith(b"\n"):
+                        pass
+                    continue
+                seq = _seq_of(piece)
+                if seq is not None:
+                    best = max(best, seq)
+    except OSError as exc:
+        raise StateError("state_io", "cannot scan the file") from exc
     return best
 
 
@@ -225,10 +272,13 @@ def _append(
     cleaned = _prepare(schema_name, record)
     dir_fd = open_state_dir(state_dir)
     try:
-        fd = _open_file(dir_fd, file_name)
+        fd, created = _open_file(dir_fd, file_name)
         try:
             _lock(fd, lock_timeout)
-            size = os.fstat(fd).st_size
+            try:
+                size = os.fstat(fd).st_size
+            except OSError as exc:
+                raise StateError("state_io", f"cannot inspect {file_name}") from exc
             seq, prefix = _next_seq(fd, size)
             header: dict[str, object] = {"v": 1, "seq": seq, "ts": _timestamp(now)}
             line = _encode(schema_name, header, cleaned)
@@ -236,15 +286,20 @@ def _append(
             if sync:
                 try:
                     os.fsync(fd)
-                    if size == 0:
-                        os.fsync(dir_fd)
                 except OSError as exc:
                     raise StateError("state_io", f"cannot sync {file_name}") from exc
+            if created:
+                # The new directory entry must survive a crash too, whatever the record type.
+                try:
+                    os.fsync(dir_fd)
+                except OSError as exc:
+                    if sync:
+                        raise StateError("state_io", f"cannot sync {file_name}") from exc
             return json.loads(line)
         finally:
-            os.close(fd)  # also releases the flock
+            _close(fd)  # also releases the flock
     finally:
-        os.close(dir_fd)
+        _close(dir_fd)
 
 
 # --- audit -------------------------------------------------------------------------------------
@@ -264,7 +319,7 @@ def append_audit(
         state_dir,
         record,
         now=now,
-        sync=record.get("result") == "attempted",
+        sync=isinstance(record, Mapping) and record.get("result") == "attempted",
         lock_timeout=lock_timeout,
     )
 
@@ -382,5 +437,8 @@ def append_log(
     else:
         return None
     message = sanitize_line(f"warning: the log was not written ({reason})")
-    warn(message)
+    try:
+        warn(message)
+    except Exception:  # a failing callback never fails the command either
+        pass
     return message
