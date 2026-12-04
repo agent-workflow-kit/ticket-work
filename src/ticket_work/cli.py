@@ -346,7 +346,7 @@ def _validate(args: argparse.Namespace) -> int:
     result = validate_offline(context.config, context.config_error, probe=args.probe)
     if result.problems:
         first = result.problems[0]["message"]
-        return _fail(
+        code = _fail(
             12,
             "lower_failed",
             f"validate found {len(result.problems)} problem(s); first: {first}",
@@ -354,6 +354,12 @@ def _validate(args: argparse.Namespace) -> int:
             details={"problems": result.problems, "warnings": result.warnings},
             as_json=args.json,
         )
+        if not args.json:
+            # The summary names the first problem; every problem follows, one line each.
+            for problem in result.problems:
+                line = sanitize_text(f"  {problem['code']}: {problem['message']}")
+                _print_quietly(line, sys.stderr)
+        return code
     if args.json:
         print(json.dumps(result.payload))
     elif not args.quiet:

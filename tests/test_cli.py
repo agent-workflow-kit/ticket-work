@@ -117,14 +117,22 @@ def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 @pytest.mark.parametrize("argv", VALID_INVOCATIONS, ids=lambda a: " ".join(a))
-def test_every_documented_form_parses(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+def test_every_documented_form_parses(
+    argv: list[str], capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
     # A parsed command reaches the dispatcher; commands are not implemented yet, so the
     # outcome is the not_implemented error (exit 1), never a usage error (exit 2).
+    if argv[0] == "validate":  # implemented (#10): an explicit valid config passes, exit 0
+        valid = tmp_path / "valid.yaml"
+        valid.write_text(
+            BOARD_CONFIG + "    status_map:\n      started: {to: Doing, from: [Todo]}\n",
+            encoding="utf-8",
+        )
+        assert main(["--json", "--config", str(valid), *argv]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        return
     code = main(["--json", *argv])
     out = capsys.readouterr().out
-    if argv[0] == "validate":  # implemented: 0, or 12 with problems (#10)
-        assert code in (0, 12)
-        return
     assert code == 1
     assert _envelope(out)["reason"] == "not_implemented"
 
@@ -138,8 +146,9 @@ def test_global_flags_accepted_after_the_command(
         for i, f in enumerate(_global_flags(tmp_path))
         if f != "--hook" and GLOBAL_FLAGS[i - 1] != "--hook"
     ]
-    expected = {0, 12} if command == "validate" else {1}  # validate is implemented (#10)
-    assert main([command, *flags]) in expected
+    # validate is implemented (#10): the autouse config has no `started` rule, so it exits 12.
+    expected = 12 if command == "validate" else 1
+    assert main([command, *flags]) == expected
     capsys.readouterr()
 
 

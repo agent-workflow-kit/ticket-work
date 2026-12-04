@@ -20,9 +20,8 @@ from .sanitize import sanitize_text
 from .statedir import state_dir_path
 
 MAX_MESSAGE = 1024
-PROBE_NOT_IMPLEMENTED = (
-    "--probe checks run no sibling tool yet; only the offline checks were made (TODO(#22))"
-)
+# TODO(#22): --probe runs the sibling tools; until then it only adds this warning.
+PROBE_NOT_IMPLEMENTED = "--probe checks run no sibling tool yet; only the offline checks were made"
 
 
 @dataclass(frozen=True)
@@ -51,48 +50,85 @@ def config_problems(error: ConfigError) -> list[dict[str, Any]]:
         text = f"{error.key}: {error}" if error.key else str(error)
         return [_note("invalid_config", text)]
     return [
-        _note("invalid_config", f"{item.get('key') or error.key}: {item.get('message', '')}")
+        _note(
+            "invalid_config",
+            f"{item.get('key') or error.key}: {item.get('message', '')}",
+            board=_board_of(item.get("key") or error.key),
+        )
         for item in error.errors
     ]
 
 
-def check_jobs_dir(state_dir: Path) -> dict[str, Any] | None:
-    """``<state dir>/jobs`` exists as a private directory of this user, or could be created:
-    the nearest existing ancestor is a directory this user may write to. Nothing is created."""
-    jobs = state_dir / "jobs"
-    try:
-        info = os.lstat(jobs)
-    except FileNotFoundError:
-        return _check_creatable(jobs)
-    except OSError:
-        return _note("jobs_dir_unusable", "the jobs directory cannot be inspected")
+def _board_of(key: str | None) -> str | None:
+    """``boards.<name>.<rest>`` -> ``<name>``; any other key names no board."""
+    parts = (key or "").split(".")
+    return parts[1] if len(parts) >= 3 and parts[0] == "boards" and parts[1] else None
+
+
+def _unusable(message: str) -> dict[str, Any]:
+    return _note("jobs_dir_unusable", message)
+
+
+def _check_private_dir(path: Path, what: str) -> dict[str, Any] | None:
+    """The checks of ``statedir.open_state_dir`` on an existing ``path``: a plain directory (not
+    a symbolic link) of this user that group and others cannot write. ``FileNotFoundError``
+    propagates; the caller decides what a missing directory means."""
+    info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return _note("jobs_dir_unusable", "the jobs directory is not a plain directory")
+        return _unusable(f"the {what} is not a plain directory")
     if info.st_uid != os.geteuid():
-        return _note("jobs_dir_unusable", "the jobs directory belongs to another user")
+        return _unusable(f"the {what} belongs to another user")
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return _note("jobs_dir_unusable", "the jobs directory is writable by group or others")
-    if not os.access(jobs, os.R_OK | os.W_OK | os.X_OK):
-        return _note("jobs_dir_unusable", "the jobs directory is not usable by this user")
+        return _unusable(f"the {what} is writable by group or others")
     return None
 
 
-def _check_creatable(jobs: Path) -> dict[str, Any] | None:
-    ancestor = jobs.parent
-    while True:
-        try:
-            info = os.lstat(ancestor)
-        except FileNotFoundError:
-            if ancestor.parent == ancestor:
-                break
-            ancestor = ancestor.parent
-            continue
-        except OSError:
+def check_jobs_dir(state_dir: Path) -> dict[str, Any] | None:
+    """The state directory and ``<state dir>/jobs`` are, when they exist, private directories of
+    this user (the rules of ``statedir.open_state_dir``); when they do not, they could be created:
+    the nearest existing ancestor is a directory this user may write to. Nothing is created.
+    Symbolic links above the state directory are followed."""
+    jobs = state_dir / "jobs"
+    state_exists = False
+    try:
+        found = _check_private_dir(state_dir, "state directory")
+        if found is not None:
+            return found
+        state_exists = True
+        found = _check_private_dir(jobs, "jobs directory")
+        if found is not None:
+            return found
+        if not os.access(jobs, os.R_OK | os.W_OK | os.X_OK):
+            return _unusable("the jobs directory is not usable by this user")
+        return None
+    except FileNotFoundError:
+        # Either the state directory is missing (so is jobs) or only jobs is.
+        return _check_creatable(jobs, missing_state=not state_exists)
+    except (OSError, ValueError):
+        return _unusable("the state or jobs directory cannot be inspected")
+
+
+def _check_creatable(jobs: Path, *, missing_state: bool) -> dict[str, Any] | None:
+    ancestor = jobs.parent.parent if missing_state else jobs.parent
+    try:
+        while True:
+            try:
+                info = os.stat(ancestor)  # follows symbolic links
+            except FileNotFoundError:
+                try:
+                    os.lstat(ancestor)
+                except FileNotFoundError:
+                    if ancestor.parent == ancestor:
+                        break
+                    ancestor = ancestor.parent
+                    continue
+                break  # a dangling symbolic link is not walked past
+            if stat.S_ISDIR(info.st_mode) and os.access(ancestor, os.W_OK | os.X_OK):
+                return None
             break
-        if stat.S_ISDIR(info.st_mode) and os.access(ancestor, os.W_OK | os.X_OK):
-            return None
-        break
-    return _note("jobs_dir_unusable", "the jobs directory does not exist and cannot be created")
+    except (OSError, ValueError):
+        pass
+    return _unusable("the jobs directory does not exist and cannot be created")
 
 
 def _board_problems(name: str, board: dict[str, Any]) -> list[dict[str, Any]]:
@@ -124,7 +160,7 @@ def _warnings(config: Config) -> list[dict[str, Any]]:
                 )
             )
     mode = config.get("agent.mode")
-    if mode == "headless" and config.is_set("agent.setting_sources"):
+    if mode == "headless" and config.get("agent.setting_sources"):
         # TODO(#39): a board is also used unattended when `start --auto` is installed by cron.
         out.append(
             _note(
