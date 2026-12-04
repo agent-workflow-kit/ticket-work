@@ -1,0 +1,9 @@
+{
+  "queues": [],
+  "global": {
+    "cap": 0,
+    "running": 0,
+    "queued": 0,
+    "free": 0
+  }
+}

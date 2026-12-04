@@ -1,0 +1,215 @@
+{
+  "boards": [
+    {
+      "board": "zeta",
+      "claimed": 1,
+      "eligible": 0,
+      "pinned": 0,
+      "pinned_blocked": 0,
+      "refreshed_at": null,
+      "rerank": "off",
+      "site": "main",
+      "skipped": 0,
+      "source": {
+        "query": "mine"
+      },
+      "stale": true,
+      "status": "ok",
+      "warnings": [
+        {
+          "board": "zeta",
+          "code": "me_unknown"
+        }
+      ]
+    },
+    {
+      "board": "mid",
+      "claimed": 0,
+      "eligible": 0,
+      "pinned": 0,
+      "pinned_blocked": 0,
+      "refreshed_at": null,
+      "rerank": "off",
+      "site": "main",
+      "skipped": 0,
+      "source": {
+        "labels": [
+          "x"
+        ]
+      },
+      "stale": true,
+      "status": "ok",
+      "warnings": [
+        {
+          "board": "mid",
+          "code": "me_unknown"
+        }
+      ]
+    }
+  ],
+  "claim": {
+    "board": "zeta",
+    "claimed_at": "2026-12-01T09:00:00Z",
+    "consecutive_failures": 0,
+    "expires_at": "2026-12-04T09:00:00Z",
+    "expires_in_s": 259200,
+    "holder": "h",
+    "key": "AB-2",
+    "labels": [],
+    "ref": "main:AB-2",
+    "renewed_at": "2026-12-01T09:00:00Z",
+    "requested_keys": [],
+    "site": "main",
+    "ticket_state": "ok",
+    "ttl_s": 259200
+  },
+  "complete": true,
+  "dry_run": true,
+  "empty": false,
+  "errors": [],
+  "passed_over": [
+    {
+      "key": "AB-1",
+      "outcome": "claim_skipped",
+      "reason": "done",
+      "requested_keys": [],
+      "site": "main"
+    }
+  ],
+  "refresh": null,
+  "refreshed_at": {
+    "mid": null,
+    "zeta": null
+  },
+  "stale": true,
+  "ticket": {
+    "assignee": null,
+    "blocked": {
+      "by": [],
+      "value": false
+    },
+    "board": "zeta",
+    "claim": {
+      "board": "zeta",
+      "claimed_at": "2026-12-01T09:00:00Z",
+      "consecutive_failures": 0,
+      "expires_at": "2026-12-04T09:00:00Z",
+      "expires_in_s": 259200,
+      "holder": "h",
+      "key": "AB-2",
+      "labels": [],
+      "ref": "main:AB-2",
+      "renewed_at": "2026-12-01T09:00:00Z",
+      "requested_keys": [],
+      "site": "main",
+      "ticket_state": "ok",
+      "ttl_s": 259200
+    },
+    "created": "2020-01-01T00:00:00Z",
+    "due_date": null,
+    "eligible": false,
+    "epic": null,
+    "estimate": 3,
+    "incomplete": [],
+    "key": "AB-2",
+    "labels": [
+      "backend"
+    ],
+    "parent": null,
+    "pinned": null,
+    "position": null,
+    "priority": {
+      "name": "P2",
+      "rank": 2
+    },
+    "ref": "main:AB-2",
+    "reporter": {
+      "account_id": "acct-rep",
+      "display_name": "Rita"
+    },
+    "requested_keys": [],
+    "rerank": null,
+    "score": 50.0,
+    "site": "main",
+    "skipped": null,
+    "sprints": [
+      {
+        "end": null,
+        "id": 1,
+        "name": "S1",
+        "start": null,
+        "state": "active"
+      }
+    ],
+    "status": {
+      "category": "new",
+      "name": "To Do"
+    },
+    "title": "Ticket AB-2",
+    "type": {
+      "name": "Task",
+      "subtask": false
+    },
+    "updated": "2026-11-02T10:00:00Z",
+    "url": "https://example.invalid/browse/AB-2",
+    "verdicts": {
+      "assignee": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "claimed": {
+        "overridden_by_pin": false,
+        "reason": "claimed",
+        "result": "fail"
+      },
+      "done": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "gone": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "hidden": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "parent": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "pointed": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "skipped": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "sprint": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "status": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "unblocked": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      }
+    },
+    "warnings": []
+  },
+  "warnings": []
+}

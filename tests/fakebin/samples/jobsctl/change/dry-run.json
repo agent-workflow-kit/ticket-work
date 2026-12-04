@@ -1,0 +1,60 @@
+{
+  "changed": true,
+  "dry_run": true,
+  "job": {
+    "actor": "human:test",
+    "argv": [
+      "echo",
+      "hi"
+    ],
+    "attempt": 0,
+    "blocked_by": null,
+    "claimed_at": null,
+    "created_at": "2026-03-10T10:00:00.000Z",
+    "cwd": "/work",
+    "decision_ids": [
+      "d1"
+    ],
+    "effective": {
+      "kill_grace": 30,
+      "max_retries": 1,
+      "timeout": null
+    },
+    "ended_at": null,
+    "enqueued_at": "2026-03-10T10:00:00.000Z",
+    "env": {
+      "MODE": "fast"
+    },
+    "exit": null,
+    "force_requested_by": null,
+    "hold_reason": null,
+    "id": "jb-aaaaaa22",
+    "labels": [
+      "a=1",
+      "owner=ticket-work"
+    ],
+    "leftovers": null,
+    "not_before": null,
+    "note": null,
+    "override_hooks": [],
+    "overrides": {
+      "max_retries": 1,
+      "timeout": "none"
+    },
+    "pass_env": [
+      "TOKEN"
+    ],
+    "pinned": false,
+    "priority": 2,
+    "queue": "q",
+    "rank": 1,
+    "reason": null,
+    "resolved_by": null,
+    "resolved_path": null,
+    "retried_from_attempt": null,
+    "shim_lost": false,
+    "status": "queued",
+    "status_changed_at": "2026-03-10T10:00:00.000Z",
+    "unique_key": "KEY-1"
+  }
+}

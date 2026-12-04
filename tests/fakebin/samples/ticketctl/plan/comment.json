@@ -1,0 +1,18 @@
+{
+  "action": "comment",
+  "actor": "auto:ticket-work",
+  "changes": [],
+  "dedupe_key": "k-1",
+  "dedupe_match": null,
+  "key": "DEMO-2",
+  "plan_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "site": "main",
+  "steps": [
+    {
+      "body_bytes": 12,
+      "body_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "kind": "add_comment"
+    }
+  ],
+  "warnings": []
+}

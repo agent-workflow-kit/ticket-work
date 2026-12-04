@@ -1,0 +1,25 @@
+{
+  "action": "update",
+  "actor": "auto:ticket-work",
+  "changes": [
+    {
+      "from": "Old",
+      "name": "title",
+      "to": "New"
+    }
+  ],
+  "dedupe_key": null,
+  "dedupe_match": null,
+  "key": "DEMO-2",
+  "plan_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "site": "main",
+  "steps": [
+    {
+      "fields": [
+        "title"
+      ],
+      "kind": "set_fields"
+    }
+  ],
+  "warnings": []
+}
