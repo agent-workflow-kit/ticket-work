@@ -261,7 +261,8 @@
         },
         "base": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9._/@+-]{1,255}$"
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,254}$",
+          "description": "Base branch; never starts with - or . (the code also rejects .., @{, //, a trailing / or . and a .lock ending)."
         }
       },
       "additionalProperties": false,

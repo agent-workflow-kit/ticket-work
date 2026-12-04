@@ -131,6 +131,73 @@ def test_rules_from_config_rejects_malformed(raw: object) -> None:
     assert info.value.key.startswith("boards.b1.repos")
 
 
+def _raw(**over: object) -> list[dict[str, object]]:
+    entry: dict[str, object] = {"match": {}, "repo": "r", "base": "main"}
+    entry.update(over)
+    return [entry]
+
+
+def test_rules_from_config_bad_match_value_names_the_match_key() -> None:
+    with pytest.raises(ConfigError) as info:
+        rules_from_config("b1", _raw(match={"label": 3}))
+    assert info.value.key == "boards.b1.repos[0].match.label"
+
+
+@pytest.mark.parametrize(
+    ("over", "key"),
+    [
+        ({"base": "--upload-pack=x"}, "base"),
+        ({"base": "-x"}, "base"),
+        ({"base": ".hidden"}, "base"),
+        ({"base": "a b\n"}, "base"),
+        ({"base": "main\n"}, "base"),
+        ({"base": "a..b"}, "base"),
+        ({"base": "a@{1}"}, "base"),
+        ({"base": "a//b"}, "base"),
+        ({"base": "a/"}, "base"),
+        ({"base": "a."}, "base"),
+        ({"base": "a.lock"}, "base"),
+        ({"base": "a" * 256}, "base"),
+        ({"repo": "r/../x\n"}, "repo"),
+        ({"repo": "a b"}, "repo"),
+        ({"repo": "r" * 257}, "repo"),
+    ],
+)
+def test_rules_from_config_rejects_unsafe_values(over: dict[str, object], key: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        rules_from_config("b1", _raw(**over))
+    assert info.value.key == f"boards.b1.repos[0].{key}"
+
+
+def test_rules_from_config_rejects_over_long_match_values() -> None:
+    for name, limit in (("label", 256), ("project", 64), ("epic", 64), ("issue_type", 128)):
+        rules_from_config("b1", _raw(match={name: "x" * limit}))
+        with pytest.raises(ConfigError) as info:
+            rules_from_config("b1", _raw(match={name: "x" * (limit + 1)}))
+        assert info.value.key == f"boards.b1.repos[0].match.{name}"
+
+
+def test_rules_from_config_rejects_257_rules() -> None:
+    entry = _raw()[0]
+    assert len(rules_from_config("b1", [entry] * 256)) == 256
+    with pytest.raises(ConfigError) as info:
+        rules_from_config("b1", [entry] * 257)
+    assert info.value.key == "boards.b1.repos"
+
+
+@pytest.mark.parametrize("base", ["main", "release/1.2", "feat/x_y", "_x", "v1.0+b@c"])
+def test_rules_from_config_accepts_valid_bases(base: str) -> None:
+    assert rules_from_config("b1", _raw(base=base))[0].base == base
+
+
+def test_rule_matches_label_none_is_empty_and_a_bare_string_is_one_label() -> None:
+    r = [rule(label="w")]
+    assert resolve_repo(r, TicketFacts("AB-1", labels=None)) is None  # type: ignore[arg-type]
+    assert resolve_repo(r, TicketFacts("AB-1", labels="w")) is not None  # type: ignore[arg-type]
+    assert resolve_repo(r, TicketFacts("AB-1", labels="web")) is None  # type: ignore[arg-type]
+    assert resolve_repo([rule()], TicketFacts("AB-1", labels=None)) is not None  # type: ignore[arg-type]
+
+
 # ----------------------------------------------------------------------------------------------
 # Slug vectors
 
@@ -162,6 +229,15 @@ def test_rules_from_config_rejects_malformed(raw: object) -> None:
         ("中文 only", "only"),
         ("中文", "ticket"),
         ("--leading and trailing--", "leading-and-trailing"),
+        # A cut first token that is all digits is dropped like any all-digit token.
+        ("1" * 41 + "x fix", "fix"),
+        ("7" * 40 + "z", "ticket"),
+        ("9" * 45 + "a", "ticket"),
+        # A leading all-digit token has no token before it.
+        ("1 foo bar", "foo-bar"),
+        ("404 page not found", "page-not-found"),
+        # A later token that does not fit stops the slug; a shorter one after it never fits in.
+        ("a" * 30 + " " + "b" * 15 + " a", "a" * 30),
     ],
 )
 def test_slug_vectors(title: str, slug: str) -> None:
@@ -169,9 +245,11 @@ def test_slug_vectors(title: str, slug: str) -> None:
 
 
 def test_whole_token_rule_never_cuts_into_a_key_like_pair() -> None:
-    out = slug_from_title("a" * 33 + " PROJ-12abc")
+    title = "a" * 33 + " PROJ-12abc"
+    out = slug_from_title(title)
     assert out == "a" * 33 + "-proj"
     assert not re.search(r"proj-1", out)
+    assert branch_name("AB-1", title) == "feat/AB-1-" + "a" * 33 + "-proj"
 
 
 # ----------------------------------------------------------------------------------------------
@@ -223,6 +301,7 @@ def test_hostile_titles_give_safe_branch_names(title: str) -> None:
     assert re.fullmatch(r"fix/ABC-12-[a-z0-9]+(?:-[a-z0-9]+)*", name), name
     assert ".." not in name
     assert name.count("/") == 1
+    check_slug(name.removeprefix("fix/ABC-12-"))
 
 
 def test_other_keys_never_survive() -> None:
@@ -236,7 +315,7 @@ def test_other_keys_never_survive() -> None:
 _PIECES = [
     "a", "b", "fix", "proj", "ABC", "x1", "12", "7", "404", "0", "-", "--", " ", "_", ".", "/",
     "Ｐ", "１", "－", "é", "中", "‮", "\x00", "\n", "-12abc", "PROJ-1",
-    "AB2-30", "z" * 45, "q" * 33,
+    "AB2-30", "z" * 45, "q" * 33, "1" * 41 + "x", "7" * 42 + "z",
 ]  # fmt: skip
 
 
@@ -285,6 +364,20 @@ def test_branch_type_lookup() -> None:
 def test_branch_type_exact_beats_case_insensitive() -> None:
     assert branch_type({"bug": "a", "Bug": "b"}, "Bug") == "b"
     assert branch_type({"bug": "a", "BUG": "b"}, "Bug") == "b"  # sorted: "BUG" first
+
+
+def test_branch_type_default_key_is_never_an_issue_type() -> None:
+    assert branch_type({"default": "feat", "DEFAULT": "chore"}, "default") == "feat"
+    assert branch_type({"DEFAULT": "chore"}, "x") == "feat"
+    assert branch_type({"default": "chore", "Default": "x"}, "default") == "chore"
+    assert branch_type({"default": "chore", "Default": "x"}, "DEFAULT") == "chore"
+
+
+@pytest.mark.parametrize("types", [{1: "x"}, {"a": 1}, {"a": "x", 1: "y"}, {"a": None}])
+def test_branch_type_rejects_non_string_keys_and_values(types: dict) -> None:  # type: ignore[type-arg]
+    with pytest.raises(ConfigError) as info:
+        branch_type(types, "A")
+    assert info.value.key == "branch.types"
 
 
 @pytest.mark.parametrize("bad", ["Feat", "1x", "", "a/b", "a" * 21, "-x", "feat\n"])

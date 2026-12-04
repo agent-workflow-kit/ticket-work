@@ -23,6 +23,12 @@ DEFAULT_BRANCH_TYPE = "feat"
 
 _NON_SLUG = re.compile(r"[^a-z0-9]+")
 _BRANCH_TYPE_RE = re.compile(r"[a-z][a-z0-9-]{0,19}")
+# The schema caps and patterns of boards.<name>.repos (schemas/config.json), enforced again here.
+MAX_RULES = 256
+_MATCH_LIMITS = {"label": 256, "project": 64, "epic": 64, "issue_type": 128}
+_REPO_ID_RE = re.compile(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
+_BASE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,254}")
+_BASE_FORBIDDEN = ("..", "@{", "//")
 # What a ticket key may contain to be placed in a branch name. The key grammar itself is the
 # key matcher's concern (TODO(#12)); this is only the branch-safety floor: no `/`, `.`, `@`,
 # whitespace, control characters or leading dash can pass.
@@ -55,8 +61,8 @@ def rules_from_config(board: str, raw: Any) -> tuple[RepoRule, ...]:
     """Build the ordered rules of ``boards.<board>.repos`` (already schema-validated; this is a
     second, defensive check that raises ``ConfigError`` naming the key)."""
     where = f"boards.{board}.repos"
-    if not isinstance(raw, list) or not raw:
-        raise ConfigError(f"{where}: expected a non-empty list of rules", key=where)
+    if not isinstance(raw, list) or not raw or len(raw) > MAX_RULES:
+        raise ConfigError(f"{where}: expected a list of 1 to {MAX_RULES} rules", key=where)
     rules: list[RepoRule] = []
     for index, entry in enumerate(raw):
         at = f"{where}[{index}]"
@@ -66,14 +72,29 @@ def rules_from_config(board: str, raw: Any) -> tuple[RepoRule, ...]:
         if not isinstance(match, Mapping) or not set(match) <= set(MATCH_KEYS):
             raise ConfigError(f"{at}.match: unknown or malformed match", key=f"{at}.match")
         for name, value in match.items():
-            if not isinstance(value, str) or not value:
-                raise ConfigError(f"{at}.match.{name}: expected a non-empty string", key=at)
-        for name in ("repo", "base"):
-            value = entry[name]
-            if not isinstance(value, str) or not value:
-                raise ConfigError(f"{at}.{name}: expected a non-empty string", key=f"{at}.{name}")
+            if not isinstance(value, str) or not 0 < len(value) <= _MATCH_LIMITS[name]:
+                raise ConfigError(
+                    f"{at}.match.{name}: expected 1 to {_MATCH_LIMITS[name]} characters",
+                    key=f"{at}.match.{name}",
+                )
+        repo, base = entry["repo"], entry["base"]
+        if not isinstance(repo, str) or not _REPO_ID_RE.fullmatch(repo):
+            raise ConfigError(f"{at}.repo: not a repository id", key=f"{at}.repo")
+        if not _safe_base(base):
+            raise ConfigError(f"{at}.base: not a safe branch name", key=f"{at}.base")
         rules.append(RepoRule(repo=entry["repo"], base=entry["base"], **dict(match)))
     return tuple(rules)
+
+
+def _safe_base(base: object) -> bool:
+    """A base branch usable as a later git argument: no leading ``-`` or ``.``, no ``..``, ``@{``
+    or ``//``, no trailing ``/`` or ``.`` and no ``.lock`` ending."""
+    return (
+        isinstance(base, str)
+        and _BASE_RE.fullmatch(base) is not None
+        and not any(bad in base for bad in _BASE_FORBIDDEN)
+        and not base.endswith(("/", ".", ".lock"))
+    )
 
 
 def _project_of(key: str) -> str | None:
@@ -86,7 +107,12 @@ def rule_matches(rule: RepoRule, ticket: TicketFacts) -> bool:
     """Every given ``match`` key must hold; a ticket fact that is absent never matches a key."""
     if rule.label is not None:
         wanted = rule.label.lower()
-        if not any(isinstance(label, str) and label.lower() == wanted for label in ticket.labels):
+        labels = ticket.labels
+        if labels is None:
+            labels = ()
+        elif isinstance(labels, str):
+            labels = (labels,)
+        if not any(isinstance(label, str) and label.lower() == wanted for label in labels):
             return False
     if rule.project is not None and _project_of(ticket.key) != rule.project.lower():
         return False
@@ -113,7 +139,8 @@ def slug_from_title(title: str) -> str:
     ``-``; every all-digit token is dropped together with the token before it in the token
     sequence (a token already dropped as such a partner still counts as that token); tokens are
     kept whole while the joined string stays within 40 characters (a first token longer than 40
-    is cut to 40); ``ticket`` when nothing is left. The output never holds an all-digit token,
+    is cut to 40, and if the cut leaves an all-digit token it is dropped too); ``ticket`` when
+    nothing is left. The output never holds an all-digit token,
     so no ``letters-digits`` key-like pair can appear.
     """
     ascii_text = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
@@ -131,6 +158,8 @@ def slug_from_title(title: str) -> str:
             continue
         if not kept:
             token = token[:SLUG_LIMIT]
+            if token.isdigit():
+                continue
             kept.append(token)
             length = len(token)
             continue
@@ -143,16 +172,20 @@ def slug_from_title(title: str) -> str:
 
 def branch_type(types: Mapping[str, str] | None, issue_type: str | None) -> str:
     """The branch type of an issue type from ``boards.<name>.branch.types``: an exact key, then
-    a case-insensitive one (keys in sorted order), then ``default``, then ``feat``."""
+    a case-insensitive one (keys in sorted order), then the ``default`` entry, then ``feat``. A
+    key named ``default`` in any case is never matched as an issue type; only the lowercase
+    ``default`` entry is the fallback."""
     table = dict(types or {})
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in table.items()):
+        raise ConfigError("branch.types: keys and values must be strings", key="branch.types")
     chosen: str | None = None
-    if issue_type is not None:
-        if issue_type != "default" and issue_type in table:
+    if issue_type is not None and issue_type.lower() != "default":
+        if issue_type in table:
             chosen = table[issue_type]
         else:
             folded = issue_type.lower()
             for name in sorted(table):
-                if name != "default" and name.lower() == folded:
+                if name.lower() == folded:
                     chosen = table[name]
                     break
     if chosen is None:
