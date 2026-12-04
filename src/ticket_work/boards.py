@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import ConfigError
+from .keys import is_key
 
 MATCH_KEYS = ("label", "project", "epic", "issue_type")
 SLUG_LIMIT = 40
@@ -29,10 +30,6 @@ _MATCH_LIMITS = {"label": 256, "project": 64, "epic": 64, "issue_type": 128}
 _REPO_ID_RE = re.compile(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
 _BASE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,254}")
 _BASE_FORBIDDEN = ("..", "@{", "//")
-# What a ticket key may contain to be placed in a branch name. The key grammar itself is the
-# key matcher's concern (TODO(#12)); this is only the branch-safety floor: no `/`, `.`, `@`,
-# whitespace, control characters or leading dash can pass.
-_BRANCH_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -203,6 +200,6 @@ def branch_name(
 ) -> str:
     """``<type>/<KEY>-<slug>``. ``key`` is the canonical key of the ticket; it appears as a whole
     token, and nothing but the slug of ``title`` follows it."""
-    if not _BRANCH_KEY_RE.fullmatch(key):
+    if not is_key(key):
         raise ValueError("ticket key is not usable in a branch name")
     return f"{branch_type(types, issue_type)}/{key}-{slug_from_title(title)}"
