@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ticket-queue/cli/validate.json",
+  "title": "validate --json",
+  "description": "Config, plugin, ticketctl and claude-session checks; probe is present only with --probe. Exit 0 when ok, 12 (partial_results, normal output) when a check fails, 2 for an invalid config.",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][A-Za-z0-9_.-]{0,127}$"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 1024,
+            "x-untrusted": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "ok"
+        ]
+      }
+    },
+    "claude_session_version": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 64
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ticketctl_version": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 64
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "probe": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "probe_ok": {
+              "type": "boolean"
+            },
+            "sandbox_active": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cost_usd": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "oneOf": [
+                {
+                  "$ref": "../defs.json#/$defs/rerank_reason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "probe_ok",
+            "sandbox_active",
+            "duration_ms",
+            "cost_usd"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "undelivered_events": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "warnings": {
+      "$ref": "../defs.json#/$defs/warnings"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "ok",
+    "checks",
+    "probe",
+    "undelivered_events",
+    "warnings"
+  ]
+}

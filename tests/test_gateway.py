@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -13,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.fakebin import fakecore, tables
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env, validate_against
 from tests.test_fakes import EVERY_COMMAND
@@ -30,13 +32,13 @@ from ticket_work.gateway import (
     parse_call_timeout,
 )
 
-READ_COMMAND = {
-    "ticketctl": "get",
-    "ticket-queue": "claims",
-    "forgectl": "prs",
-    "agent-spawn": "show",
-    "jobsctl": "show",
-    "wtctl": "show",
+READ_ARGS = {
+    "ticketctl": ["get", "K-1"],
+    "ticket-queue": ["claims"],
+    "forgectl": ["prs", "--author", "me"],
+    "agent-spawn": ["show", "ag-abcdefgh"],
+    "jobsctl": ["show", "jb-abcdefgh"],
+    "wtctl": ["show", "x"],
 }
 
 
@@ -132,7 +134,9 @@ def test_command_words(tool: str, args: list[str], expected: tuple[str, ...]) ->
         ("jobsctl", ["show", "jb-1"], False),
         ("jobsctl", ["cancel", "jb-1"], True),
         ("jobsctl", ["capacity"], False),
-        ("wtctl", ["locate", "x"], False),
+        # locate may auto-clone: a write, whatever flags it is given.
+        ("wtctl", ["locate", "x"], True),
+        ("wtctl", ["locate", "x", "--dry-run"], True),
         ("wtctl", ["show", "x"], False),
         # A command the table does not know counts as a write, and so does no command.
         ("wtctl", ["remove", "x"], True),
@@ -178,7 +182,7 @@ def test_a_missing_tool_is_tool_missing_naming_its_install_command(
     empty.mkdir()
     gw = Gateway(env={"PATH": str(empty)})
     with pytest.raises(LowerFailure) as caught:
-        gw.call(tool, [READ_COMMAND[tool], "x", "--json"])
+        gw.call(tool, [*READ_ARGS[tool], "--json"])
     failure = caught.value
     assert failure.code == "tool_missing"
     assert failure.tool == tool
@@ -208,18 +212,21 @@ def test_a_tool_that_cannot_exec_is_tool_missing(tmp_path: Path) -> None:
     gw = Gateway(tools={"wtctl": str(broken)}, env={"PATH": ""})
     with pytest.raises(LowerFailure) as caught:
         gw.call("wtctl", ["show", "x", "--json"])
-    assert caught.value.code in {"tool_missing", "lower_failed"}
+    # exec fails with ENOEXEC: the tool is there but cannot run, which is not "not installed".
+    assert caught.value.code == "lower_failed"
+    assert caught.value.details["cause"] == "spawn_failed"
+    assert caught.value.details["errno"] == errno.ENOEXEC
     assert_envelope_valid(caught.value)
 
 
 def test_the_tools_table_chooses_the_executable(fakes: FakeTools) -> None:
     gw = Gateway(
-        tools={"ticketctl": fakes.path("wtctl")},
+        tools={"ticket-queue": fakes.path("wtctl")},
         env={**isolated_env(fakes.bin.parent), "PATH": str(fakes.bin / "none")},
     )
-    # ticketctl is run as the wtctl wrapper, which knows no `get`: the call proves which ran.
+    # ticket-queue is run as the wtctl wrapper: the call proves which one ran.
     fakes.fail_exit("wtctl", 20)
-    result = gw.call("ticketctl", ["get", "K-1", "--json"], check=False)
+    result = gw.call("ticket-queue", ["show", "x", "--json"], check=False)
     assert (result.exit_code, fakes.calls()[0].tool) == (20, "wtctl")
 
 
@@ -241,7 +248,9 @@ def test_a_timeout_stops_the_exact_child_and_fails_transient(fakes: FakeTools) -
     fakes.hang("forgectl", "prs")
     started = time.monotonic()
     with pytest.raises(LowerFailure) as caught:
-        make_gateway(fakes, call_timeout=1.0, stop_grace=3.0).call("forgectl", ["prs", "--json"])
+        make_gateway(fakes, call_timeout=1.0, stop_grace=3.0).call(
+            "forgectl", ["prs", "--author", "me", "--json"]
+        )
     assert time.monotonic() - started < 15
     failure = caught.value
     assert failure.transient is True
@@ -336,9 +345,9 @@ def test_ok_exits_lists_the_accepted_codes(fakes: FakeTools) -> None:
 def test_a_lower_error_envelope_is_wrapped_with_tool_code_and_error(
     fakes: FakeTools, tool: str
 ) -> None:
-    fakes.fail_error(tool, 12, "not_found", "no such thing <b>")
+    fakes.fail_error(tool, 10, "not_found", "no such thing <b>")
     with pytest.raises(LowerFailure) as caught:
-        make_gateway(fakes).call(tool, [READ_COMMAND[tool], "--json"])
+        make_gateway(fakes).call(tool, [*READ_ARGS[tool], "--json"])
     failure = caught.value
     assert failure.tool == tool
     assert failure.lower_code == "not_found"
@@ -554,3 +563,279 @@ def test_the_lower_result_error_property() -> None:
     assert result({"error": 1}).error is None
     assert result([1]).error is None
     assert result(None).error is None
+
+
+# --- review round 1: hardening ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "writes"),
+    [
+        # --dry-run and --claim count only before a `--` separator (the rest is another argv).
+        ("jobsctl", ["add", "--", "exe", "--dry-run"], True),
+        ("jobsctl", ["add", "--dry-run", "--", "exe"], False),
+        ("ticket-queue", ["next", "--", "--claim"], False),
+        ("ticket-queue", ["next", "--claim", "--dry-run"], False),
+        # A value that looks like a flag is a value, not the flag.
+        ("ticketctl", ["--decision-id", "--dry-run", "transition", "K-1"], True),
+        ("ticketctl", ["--actor", "--dry-run", "transition", "K-1", "--dry-run"], False),
+        # A read stays a read with --dry-run; only a command that supports it is exempted.
+        ("ticketctl", ["get", "K-1", "--dry-run"], False),
+        ("ticketctl", ["attachment-download", "K-1", "--dry-run"], True),
+        ("ticketctl", ["attachment-add", "K-1", "--dry-run"], False),
+        ("ticketctl", ["attachment-add", "K-1"], True),
+        ("ticketctl", ["link", "add", "K-1", "--dry-run"], False),
+        ("ticketctl", ["link", "remove", "K-1"], True),
+        ("forgectl", ["merge", "x", "--dry-run"], False),
+        ("forgectl", ["prs", "--dry-run"], False),
+        ("forgectl", ["bogus", "--dry-run"], True),
+        ("agent-spawn", ["attach", "ag-1", "--dry-run"], True),
+        ("agent-spawn", ["teardown", "ag-1", "--dry-run"], False),
+        ("ticket-queue", ["pin", "K-1", "--dry-run"], False),
+        ("ticket-queue", ["pin", "K-1"], True),
+        ("jobsctl", ["wait", "jb-1"], False),
+        ("jobsctl", ["cancel", "jb-1", "--dry-run"], False),
+        ("wtctl", ["create", "--dry-run"], False),
+        ("wtctl", ["create"], True),
+        ("wtctl", ["locate", "x", "--dry-run"], True),
+        ("wtctl", ["baseline", "accept", "x", "--dry-run"], False),
+    ],
+)
+def test_dry_run_exempts_only_commands_that_support_it(
+    tool: str, args: list[str], writes: bool
+) -> None:
+    assert is_write(tool, args) is writes
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "expected"),
+    [
+        ("ticketctl", ["link", "add", "K-1"], ("link", "add")),
+        ("ticketctl", ["attachment-add", "K-1"], ("attachment-add",)),
+        ("ticketctl", ["--timeout", "5s", "get", "K-1"], ("get",)),
+        ("ticketctl", ["--expect-plan", "abc", "transition", "K-1"], ("transition",)),
+        ("wtctl", ["baseline", "accept"], ("baseline", "accept")),
+    ],
+)
+def test_command_words_of_the_documented_flags_and_groups(
+    tool: str, args: list[str], expected: tuple[str, ...]
+) -> None:
+    assert command_of(tool, args) == expected
+
+
+def test_the_fake_tables_and_the_gateway_tables_agree() -> None:
+    """The fakes cannot import ticket_work, so their copies of the tables are compared here."""
+    assert fakecore.VALUE_FLAGS == gateway._VALUE_FLAGS  # pyright: ignore[reportPrivateUsage]
+    assert fakecore.GROUPS == gateway._GROUPS  # pyright: ignore[reportPrivateUsage]
+    for tool, commands in tables.GRAMMAR.items():
+        spec_writes = {c for c, spec in commands.items() if spec.write}
+        for command, spec in commands.items():
+            accepts = "--dry-run" in (tables.WRITE_GLOBALS[tool][1] if spec.write else ())
+            # A command word of a group is in that group; a one-word command is not.
+            assert (len(command) == 2) == (command[0] in gateway._GROUPS[tool])  # pyright: ignore[reportPrivateUsage]
+            if (tool, command) == ("wtctl", ("locate",)):
+                assert is_write(tool, [*command, "--dry-run"]) is True  # may auto-clone
+            elif tool == "ticket-queue" and command == ("next",):
+                assert is_write(tool, [*command, "--claim"]) is True
+                assert is_write(tool, [*command, "--claim", "--dry-run"]) is False
+            elif command in spec_writes:
+                assert is_write(tool, list(command)) is True, (tool, command)
+                assert is_write(tool, [*command, "--dry-run"]) is not accepts, (tool, command)
+            else:
+                assert is_write(tool, [*command, "--dry-run"]) is False, (tool, command)
+
+
+def test_a_missing_working_directory_is_not_tool_missing(fakes: FakeTools, tmp_path: Path) -> None:
+    gw = make_gateway(fakes)
+    missing = str(tmp_path / "no-such-dir")
+    with pytest.raises(LowerFailure) as caught:
+        gw.call("wtctl", ["show", "x", "--json"], cwd=missing)
+    assert caught.value.code == "lower_failed"
+    assert caught.value.details["cause"] == "cwd_missing"
+    assert_envelope_valid(caught.value)
+    with pytest.raises(GatewayError, match="cwd_missing"):
+        gw.run([sys.executable, "-c", "pass"], cwd=missing)
+    assert fakes.calls() == []
+
+
+def _script(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_a_program_planted_in_the_cwd_is_never_found_through_a_relative_path_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    marker = tmp_path / "ran"
+    _script(work / "wtctl", f"open({str(marker)!r}, 'w').write('x')\n")
+    monkeypatch.chdir(work)
+    for entry in (".", "", "bin", f"..{os.sep}work"):
+        env = {"PATH": f"{entry}{os.pathsep}{tmp_path / 'no-such-bin'}"}
+        with pytest.raises(LowerFailure) as caught:
+            Gateway(env=env).call("wtctl", ["show", "x", "--json"], cwd=str(work))
+        assert caught.value.code == "tool_missing"
+        with pytest.raises(FileNotFoundError):
+            Gateway(env=env).run(["wtctl"], cwd=str(work))
+    assert not marker.exists()
+
+
+def test_a_relative_tool_path_works_whatever_the_cwd_of_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "rel").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    _script(tmp_path / "rel" / "wtctl", "print('{\"ok\": true}')\n")
+    monkeypatch.chdir(tmp_path)
+    gw = Gateway(tools={"wtctl": f"rel{os.sep}wtctl"}, env={"PATH": str(tmp_path / "none")})
+    result = gw.call("wtctl", ["show", "x", "--json"], cwd=str(tmp_path / "elsewhere"))
+    assert result.data == {"ok": True}
+    assert result.argv[0] == str(tmp_path / "rel" / "wtctl")
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "[" * 200000 + "]" * 200000,
+        '{"a":' * 100000 + "1" + "}" * 100000,
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        "-Infinity",
+    ],
+)
+def test_hostile_json_is_no_json(fakes: FakeTools, stdout: str) -> None:
+    fakes.fail_exit("ticketctl", 0, stdout=stdout)
+    result = make_gateway(fakes).call("ticketctl", ["get", "K-1", "--json"])
+    assert result.data is None
+    with pytest.raises(LowerFailure):
+        result.require_object()
+
+
+def test_output_over_the_cap_stops_a_child_that_never_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gateway, "MAX_OUTPUT_BYTES", 100_000)
+    pidfile = tmp_path / "pid"
+    tool = _script(
+        tmp_path / "wtctl",
+        "import os, sys\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "while True:\n"
+        "    sys.stdout.write('x' * 65536)\n"
+        "    sys.stdout.flush()\n",
+    )
+    gw = Gateway(tools={"wtctl": str(tool)}, env={"PATH": ""}, call_timeout=60.0, stop_grace=3.0)
+    started = time.monotonic()
+    with pytest.raises(LowerFailure) as caught:
+        gw.call("wtctl", ["show", "x", "--json"])
+    assert time.monotonic() - started < 30
+    assert caught.value.details["cause"] == "output_too_large"
+    pid = int(pidfile.read_text())
+    assert _wait_dead(pid)
+    with pytest.raises(GatewayError, match="wrote more than"):
+        gw.run([str(tool)])
+
+
+def test_a_second_interrupt_while_stopping_still_kills_the_child(
+    fakes: FakeTools, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fakes.hang("agent-spawn", "wait")
+    real_wait = subprocess.Popen.wait  # pyright: ignore[reportUnknownMemberType]
+    calls = {"n": 0}
+
+    def flaky_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:  # an interrupt in the wait loop, once the fake is running
+            deadline = time.monotonic() + 10
+            while not fakes.calls() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+        if calls["n"] == 2:  # and a second one while the child is asked to stop
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(subprocess.Popen, "wait", flaky_wait)
+        make_gateway(fakes, stop_grace=3.0).call(
+            "agent-spawn", ["wait", "ag-abcdefgh", "--json"], timeout=None
+        )
+    assert _wait_dead(fakes.calls()[0].pid)
+
+
+def test_a_hostile_lower_code_is_dropped_and_shown_sanitized(fakes: FakeTools) -> None:
+    error = {"error": {"code": "bad\x1b[31m\ncode", "message": "m"}}
+    fakes.fail_exit("ticketctl", 12, stdout=json.dumps(error))
+    with pytest.raises(LowerFailure) as caught:
+        make_gateway(fakes).call("ticketctl", ["get", "K-1", "--json"])
+    failure = caught.value
+    assert failure.lower_code is None
+    assert failure.code == "lower_failed"
+    raw = failure.details["lower_code_raw"]
+    assert "\x1b" not in raw and "\n" not in raw and "bad" in raw
+    assert_envelope_valid(failure)
+
+
+@pytest.mark.parametrize("code", ["Not_Found", "1abc", "has space", "a" * 65, "é"])
+def test_a_lower_code_outside_the_grammar_is_not_passed_on(fakes: FakeTools, code: str) -> None:
+    fakes.fail_exit("jobsctl", 12, stdout=json.dumps({"error": {"code": code}}))
+    with pytest.raises(LowerFailure) as caught:
+        make_gateway(fakes).call("jobsctl", ["capacity", "--json"])
+    assert caught.value.lower_code is None
+
+
+def test_a_lower_error_is_sanitized_bounded_and_finite(fakes: FakeTools) -> None:
+    deep: dict[str, Any] = {"leaf": "end"}
+    for _ in range(100):
+        deep = {"n": deep}
+    body = {
+        "code": "odd",
+        "message": "esc\x1b[2J line\nbreak " + "x" * 100000,
+        "big": "BIG",
+        "deep": deep,
+        "list": list(range(1000)),
+        "\x1b[31mkey": "v",
+    }
+    # 1e999 is valid JSON that Python reads as infinity.
+    text = json.dumps({"error": body}).replace('"BIG"', "1e999")
+    fakes.fail_exit("jobsctl", 20, stdout=text)
+    with pytest.raises(LowerFailure) as caught:
+        make_gateway(fakes).call("jobsctl", ["capacity", "--json"])
+    cleaned = caught.value.lower_error
+    assert cleaned is not None
+    text = json.dumps(cleaned, allow_nan=False)
+    assert "\x1b" not in text and "\\n" not in text
+    assert len(cleaned["message"]) <= 1024
+    assert cleaned["big"] is None
+    assert len(cleaned["list"]) <= 64
+    assert text.count('"n"') < 10
+    assert_envelope_valid(caught.value)
+
+
+def test_a_huge_lower_error_is_replaced_by_a_marker(fakes: FakeTools) -> None:
+    body = {"code": "odd", "wide": [["y" * 1000] * 64] * 64}
+    fakes.fail_exit("jobsctl", 20, stdout=json.dumps({"error": body}))
+    with pytest.raises(LowerFailure) as caught:
+        make_gateway(fakes).call("jobsctl", ["capacity", "--json"])
+    assert caught.value.lower_error == {"truncated": True}
+    assert caught.value.lower_code == "odd"
+
+
+def test_stdin_with_a_lone_surrogate_is_sent_with_a_replacement(fakes: FakeTools) -> None:
+    attempt_dir = fakes.bin.parent
+    attempt = Attempt.begin(
+        attempt_dir / "state",
+        actor="auto:test",
+        decision_id=[],
+        target="s:K-1",
+        action="comment",
+        inputs={},
+    )
+    make_gateway(fakes).call(
+        "ticketctl",
+        ["comment", "K-1", "--body-file", "-", "--json"],
+        stdin="a\ud800b",
+        attempt=attempt,
+    )
+    assert fakes.calls()[0].stdin == "a?b"

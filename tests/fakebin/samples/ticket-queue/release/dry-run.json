@@ -1,0 +1,13 @@
+{
+  "auto_skip": null,
+  "consecutive_failures": 0,
+  "dry_run": true,
+  "failed": false,
+  "forced": false,
+  "key": "AB-1",
+  "released": true,
+  "requested_keys": [],
+  "site": "main",
+  "unchanged": false,
+  "warnings": []
+}

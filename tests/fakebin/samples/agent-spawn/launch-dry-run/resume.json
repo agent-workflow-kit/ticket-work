@@ -1,0 +1,49 @@
+{
+  "agent_settings": {
+    "base": "main",
+    "branch": "feature",
+    "copy_env": false,
+    "cwd": "session-dir",
+    "detach": false,
+    "ephemeral": false,
+    "has_prompt": false,
+    "input_names": [],
+    "kind": "implement",
+    "labels": [],
+    "mode": "interactive",
+    "name": "implement abcdef",
+    "no_bootstrap": false,
+    "placement": "window",
+    "plugin_dirs": [],
+    "promote": false,
+    "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "repo": "host.example/org/repo",
+    "skill": "skill",
+    "term_placement": "left",
+    "wait": false,
+    "wait_timeout": null,
+    "worktree": "new",
+    "worktree_name": "wt"
+  },
+  "dry_run": true,
+  "hooks": [],
+  "reads_third_party": false,
+  "resume": true,
+  "session_plan": {},
+  "session_start_argv": [],
+  "term_plan": {},
+  "tools": {
+    "claude-session": [
+      "claude-session"
+    ],
+    "termctl": [
+      "termctl"
+    ],
+    "wtctl": [
+      "wtctl"
+    ]
+  },
+  "warnings": [],
+  "worktree_plan": {},
+  "would_refuse": null
+}

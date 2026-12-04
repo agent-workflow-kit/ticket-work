@@ -1,0 +1,6 @@
+{
+  "agent_id": "ag-abcdefgh",
+  "dry_run": true,
+  "worktrees": [],
+  "would_refuse": "dirty"
+}

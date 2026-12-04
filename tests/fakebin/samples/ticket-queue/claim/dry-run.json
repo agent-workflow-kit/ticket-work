@@ -1,0 +1,163 @@
+{
+  "claim": {
+    "board": "zeta",
+    "claimed_at": "2026-12-01T09:00:00Z",
+    "consecutive_failures": 0,
+    "expires_at": "2026-12-04T09:00:00Z",
+    "expires_in_s": 259200,
+    "holder": "agent-1",
+    "key": "AB-1",
+    "labels": [
+      "run=7"
+    ],
+    "ref": "main:AB-1",
+    "renewed_at": "2026-12-01T09:00:00Z",
+    "requested_keys": [],
+    "site": "main",
+    "ticket_state": "ok",
+    "ttl_s": 259200
+  },
+  "complete": true,
+  "dry_run": true,
+  "errors": [],
+  "renewed": false,
+  "ticket": {
+    "assignee": null,
+    "blocked": {
+      "by": [],
+      "value": false
+    },
+    "board": "zeta",
+    "claim": {
+      "board": "zeta",
+      "claimed_at": "2026-12-01T09:00:00Z",
+      "consecutive_failures": 0,
+      "expires_at": "2026-12-04T09:00:00Z",
+      "expires_in_s": 259200,
+      "holder": "agent-1",
+      "key": "AB-1",
+      "labels": [
+        "run=7"
+      ],
+      "ref": "main:AB-1",
+      "renewed_at": "2026-12-01T09:00:00Z",
+      "requested_keys": [],
+      "site": "main",
+      "ticket_state": "ok",
+      "ttl_s": 259200
+    },
+    "created": "2020-01-01T00:00:00Z",
+    "due_date": null,
+    "eligible": false,
+    "epic": null,
+    "estimate": null,
+    "incomplete": [],
+    "key": "AB-1",
+    "labels": [
+      "backend"
+    ],
+    "parent": null,
+    "pinned": null,
+    "position": null,
+    "priority": {
+      "name": "Medium",
+      "rank": 3
+    },
+    "ref": "main:AB-1",
+    "reporter": {
+      "account_id": "acct-rep",
+      "display_name": "Rita"
+    },
+    "requested_keys": [],
+    "rerank": null,
+    "score": 50.0,
+    "site": "main",
+    "skipped": null,
+    "sprints": [
+      {
+        "end": null,
+        "id": 1,
+        "name": "S1",
+        "start": null,
+        "state": "active"
+      }
+    ],
+    "status": {
+      "category": "new",
+      "name": "To Do"
+    },
+    "title": "Fix the login",
+    "type": {
+      "name": "Task",
+      "subtask": false
+    },
+    "updated": "2026-11-02T10:00:00Z",
+    "url": "https://example.invalid/browse/AB-1",
+    "verdicts": {
+      "assignee": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "claimed": {
+        "overridden_by_pin": false,
+        "reason": "claimed",
+        "result": "fail"
+      },
+      "done": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "gone": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "hidden": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "parent": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "pointed": {
+        "overridden_by_pin": false,
+        "reason": "pointed",
+        "result": "fail"
+      },
+      "skipped": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "sprint": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "status": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      },
+      "unblocked": {
+        "overridden_by_pin": false,
+        "reason": null,
+        "result": "pass"
+      }
+    },
+    "warnings": []
+  },
+  "warnings": [
+    {
+      "code": "soft_rule_overridden",
+      "key": "AB-1",
+      "message": "the pointed rule does not pass; naming the ticket overrides it",
+      "rule": "pointed"
+    }
+  ]
+}

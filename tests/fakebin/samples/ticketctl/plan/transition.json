@@ -1,0 +1,30 @@
+{
+  "action": "transition",
+  "actor": "auto:ticket-work",
+  "changes": [
+    {
+      "from": {
+        "category": "new",
+        "name": "To Do"
+      },
+      "name": "status",
+      "to": {
+        "category": "done",
+        "name": "Done"
+      }
+    }
+  ],
+  "dedupe_key": null,
+  "dedupe_match": null,
+  "key": "DEMO-2",
+  "plan_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "site": "main",
+  "steps": [
+    {
+      "kind": "transition",
+      "to": "Done",
+      "transition_id": "31"
+    }
+  ],
+  "warnings": []
+}

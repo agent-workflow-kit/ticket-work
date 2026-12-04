@@ -23,35 +23,6 @@ from tests.fakebin import fakecore
 TOOLS = tuple(fakecore.COMMANDS)
 FAKEBIN_DIR = Path(fakecore.__file__).resolve().parent
 
-# Fields every error body of a tool needs beyond ``code`` and ``message`` (its error schema).
-_ERROR_DEFAULTS: dict[str, dict[str, Any]] = {
-    "ticketctl": {
-        "reason": None,
-        "retryable": False,
-        "retry_after_s": None,
-        "outcome_unknown": False,
-        "site": None,
-        "key": None,
-        "details": {},
-    },
-    "ticket-queue": {"reason": None},
-    "forgectl": {},
-    "agent-spawn": {
-        "reason": None,
-        "agent_id": None,
-        "tool": None,
-        "lower_code": None,
-        "lower_error": None,
-        "details": {},
-        "candidates": [],
-        "hook": None,
-        "hook_stderr": None,
-        "decision_ids": [],
-    },
-    "jobsctl": {},
-    "wtctl": {},
-}
-
 
 @dataclass(frozen=True)
 class Call:
@@ -75,7 +46,7 @@ class Call:
 
 def error_body(tool: str, code: str, message: str, **fields: Any) -> dict[str, Any]:
     """A complete error body for ``tool``: ``fields`` override the schema-required defaults."""
-    return {"code": code, "message": message, **_ERROR_DEFAULTS[tool], **fields}
+    return {"code": code, "message": message, **fakecore.ERROR_DEFAULTS[tool], **fields}
 
 
 class FakeTools:

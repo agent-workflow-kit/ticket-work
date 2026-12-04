@@ -11,12 +11,19 @@ SRC = Path(__file__).resolve().parent.parent / "src" / "ticket_work"
 
 FORBIDDEN_MODULES = (
     "subprocess",
+    "_posixsubprocess",
     "socket",
+    "_socket",
     "socketserver",
     "ssl",
     "asyncio",
     "multiprocessing",
+    "concurrent.futures",
     "pty",
+    "pexpect",
+    "runpy",
+    "posix",
+    "nt",
     "ctypes",
     "cffi",
     "webbrowser",
@@ -62,37 +69,80 @@ FORBIDDEN_OS_CALLS = frozenset(
         "spawnvpe",
     }
 )
-# Dynamic imports would let a module name the forbidden ones without writing them.
-FORBIDDEN_DYNAMIC = frozenset({"__import__", "import_module"})
+# Dynamic imports and code evaluation would let a module name the forbidden ones without writing
+# them.
+FORBIDDEN_DYNAMIC = frozenset({"__import__", "import_module", "eval", "exec"})
+# Modules whose attributes are reached by name: ``os`` for the process calls, ``importlib`` and
+# ``builtins`` for the dynamic imports.
+WATCHED_MODULES = frozenset({"os", "importlib", "builtins"})
+# Builtins that read an attribute by a string or dump a namespace.
+INTROSPECTION = frozenset({"getattr", "vars", "globals", "locals"})
 
 
 def _forbidden_module(name: str) -> bool:
     return any(name == bad or name.startswith(bad + ".") for bad in FORBIDDEN_MODULES)
 
 
+def _aliases(tree: ast.AST) -> set[str]:
+    """Every name that can hold a watched module: its import names and the plain assignments
+    ``x = os`` (followed to a fixed point)."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {
+                (a.asname or a.name.split(".")[0]) for a in node.names if a.name in WATCHED_MODULES
+            }
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                if node.value.id in names:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id not in names:
+                            names.add(target.id)
+                            changed = True
+    return names
+
+
 def violations(source: str) -> list[str]:
     """What in ``source`` starts a process, opens a socket or hides an import."""
+    tree = ast.parse(source)
+    aliases = _aliases(tree)
     found: list[str] = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [f"import {a.name}" for a in node.names if _forbidden_module(a.name)]
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if _forbidden_module(module):
                 found.append(f"from {module} import ...")
+            if module in WATCHED_MODULES and any(a.name == "*" for a in node.names):
+                found.append(f"from {module} import *")
             found += [
                 f"from {module} import {a.name}"
                 for a in node.names
                 if _forbidden_module(f"{module}.{a.name}")
                 or (module == "os" and a.name in FORBIDDEN_OS_CALLS)
+                or (module in WATCHED_MODULES and a.name in FORBIDDEN_DYNAMIC)
             ]
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "os" and node.attr in FORBIDDEN_OS_CALLS:
-                found.append(f"os.{node.attr}")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in aliases:
+                if node.attr in FORBIDDEN_OS_CALLS:
+                    found.append(f"{node.value.id}.{node.attr}")
+                if node.attr in ("__dict__", "__getattribute__"):
+                    found.append(f"{node.value.id}.{node.attr}")
             if node.attr in FORBIDDEN_DYNAMIC:
                 found.append(f".{node.attr}")
         elif isinstance(node, ast.Name) and node.id in FORBIDDEN_DYNAMIC:
             found.append(node.id)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in INTROSPECTION and node.args:
+                first = node.args[0]
+                if isinstance(first, ast.Name) and first.id in aliases:
+                    found.append(f"{node.func.id}({first.id})")
+            if node.func.id in ("globals", "locals") and not node.args:
+                found.append(f"{node.func.id}()")
     return found
 
 
@@ -138,6 +188,31 @@ def test_the_scan_sees_every_module_and_the_gateway_itself() -> None:
         "__import__('subprocess')",
         "import importlib\nimportlib.import_module('socket')",
         "def f():\n    import subprocess\n",
+        "import os as o\no.system('x')",
+        "import os as o\np = o\np.popen('x')",
+        "import os\nx = os\ny = x\ny.execv('/bin/sh', [])",
+        "from os import *",
+        "import os\ngetattr(os, 'system')",
+        "import os as o\nvars(o)['system']",
+        "import os\nos.__dict__['system']",
+        "globals()['os']",
+        "import importlib as il\nil.import_module('socket')",
+        "from importlib import import_module as im\nim('socket')",
+        "from importlib import import_module",
+        "import importlib\ngetattr(importlib, 'import_module')",
+        "import builtins\nbuiltins.__import__('socket')",
+        "import builtins\nbuiltins.eval('1')",
+        "eval('1')",
+        "exec('import os')",
+        "import runpy",
+        "from runpy import run_module",
+        "import _socket",
+        "import _posixsubprocess",
+        "import pexpect",
+        "import concurrent.futures",
+        "from concurrent.futures import ProcessPoolExecutor",
+        "from concurrent import futures",
+        "import posix",
     ],
 )
 def test_the_scan_can_fail(source: str) -> None:
@@ -152,6 +227,8 @@ def test_the_scan_can_fail(source: str) -> None:
         "from urllib.parse import quote",
         "import json, re, sqlite3",
         "from os import path",
+        "import os as o\no.path.join('a')\ngetattr(object(), 'x')",
+        "import threading\nfrom concurrent import something_else",
     ],
 )
 def test_the_scan_allows_ordinary_code(source: str) -> None:

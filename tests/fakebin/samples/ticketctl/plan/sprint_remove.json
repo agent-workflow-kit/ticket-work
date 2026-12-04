@@ -1,0 +1,24 @@
+{
+  "action": "sprint_remove",
+  "actor": "auto:ticket-work",
+  "changes": [
+    {
+      "from": [
+        "7: Sprint 7"
+      ],
+      "name": "sprints",
+      "to": []
+    }
+  ],
+  "dedupe_key": null,
+  "dedupe_match": null,
+  "key": "DEMO-2",
+  "plan_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "site": "main",
+  "steps": [
+    {
+      "kind": "sprint_remove"
+    }
+  ],
+  "warnings": []
+}

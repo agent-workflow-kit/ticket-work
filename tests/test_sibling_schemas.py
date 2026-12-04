@@ -32,6 +32,23 @@ def test_every_sibling_has_a_pin() -> None:
 
 
 @pytest.mark.parametrize("tool", sorted(PINS))
+def test_a_pin_file_is_exactly_a_release_tag_and_a_commit(tool: str) -> None:
+    """Schema drift is detected by the pin alone (the tests never use the network): the file
+    holds a semver tag and a full commit sha, nothing else, so a moved pin is a visible diff."""
+    lines = (fakecore.SCHEMAS / tool / "PIN").read_text(encoding="utf-8").split()
+    assert len(lines) == 2
+    assert re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", lines[0])
+    assert re.fullmatch(r"[0-9a-f]{40}", lines[1])
+
+
+def test_the_validator_checks_the_formats_it_can() -> None:
+    from jsonschema import Draft202012Validator
+
+    validator = fakecore.validator_for("wtctl", "locate")
+    assert validator.format_checker is Draft202012Validator.FORMAT_CHECKER
+
+
+@pytest.mark.parametrize("tool", sorted(PINS))
 def test_every_schema_resolves_its_references(tool: str) -> None:
     for path in sorted((fakecore.SCHEMAS / tool / "cli").glob("*.json")):
         # An unresolvable $ref raises when the instance reaches it; {} reaches the root only, so
@@ -52,6 +69,7 @@ def test_the_default_sample_of_every_command_exists() -> None:
         (tool, entry) for table in tables for tool, cmds in table.items() for entry in cmds.values()
     ]
     pairs.append(("ticket-queue", fakecore.CLAIM_NEXT))
+    pairs.append(("ticket-queue", fakecore.CLAIM_NEXT_DRY_RUN))
     for tool, (stem, case) in pairs:
         assert (fakecore.SAMPLES / tool / stem / f"{case}.json").is_file(), (tool, stem, case)
 
