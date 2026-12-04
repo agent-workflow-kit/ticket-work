@@ -30,6 +30,9 @@ class Cmd:
     pairs_from: int | None = None  # positionals from this index on are ``key=value``
     after_dashes: bool = False  # at least one argument after ``--``
     open_flags: bool = False  # unknown flags pass (documented pass-through flags)
+    # (flag, positionals, pairs_from): the form that replaces ``pos`` and ``pairs_from`` when the
+    # flag is present
+    alt: tuple[str, tuple[int, int], int | None] | None = None
 
 
 def C(  # noqa: N802  (a constructor shorthand)
@@ -156,7 +159,11 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
             switch="--needs-attention --no-liveness",
         ),
         ("show",): C((1, 1), switch="--no-liveness"),
-        ("label", "add"): C((2, -1), write=True, pairs_from=1),
+        # ``label add --session <csession_id> key=value...`` (self-labeling) takes no agent id;
+        # ``label remove`` has no such form.
+        ("label", "add"): C(
+            (2, -1), "--session", write=True, pairs_from=1, alt=("--session", (1, -1), 0)
+        ),
         ("label", "remove"): C((2, -1), write=True, pairs_from=1),
         ("teardown",): C((1, 1), switch="--force", write=True),
     },
@@ -170,7 +177,10 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
             write=True,
             after_dashes=True,
         ),
-        ("show",): C((1, 1), "--attempt"),
+        # ``show (<id> | --unique-key K)``: exactly one of the two.
+        ("show",): C(
+            (1, 1), "--attempt --unique-key", "--no-output", alt=("--unique-key", (0, 0), None)
+        ),
         ("cancel",): C((0, 1), "--wait-timeout", "--force --all", write=True, open_flags=True),
         ("retry",): C((0, 1), write=True, open_flags=True),
         ("resolve",): C((0, 1), write=True, open_flags=True),

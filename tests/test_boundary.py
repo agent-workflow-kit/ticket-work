@@ -86,11 +86,15 @@ def _forbidden_module(name: str) -> bool:
 def _aliases(tree: ast.AST) -> set[str]:
     """Every name that can hold a watched module: its import names and the plain assignments
     ``x = os`` (followed to a fixed point)."""
-    names: set[str] = set()
+    names: set[str] = {"os"}  # ``os`` is always watched, imported or not
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
+            # ``import os.path`` binds ``os``; ``import os.path as p`` binds ``p``, whose chain
+            # still reaches ``os`` (``p.os.system``).
             names |= {
-                (a.asname or a.name.split(".")[0]) for a in node.names if a.name in WATCHED_MODULES
+                (a.asname or a.name.split(".")[0])
+                for a in node.names
+                if a.name.split(".")[0] in WATCHED_MODULES
             }
     changed = True
     while changed:
@@ -103,6 +107,13 @@ def _aliases(tree: ast.AST) -> set[str]:
                             names.add(target.id)
                             changed = True
     return names
+
+
+def _chain_root(node: ast.expr) -> str | None:
+    """The name an attribute chain starts from (``os`` in ``os.path.os.system``)."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
 
 
 def violations(source: str) -> list[str]:
@@ -127,11 +138,9 @@ def violations(source: str) -> list[str]:
                 or (module in WATCHED_MODULES and a.name in FORBIDDEN_DYNAMIC)
             ]
         elif isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id in aliases:
-                if node.attr in FORBIDDEN_OS_CALLS:
-                    found.append(f"{node.value.id}.{node.attr}")
-                if node.attr in ("__dict__", "__getattribute__"):
-                    found.append(f"{node.value.id}.{node.attr}")
+            if _chain_root(node.value) in aliases:
+                if node.attr in FORBIDDEN_OS_CALLS or node.attr in ("__dict__", "__getattribute__"):
+                    found.append(ast.unparse(node))
             if node.attr in FORBIDDEN_DYNAMIC:
                 found.append(f".{node.attr}")
         elif isinstance(node, ast.Name) and node.id in FORBIDDEN_DYNAMIC:
@@ -179,6 +188,10 @@ def test_the_scan_sees_every_module_and_the_gateway_itself() -> None:
         "from urllib import request",
         "import asyncio",
         "import os\nos.system('x')",
+        "import os.path\nos.system('x')",
+        "import os.path as p\np.os.system('x')",
+        "import os.path\nos.path.os.system('x')",
+        "os.system('x')",
         "import os\nos.popen('x')",
         "import os\nos.execv('/bin/sh', [])",
         "import os\nos.spawnl(0, 'x')",

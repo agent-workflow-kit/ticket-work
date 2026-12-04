@@ -476,6 +476,12 @@ def test_every_tabled_error_code_is_in_the_pinned_error_schema() -> None:
         ("jobsctl", ["add", "--"]),
         ("agent-spawn", ["label", "add", "ag-abcdefgh"]),  # no pair
         ("agent-spawn", ["label", "add", "ag-abcdefgh", "nopair"]),
+        ("agent-spawn", ["label", "add", "--session", "cs-1"]),  # no pair
+        ("agent-spawn", ["label", "add", "--session", "cs-1", "nopair"]),
+        ("agent-spawn", ["label", "add", "ag-abcdefgh", "--session", "cs-1", "a=b"]),  # both
+        ("agent-spawn", ["label", "remove", "--session", "cs-1", "a=b"]),  # add only
+        ("jobsctl", ["show"]),  # neither an id nor --unique-key
+        ("jobsctl", ["show", "jb-abcdefgh", "--unique-key", "k"]),  # both
         ("agent-spawn", ["show", "ag-abcdefgh", "--dry-run"]),
         ("wtctl", ["locate"]),  # no repo id
         ("wtctl", ["locate", "x", "--dry-run"]),  # locate takes no --dry-run
@@ -510,6 +516,11 @@ def test_an_argv_the_sibling_would_refuse_exits_2_and_is_a_violation(
         ("jobsctl", ["add", "--queue", "q", "--", "echo", "--bogus"]),
         ("agent-spawn", ["launch", "--repo", "r", "--worktree", "new"]),
         ("wtctl", ["locate", "x"]),
+        ("jobsctl", ["show", "--unique-key", "k"]),
+        ("jobsctl", ["show", "jb-abcdefgh", "--no-output"]),
+        ("jobsctl", ["show", "--unique-key", "k", "--attempt", "1", "--no-output"]),
+        ("agent-spawn", ["label", "add", "--session", "cs-1", "pr=1"]),
+        ("agent-spawn", ["label", "add", "--session", "cs-1", "pr=1", "a=b"]),
     ],
 )
 def test_a_valid_argv_is_accepted(fakes: FakeTools, tool: str, argv: list[str]) -> None:

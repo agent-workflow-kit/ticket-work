@@ -600,11 +600,14 @@ def grammar_problem(tool: str, command: tuple[str, ...], argv: list[str]) -> str
         else:
             positionals.append(arg)
         i += 1
-    least, most = spec.pos
+    pos, pairs_from = spec.pos, spec.pairs_from
+    if spec.alt is not None and spec.alt[0] in present:
+        _, pos, pairs_from = spec.alt
+    least, most = pos
     if len(positionals) < least or (most >= 0 and len(positionals) > most and not spec.open_flags):
         return f"{len(positionals)} arguments, expected {least} to {most}"
-    if spec.pairs_from is not None:
-        bad = [p for p in positionals[spec.pairs_from :] if not tables.LABEL_PAIR.fullmatch(p)]
+    if pairs_from is not None:
+        bad = [p for p in positionals[pairs_from:] if not tables.LABEL_PAIR.fullmatch(p)]
         if bad:
             return "a label is key=value"
     if spec.after_dashes and not after:
