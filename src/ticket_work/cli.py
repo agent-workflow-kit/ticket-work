@@ -18,6 +18,7 @@ from typing import Any, NoReturn, TextIO
 from . import __version__
 from .context import ContextError, build_context
 from .sanitize import sanitize_text
+from .statedir import StateError
 
 PROG = "ticket-work"
 DESCRIPTION = (
@@ -346,6 +347,21 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
 }
 
 
+# StateError reason -> (exit code, error code, error reason or None); docs/interface.md, Exit codes.
+_STATE_EXITS: dict[str, tuple[int, str, str | None]] = {
+    "unsafe_state_dir": (12, "lower_failed", "unsafe_state_dir"),
+    "schema_newer": (12, "schema_newer", None),
+    "instance_mismatch": (EXIT_USAGE, "invalid_argument", "invalid_config"),
+    "busy": (20, "refused", "busy"),
+}
+
+
+def _state_failure(exc: StateError, *, as_json: bool) -> int:
+    exit_code, code, reason = _STATE_EXITS.get(exc.reason, (EXIT_INTERNAL, "internal", exc.reason))
+    details = {"key": "instance"} if exc.reason == "instance_mismatch" else None
+    return _fail(exit_code, code, str(exc), reason=reason, details=details, as_json=as_json)
+
+
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     """Parse and check one invocation; raises `UsageError`."""
     args = build_parser().parse_args(arguments)
@@ -434,7 +450,10 @@ def _run(arguments: list[str]) -> int:
             details=exc.details,
             as_json=args.json,
         )
-    return HANDLERS[args.command](args)
+    try:
+        return HANDLERS[args.command](args)
+    except StateError as exc:
+        return _state_failure(exc, as_json=args.json)
 
 
 def main(argv: list[str] | None = None) -> int:
