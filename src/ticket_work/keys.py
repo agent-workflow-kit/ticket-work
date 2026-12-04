@@ -9,7 +9,9 @@ upper-case. A typed key may use any ASCII case; it is canonicalized with ``norma
 Matching is by whole token and never by a generic pattern. The question is always "does this
 known key occur in this text", never "which keys occur in this text": a pattern such as
 ``[a-z]+-[0-9]+`` finds bogus keys inside longer tokens (``proj-12abc``) and inside slugs. The
-known key is escaped and bounded by ``(?<![A-Za-z0-9])`` and ``(?![A-Za-z0-9])``, compared
+known key is escaped and bounded by ``(?<![A-Za-z0-9_])`` and ``(?![A-Za-z0-9_])`` (``_`` is
+part of the key grammar, so it is a token character; ``-``, ``.``, ``/`` and non-ASCII characters
+are boundaries), compared
 case-insensitively in ASCII only (the Kelvin sign and the long s must not fold into ``k`` and
 ``s``).
 """
@@ -56,13 +58,13 @@ def key_pattern(key: str) -> re.Pattern[str] | None:
     if canonical is None:
         return None
     return re.compile(
-        rf"(?<![A-Za-z0-9]){re.escape(canonical)}(?![A-Za-z0-9])", re.IGNORECASE | re.ASCII
+        rf"(?<![A-Za-z0-9_]){re.escape(canonical)}(?![A-Za-z0-9_])", re.IGNORECASE | re.ASCII
     )
 
 
 def contains_key(text: object, key: str) -> bool:
     """True when ``key`` occurs in ``text`` as a whole token: not preceded and not followed by an
-    ASCII letter or digit. Case-insensitive. Used for ``head.ref`` and for titles."""
+    ASCII letter, digit or ``_``. Case-insensitive. Used for ``head.ref`` and for titles."""
     if not isinstance(text, str) or not text:
         return False
     pattern = key_pattern(key)
@@ -90,10 +92,19 @@ class KeyMatch:
 
 def match_work_items(text: object, items: Mapping[str, Iterable[str]]) -> KeyMatch:
     """Match ``text`` against active work items, given as ``{work id: every key of the item}``
-    (its ``key`` and ``requested_keys``). An item matches when any one of its keys occurs as a
-    whole token; several keys of one item are still one item. Two items that match make the
-    text ambiguous: it belongs to none of them."""
+    (its ``key`` and ``requested_keys``). Callers pass canonical keys; an invalid key can never
+    match. An item matches when any one of its keys occurs as a whole token; several keys of one
+    item are still one item. Two items that match make the text ambiguous: it belongs to none of
+    them. Never raises: an item whose id is not a ``str``, or whose keys are not an iterable of
+    keys (a bare ``str`` or ``None`` counts as no keys), is skipped."""
+    if not isinstance(items, Mapping):
+        return KeyMatch()
     found = sorted(
-        item_id for item_id, keys in items.items() if any(contains_key(text, key) for key in keys)
+        item_id
+        for item_id, keys in items.items()
+        if isinstance(item_id, str)
+        and not isinstance(keys, str | bytes)
+        and isinstance(keys, Iterable)
+        and any(contains_key(text, key) for key in keys)
     )
     return KeyMatch(candidates=tuple(found))

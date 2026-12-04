@@ -54,7 +54,8 @@ def test_typed_key_is_canonicalized_in_ascii_only() -> None:
 
 
 # ----------------------------------------------------------------------------------------------
-# The key-matching table (spike A3): (key, text, matches)
+# The key-matching table (spike A3): (key, text, matches). The rows are reconstructed from the
+# interface rules; the docs hold no literal rows.
 
 TABLE = [
     # exact and case
@@ -66,7 +67,11 @@ TABLE = [
     # boundaries: non-alphanumeric neighbours are boundaries
     ("ABC-12", "x/ABC-12", True),
     ("ABC-12", "ABC-12/x", True),
-    ("ABC-12", "x_ABC-12_y", True),
+    ("ABC-12", "x_ABC-12_y", False),  # `_` is a token character of the key grammar
+    ("ABC-12", "FOO_ABC-12", False),
+    ("ABC-12", "ABC-12_", False),
+    ("ABC-1", "ABC-1_2", False),
+    ("ABC-12", "x-ABC-12-y", True),
     ("ABC-12", "x.ABC-12.y", True),
     ("ABC-12", "fix-ABC-12", True),
     ("ABC-12", "ABC-12-ABC-13", True),
@@ -91,6 +96,14 @@ TABLE = [
     ("ABC-12", "feat/ABC--12", False),
     ("ABC-12", "feat/abc 12", False),
     ("ABC-12", "", False),
+    # dependency-bot branches (rows reconstructed from the interface rules: the docs hold no
+    # literal rows)
+    ("ABC-12", "dependabot/npm_and_yarn/abc-123.4.5", False),
+    ("LODASH-4", "dependabot/npm_and_yarn/lodash-417", False),
+    ("LIB3-2", "dependabot/pip/urllib3-2.0.7", False),
+    ("URLLIB3-2", "dependabot/pip/urllib3-2.0.7", True),
+    ("ABC-12", "renovate/abc-12abc", False),
+    ("ABC-12", "renovate/abc_abc-12", False),
     # regex metacharacters in the key are never interpreted (the key grammar excludes them, so
     # an invalid key matches nothing at all)
     ("A.C-12", "feat/ABC-12", False),
@@ -168,10 +181,24 @@ def test_hostile_refs_never_match_an_absent_key(ref: str) -> None:
     assert not contains_key(ref, "ABC-99")
 
 
+# Literal expectations for the key ABC-12 on each hostile ref (no recomputation with a regex).
+HOSTILE_EXPECTED = {
+    "": False, "\x00": False, "ABC-12\x00": True, "\nABC-12\n": True, "ABC-12" * 2000: False,
+    "A" * 100000: False, "-" * 100000: False, "ABC-1" + "2" * 100000: False, "a-1 " * 20000: False,
+    "\u202eABC-12": True, "ABC\u200b-12": False, "ABC\u2010 12": False, "ABC\u22121": False,
+    "feat/\uff21\uff22\uff23\uff0d\uff11\uff12": False, "\U0001f600ABC-12\U0001f600": True,
+    "\ud800ABC-12": True, "ABC-12/../../etc/passwd": True, "ABC-12; rm -rf /": True,
+    "$(ABC-12)": True, "ABC-12\\": True, "(?i)ABC-12": True,
+}  # fmt: skip
+
+
+def test_hostile_refs_table_covers_the_corpus() -> None:
+    assert set(HOSTILE_EXPECTED) == set(HOSTILE_REFS)
+
+
 @pytest.mark.parametrize("ref", HOSTILE_REFS)
 def test_hostile_refs_match_only_by_whole_token(ref: str) -> None:
-    expected = re.search(r"(?<![A-Za-z0-9])ABC-12(?![A-Za-z0-9])", ref, re.IGNORECASE) is not None
-    assert contains_key(ref, "ABC-12") is expected
+    assert contains_key(ref, "ABC-12") is HOSTILE_EXPECTED[ref]
 
 
 HOSTILE_KEYS = [
@@ -214,7 +241,7 @@ def flip_case(rng: random.Random, text: str) -> str:
 
 def test_property_key_inside_longer_token_never_matches() -> None:
     rng = random.Random(20261204)
-    alnum = "abcxyzABCXYZ0123456789"
+    alnum = "abcxyzABCXYZ0123456789_"
     for _ in range(5000):
         key = rng.choice(["ABC-12", "A-1", "PROJ-7", "X_Y-30"])
         before = "".join(rng.choice(alnum) for _ in range(rng.randint(0, 3)))
@@ -231,27 +258,41 @@ def test_property_case_does_not_matter() -> None:
     rng = random.Random(11)
     for _ in range(5000):
         key = rng.choice(["ABC-12", "A-1", "PROJ-7"])
-        ref = random_ref(rng) + rng.choice(_SEPS) + key + rng.choice(_SEPS) + random_ref(rng)
+        sep = ["-", "/", ".", " "]
+        ref = random_ref(rng) + rng.choice(sep) + key + rng.choice(sep) + random_ref(rng)
         flipped_key = flip_case(rng, key)
         flipped_ref = flip_case(rng, ref)
         assert contains_key(ref, key)
         assert contains_key(flipped_ref, flipped_key)
 
 
-def test_property_agrees_with_token_split() -> None:
-    """Reference model: split the ref into maximal ASCII alphanumeric runs; the key
-    `LETTERS-DIGITS` occurs iff a run equals its first part (case-insensitively) and the next
-    run, joined by exactly one `-`, equals its second part, or the key's parts sit inside
-    runs that are joined only by `-`."""
+def _is_token_char(char: str) -> bool:
+    return char.isascii() and (char.isalnum() or char == "_")
+
+
+def _occurs_as_token(ref: str, key: str) -> bool:
+    """Oracle with no regex: every case-insensitive occurrence of the key in the ref, checked by
+    plain character tests on the characters just before and after it."""
+    low, needle = ref.lower(), key.lower()
+    start = low.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        if (start == 0 or not _is_token_char(ref[start - 1])) and (
+            end == len(ref) or not _is_token_char(ref[end])
+        ):
+            return True
+        start = low.find(needle, start + 1)
+    return False
+
+
+def test_property_agrees_with_plain_character_oracle() -> None:
+    """Random refs and keys: ``contains_key`` equals the regex-free oracle that accepts an
+    occurrence only when the characters around it are not ASCII letters, digits or `_`."""
     rng = random.Random(3)
     for _ in range(20000):
-        ref = random_ref(rng)
-        key = rng.choice(["AB-12", "PROJ-7", "A-0", "FIX-404", "X1-12"])
-        head, tail = key.lower().split("-")
-        model = re.search(
-            rf"(?:^|[^a-z0-9]){re.escape(head)}-{re.escape(tail)}(?:$|[^a-z0-9])", ref.lower()
-        )
-        assert contains_key(ref, key) is (model is not None), (ref, key)
+        ref = flip_case(rng, random_ref(rng))
+        key = rng.choice(["AB-12", "PROJ-7", "A-0", "FIX-404", "X1-12", "X_Y-30", "FIX_AB-12"])
+        assert contains_key(ref, key) is _occurs_as_token(ref, key), (ref, key)
 
 
 def test_property_random_slugs_do_not_match_unrelated_keys() -> None:
@@ -273,3 +314,22 @@ def test_branch_name_uses_the_key_grammar() -> None:
     with pytest.raises(ValueError, match="key"):
         branch_name("abc-1", "title")  # canonical (upper-case) keys only
     assert branch_name("ABC-1", "t") == "feat/ABC-1-t"
+
+
+# ----------------------------------------------------------------------------------------------
+# Never raise on malformed work items
+
+
+def test_non_str_ids_and_non_iterable_keys_are_skipped() -> None:
+    items = {"s:ABC-1": ["ABC-1"], 5: ["ABC-1"], None: ["ABC-1"], "s:X": None, "s:Y": "ABC-1"}
+    result = match_work_items("feat/ABC-1", items)  # type: ignore[arg-type]
+    assert result.candidates == ("s:ABC-1",)
+
+
+def test_non_str_keys_inside_a_key_list_match_nothing() -> None:
+    result = match_work_items("feat/ABC-1", {"s:A": [None, 5, b"ABC-1", "ABC-1"]})  # type: ignore[list-item]
+    assert result.candidates == ("s:A",)
+
+
+def test_none_items_match_nothing() -> None:
+    assert match_work_items("feat/ABC-1", None).candidates == ()  # type: ignore[arg-type]
