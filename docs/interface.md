@@ -399,9 +399,9 @@ Staleness never transitions a ticket, never tears down a worktree and never clos
 | `not_blocked` | `blocked.value` is `false`; `null` fails as unknown |
 | `has_parent` | the ticket has a `parent` |
 | `in_sprint` (`value`: `open`, `any`) | the ticket is in an active sprint (`open`) or any sprint |
-| `labels_absent` (`values`) | none of the labels is present |
+| `labels_absent` (`values`) | none of the labels is present (case-insensitive, like `status_in`) |
 
-Preconditions run at `start` (step 5) and again at `confirm` of a pending start. A value ticketctl reports as unknown fails the check and the refusal says it was unknown. Organization logic that does not fit the set belongs in a `pre-enqueue` hook.
+Preconditions run at `start` (step 5) and again at `confirm` of a pending start. A value ticketctl reports as unknown fails the check and the refusal says it was unknown. A part counts as incomplete when any entry of the ticket's `incomplete` list equals the part name, equals `fields.<part>` or starts with `<part>.` (for example `labels.truncated` or `sprints.invalid_id`); the parts are `estimate`, `assignee`, `parent`, `labels`, `sprints`, `status` and `blocked`. A null `estimate`, `assignee` or `parent` with that part incomplete is unknown, not absent. A label list that is cut off fails as unknown unless a forbidden label is found (that still fails as a plain refusal). A sprint list that is cut off and would fail `in_sprint` is unknown. A `status` that is cut off and matches no allowed status is unknown. A `blocked` value of `false` with `blocked` incomplete is unknown. A field of the wrong type is unknown, and so is an `incomplete` value that is not a list of strings (for every check that could otherwise pass): a label list with a non-string element, a sprint list with an entry that is not an object with a string `state`, and a non-list `incomplete`. Organization logic that does not fit the set belongs in a `pre-enqueue` hook.
 
 ## Ticket to repository and branch
 
@@ -578,7 +578,7 @@ The schema files under `schemas/` are the field lists; this section names each s
 | `boards.<name>.site` | none (required) | the ticketctl site (one board per site) |
 | `boards.<name>.queue_board` | none | the ticket-queue board this board takes tickets from |
 | `boards.<name>.sprint_board` | none | the board passed to `sprint add --board`; needed when a site has several boards |
-| `boards.<name>.trusted_authors` | `[]` | account ids or `["*"]`; empty means only the user's own account (Unattended runs); `["*"]` applies to the reporter rule only (it never admits a comment) and cannot be combined with other elements |
+| `boards.<name>.trusted_authors` | `[]` | account ids or `["*"]`; empty means only the user's own account (Unattended runs); `["*"]` applies to the reporter rule only (it never admits a comment) and cannot be combined with other elements; at evaluation only a list that is exactly `["*"]` is a wildcard, and a `*` inside a longer list matches no account |
 | `boards.<name>.repos` | none (required) | ordered repository rules |
 | `boards.<name>.branch.types` | `{default: feat}` | branch type by issue type (`^[a-z][a-z0-9-]{0,19}$`) |
 | `boards.<name>.preconditions` | `[]` | named checks |

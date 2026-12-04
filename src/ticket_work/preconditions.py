@@ -54,7 +54,9 @@ class Precondition:
 @dataclass(frozen=True)
 class PreconditionFacts:
     """What the checks read. ``None`` means unknown. ``incomplete`` is ticketctl's list of cut
-    off parts (it matters for ``labels`` and ``sprints``, whose lists may be partial)."""
+    off parts (it matters for ``labels`` and ``sprints``, whose lists may be partial).
+    ``incomplete_unreadable`` is set when the list itself is malformed: every part is then
+    treated as possibly incomplete."""
 
     status: str | None
     assigned: bool | None
@@ -66,6 +68,7 @@ class PreconditionFacts:
     labels: Sequence[str] | None
     sprint_states: Sequence[str] | None
     incomplete: frozenset[str] = frozenset()
+    incomplete_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,17 +162,35 @@ def _values(at: str, entry: Mapping[str, Any], longest: int) -> tuple[str, ...]:
 
 
 def _finite_number(value: object) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def part_incomplete(incomplete: frozenset[str], unreadable: bool, part: str) -> bool:
+    """Is ``part`` cut off or unavailable? ticketctl names it ``<part>``, ``fields.<part>`` or
+    ``<part>.<detail>`` (``truncated``, ``invalid_id``); a malformed list counts for every part."""
+    if unreadable:
+        return True
+    return any(i == part or i == f"fields.{part}" or i.startswith(f"{part}.") for i in incomplete)
 
 
 def facts_from_ticket(ticket: Mapping[str, Any], me_id: str | None) -> PreconditionFacts:
     """Normalize a ticketctl ticket object. A missing or malformed field is unknown."""
     raw_incomplete = ticket.get("incomplete")
+    unreadable = not isinstance(raw_incomplete, list) or not all(
+        isinstance(i, str) for i in raw_incomplete
+    )
     incomplete = frozenset(
         i
         for i in (raw_incomplete if isinstance(raw_incomplete, list) else [])
         if isinstance(i, str)
     )
+
+    def cut(part: str) -> bool:
+        return part_incomplete(incomplete, unreadable, part)
 
     status = None
     raw_status = ticket.get("status")
@@ -184,7 +205,7 @@ def facts_from_ticket(ticket: Mapping[str, Any], me_id: str | None) -> Precondit
             assigned = True
             account = who.get("account_id")
             assignee_id = account if isinstance(account, str) and account else None
-        elif who is None and "assignee" not in incomplete:
+        elif who is None and not cut("assignee"):
             assigned = False
 
     has_estimate: bool | None = None
@@ -192,34 +213,37 @@ def facts_from_ticket(ticket: Mapping[str, Any], me_id: str | None) -> Precondit
         estimate = ticket["estimate"]
         if _finite_number(estimate):
             has_estimate = True
-        elif estimate is None and "estimate" not in incomplete:
+        elif estimate is None and not cut("estimate"):
             has_estimate = False
 
     blocked: bool | None = None
     raw_blocked = ticket.get("blocked")
     if isinstance(raw_blocked, Mapping) and isinstance(raw_blocked.get("value"), bool):
         blocked = raw_blocked["value"]
+        if blocked is False and cut("blocked"):
+            blocked = None
 
     has_parent: bool | None = None
     if "parent" in ticket:
         parent = ticket["parent"]
         if isinstance(parent, Mapping):
             has_parent = True
-        elif parent is None and "parent" not in incomplete:
+        elif parent is None and not cut("parent"):
             has_parent = False
 
     raw_labels = ticket.get("labels")
     labels = (
-        tuple(x for x in raw_labels if isinstance(x, str)) if isinstance(raw_labels, list) else None
+        tuple(raw_labels)
+        if isinstance(raw_labels, list) and all(isinstance(x, str) for x in raw_labels)
+        else None
     )
 
     raw_sprints = ticket.get("sprints")
     sprint_states: tuple[str, ...] | None = None
-    if isinstance(raw_sprints, list):
-        sprint_states = tuple(
-            s["state"] if isinstance(s, Mapping) and isinstance(s.get("state"), str) else ""
-            for s in raw_sprints
-        )
+    if isinstance(raw_sprints, list) and all(
+        isinstance(s, Mapping) and isinstance(s.get("state"), str) for s in raw_sprints
+    ):
+        sprint_states = tuple(s["state"] for s in raw_sprints)
 
     return PreconditionFacts(
         status=status,
@@ -232,6 +256,7 @@ def facts_from_ticket(ticket: Mapping[str, Any], me_id: str | None) -> Precondit
         labels=labels,
         sprint_states=sprint_states,
         incomplete=incomplete,
+        incomplete_unreadable=unreadable,
     )
 
 
@@ -244,6 +269,10 @@ _Result = tuple[bool, str] | None
 
 def _unknown(what: str) -> _Result:
     return True, f"{what} is unknown"
+
+
+def _cut(f: PreconditionFacts, part: str) -> bool:
+    return part_incomplete(f.incomplete, f.incomplete_unreadable, part)
 
 
 def _check_has_estimate(r: Precondition, f: PreconditionFacts) -> _Result:
@@ -270,6 +299,8 @@ def _check_status_in(r: Precondition, f: PreconditionFacts) -> _Result:
     wanted = {v.casefold() for v in r.values}
     if f.status.casefold() in wanted:
         return None
+    if _cut(f, "status"):
+        return _unknown("the complete status")
     return False, "the status is not one of the allowed statuses"
 
 
@@ -304,7 +335,7 @@ def _check_in_sprint(r: Precondition, f: PreconditionFacts) -> _Result:
         return _unknown("the required sprint kind")
     if found:
         return None
-    if "sprints" in f.incomplete:
+    if _cut(f, "sprints"):
         return _unknown("the complete sprint list")
     return False, missing
 
@@ -313,9 +344,9 @@ def _check_labels_absent(r: Precondition, f: PreconditionFacts) -> _Result:
     if f.labels is None:
         return _unknown("the labels")
     banned = {v.casefold() for v in r.values}
-    if any(isinstance(x, str) and x.casefold() in banned for x in f.labels):
+    if any(x.casefold() in banned for x in f.labels):
         return False, "the ticket carries a forbidden label"
-    if "labels" in f.incomplete:
+    if _cut(f, "labels"):
         return _unknown("the complete label list")
     return None
 
@@ -378,12 +409,13 @@ def reporter_trusted(
     reporter_id: object, me_id: str | None, trusted_authors: Sequence[object]
 ) -> bool:
     """Unattended runs (b): the reporter is the user's own account or in ``trusted_authors``
-    (exact comparison of ``account_id``); ``["*"]`` trusts any reporter, a null one included.
-    A null or empty id matches nothing else, so an unknown own account trusts nobody."""
-    if WILDCARD in trusted_authors:
+    (exact comparison of ``account_id``); exactly ``["*"]`` trusts any reporter, a null one
+    included. A ``*`` combined with other entries is not a wildcard and matches no account. A
+    null or empty id matches nothing else, so an unknown own account trusts nobody."""
+    if list(trusted_authors) == [WILDCARD]:
         return True
     if not isinstance(reporter_id, str) or not reporter_id:
         return False
     if me_id and reporter_id == me_id:
         return True
-    return any(isinstance(t, str) and t == reporter_id for t in trusted_authors)
+    return any(isinstance(t, str) and t != WILDCARD and t == reporter_id for t in trusted_authors)
