@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
 from . import __version__
+from .context import ContextError, build_context
 
 PROG = "ticket-work"
 DESCRIPTION = (
@@ -270,8 +271,7 @@ def _check_combinations(args: argparse.Namespace) -> None:
             raise UsageError("start --auto takes no --yes", "invalid_combination")
     if args.command == "prune" and args.item is not None and args.older_than is not None:
         raise UsageError("--item and --older-than cannot be combined", "invalid_combination")
-    # TODO(#6): --board without queue_board, and the `human_only` checks that need the
-    # resolved actor, need the config and the TTY check.
+    # The checks that need the config or the actor (--board, human_only) run in `context`.
 
 
 def error_envelope(
@@ -420,6 +420,17 @@ def _run(arguments: list[str]) -> int:
             reason=exc.reason,
             details=None,
             as_json=wants_json(arguments),
+        )
+    try:
+        args.context = build_context(args)
+    except ContextError as exc:
+        return _fail(
+            EXIT_USAGE,
+            "invalid_argument",
+            str(exc),
+            reason=exc.reason,
+            details=exc.details,
+            as_json=args.json,
         )
     return HANDLERS[args.command](args)
 

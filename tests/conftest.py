@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -15,3 +16,17 @@ def empty_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     A test that needs a binary adds ``tests/fakebin`` (or another explicit directory) itself.
     """
     monkeypatch.setenv("PATH", str(tmp_path / "no-such-bin"))
+
+
+@pytest.fixture(autouse=True)
+def private_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """No test reads the real HOME or XDG directories or a TICKET_WORK_* override of the
+    developer's shell: HOME and the XDG variables point into the test's own directory."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    for name in [n for n in os.environ if n.startswith("TICKET_WORK_")]:
+        monkeypatch.delenv(name)
+    return home

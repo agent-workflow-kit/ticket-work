@@ -48,10 +48,19 @@ VALID_INVOCATIONS: list[list[str]] = [
     ["_job", "site:PROJ-1"],
 ]
 
+BOARD_CONFIG = """\
+boards:
+  b:
+    site: s1
+    queue_board: q
+    repos:
+      - {match: {}, repo: host/o/r, base: main}
+"""
+
 GLOBAL_FLAGS = [
     "--json",
     "--config",
-    "/nonexistent.yaml",
+    "cli-config.yaml",
     "--verbose",
     "--dry-run",
     "--yes",
@@ -66,6 +75,22 @@ GLOBAL_FLAGS = [
     "--hook",
     "pre-launch=true",
 ]
+
+
+def _global_flags(tmp_path: Path) -> list[str]:
+    config = str(tmp_path / "xdg-config" / "ticket-work" / "config.yaml")
+    return [config if f == "cli-config.yaml" else f for f in GLOBAL_FLAGS]
+
+
+@pytest.fixture(autouse=True)
+def human_terminal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """These tests are about parsing: give them a config with board ``b`` (the private
+    XDG_CONFIG_HOME of conftest) and a human at a terminal, so the config- and
+    actor-dependent checks pass. Those checks are tested in test_config_cli.py."""
+    directory = tmp_path / "xdg-config" / "ticket-work"
+    directory.mkdir(parents=True)
+    (directory / "config.yaml").write_text(BOARD_CONFIG, encoding="utf-8")
+    monkeypatch.setattr("ticket_work.actor.has_terminal", lambda: True)
 
 
 def _envelope(out: str) -> dict:
@@ -101,17 +126,21 @@ def test_every_documented_form_parses(argv: list[str], capsys: pytest.CaptureFix
 
 @pytest.mark.parametrize("command", ["sync", "list", "validate", "pending", "export"])
 def test_global_flags_accepted_after_the_command(
-    command: str, capsys: pytest.CaptureFixture[str]
+    command: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     flags = [
-        f for i, f in enumerate(GLOBAL_FLAGS) if f != "--hook" and GLOBAL_FLAGS[i - 1] != "--hook"
+        f
+        for i, f in enumerate(_global_flags(tmp_path))
+        if f != "--hook" and GLOBAL_FLAGS[i - 1] != "--hook"
     ]
     assert main([command, *flags]) == 1
     capsys.readouterr()
 
 
-def test_global_flags_accepted_before_the_command(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main([*GLOBAL_FLAGS, "start", "PROJ-1"]) == 1
+def test_global_flags_accepted_before_the_command(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    assert main([*_global_flags(tmp_path), "start", "PROJ-1"]) == 1
     capsys.readouterr()
 
 
