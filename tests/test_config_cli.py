@@ -115,7 +115,8 @@ def test_validate_is_not_blocked_by_an_invalid_config(
     bad = tmp_path / "bad.yaml"
     bad.write_text("nonsense: 1\n", encoding="utf-8")
     code, envelope = run(capsys, "--config", str(bad), "validate")
-    assert code == 1 and reason(envelope) == "not_implemented"  # TODO(#10) reports the problem
+    assert code == 12 and envelope is not None
+    assert envelope["error"]["details"]["problems"][0]["code"] == "invalid_config"
 
 
 def test_valid_config_reaches_the_handler(good: str, capsys: pytest.CaptureFixture[str]) -> None:

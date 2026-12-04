@@ -1,0 +1,30 @@
+{
+  "error": {
+    "code": "lower_failed",
+    "message": "validate found 2 problem(s); first: nonsense: unknown key",
+    "reason": null,
+    "details": {
+      "problems": [
+        {
+          "code": "invalid_config",
+          "message": "nonsense: unknown key",
+          "board": null,
+          "tool": null
+        },
+        {
+          "code": "invalid_config",
+          "message": "start.scan_limit: 99 is greater than the maximum of 20",
+          "board": null,
+          "tool": null
+        }
+      ],
+      "warnings": []
+    },
+    "tool": null,
+    "lower_code": null,
+    "lower_error": null,
+    "hook": null,
+    "hook_stderr": null,
+    "decision_ids": []
+  }
+}
