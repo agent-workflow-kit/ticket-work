@@ -1,0 +1,70 @@
+"""Test helpers: schema validation against ``schemas/``, golden files and a CLI runner."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMAS_DIR = ROOT / "schemas"
+GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+UPDATE_ENV = "TICKET_WORK_UPDATE_GOLDEN"
+
+
+@cache
+def _registry() -> Registry:
+    """Every schema file, keyed by its ``$id`` so relative ``$ref``s resolve offline."""
+    registry: Registry = Registry()
+    for path in sorted(SCHEMAS_DIR.rglob("*.json")):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        resource = Resource.from_contents(document, default_specification=DRAFT202012)
+        registry = registry.with_resource(document["$id"], resource)
+    return registry
+
+
+def validate_against(schema_name: str, instance: Any) -> None:
+    """Validate ``instance`` against ``schemas/<schema_name>`` (e.g. ``cli/error.json``).
+
+    Raises ``jsonschema.ValidationError`` on the first violation.
+    """
+    path = SCHEMAS_DIR / schema_name
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    validator = Draft202012Validator(schema, registry=_registry())
+    validator.validate(instance)
+
+
+def assert_golden(name: str, actual: str) -> None:
+    """Compare ``actual`` with ``tests/golden/<name>``.
+
+    With ``TICKET_WORK_UPDATE_GOLDEN=1`` the file is (re)written instead; review the diff.
+    """
+    path = GOLDEN_DIR / name
+    if os.environ.get(UPDATE_ENV) == "1":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(actual, encoding="utf-8")
+        return
+    assert path.exists(), f"missing golden file {path}; create it with {UPDATE_ENV}=1"
+    assert actual == path.read_text(encoding="utf-8")
+
+
+def run_cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    """Run ``python -m ticket_work`` in a child with an empty PATH and no inherited environment."""
+    env = {"PATH": "", "HOME": str(ROOT), "XDG_CONFIG_HOME": str(ROOT)}
+    return subprocess.run(
+        [sys.executable, "-m", "ticket_work", *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
