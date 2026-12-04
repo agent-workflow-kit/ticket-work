@@ -724,6 +724,8 @@ def _error_for(text: str, conf: Path) -> ConfigError:
         "sync: {overlap: 2001-13-45}\n",
         "start: {scan_limit: !!int abc}\n",
         "claim: {renew_below: !!float abc}\n",
+        "a: !!bool x\n",
+        "a: !!timestamp x\n",
     ],
 )
 def test_scalar_constructor_failures_are_config_errors(conf: Path, text: str) -> None:
@@ -748,6 +750,8 @@ def test_huge_number_in_data_does_not_crash_the_message() -> None:
         "sync: {overlap: 2001-13-45}\n",
         "start: {scan_limit: !!int abc}\n",
         "claim: {renew_below: !!float abc}\n",
+        "a: !!bool x\n",
+        "a: !!timestamp x\n",
     ],
 )
 def test_scalar_constructor_failures_exit_two_through_the_cli(tmp_path: Path, text: str) -> None:

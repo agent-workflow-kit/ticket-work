@@ -380,7 +380,9 @@ class _ClosedLoader(yaml.SafeLoader):
         # values such as a 5000-digit int, 2001-13-45 or `!!int abc`; the value is never echoed.
         try:
             return super().construct_object(node, deep=deep)
-        except (ValueError, OverflowError, TypeError):
+        except (yaml.YAMLError, RecursionError):
+            raise  # already a config-level error, or handled by load_yaml_file
+        except Exception:  # noqa: BLE001 - any scalar constructor failure (KeyError, ...)
             tag = str(node.tag).rsplit(":", 1)[-1]
             raise yaml.constructor.ConstructorError(
                 None, None, f"invalid {tag} value", node.start_mark
