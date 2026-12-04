@@ -5,7 +5,10 @@ description = "Own the lifecycle of a worked ticket: claim, transition, launch a
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-dependencies = []
+dependencies = [
+    "pyyaml>=6",
+    "jsonschema>=4.18",
+]
 
 [project.scripts]
 ticket-work = "ticket_work.cli:main"
@@ -19,6 +22,7 @@ packages = ["src/ticket_work"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugin" = "ticket_work/plugin"
+"schemas" = "ticket_work/schemas"
 
 [dependency-groups]
 dev = [
@@ -26,7 +30,7 @@ dev = [
     "ruff>=0.6",
     "pyright>=1.1.380",
     "pymarkdownlnt>=0.9.41",
-    "jsonschema>=4.18",
+    "types-pyyaml",
 ]
 
 [tool.ruff]

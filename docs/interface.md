@@ -563,7 +563,7 @@ The schema files under `schemas/` are the field lists; this section names each s
 
 ## Configuration
 
-`~/.config/ticket-work/config.yaml` plus `config.d/*.yaml` (design guide §5), validated at load (`schemas/config.json`, `config.example.yaml`). Precedence: flags, `repos.<id>`, environment, global config, defaults. Top-level and board objects are closed: a key the implementation adds needs an interface change first.
+`$XDG_CONFIG_HOME/ticket-work/config.yaml` (only an absolute `XDG_CONFIG_HOME` counts; otherwise `~/.config/ticket-work/config.yaml`, with `~` the home directory taken from `HOME`) plus `config.d/*.yaml` (design guide §5), validated at load (`schemas/config.json`, `config.example.yaml`). Precedence: flags, `repos.<id>`, environment, global config, defaults. Top-level and board objects are closed: a key the implementation adds needs an interface change first.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -607,11 +607,13 @@ The schema files under `schemas/` are the field lists; this section names each s
 | `restore_on_failure` | `true` | run the restore flow |
 | `retention.work` | `90d` | `prune` age |
 | `retention.pending` | `30d` | `prune` age for resolved pending records |
-| `hooks.<name>` | `[]` | hook lists; entries `{cmd, timeout (seconds or duration, 1 to 600), async}` |
+| `hooks.<name>` | `[]` | hook lists; entries `{cmd, timeout, async}` where `timeout` is integer seconds or a duration, either way 1 to 600 seconds (`1s` to `600s`, `1m` to `10m`, `1000ms` to `600000ms`) |
 | `tools.<name>` | the tool's name | executable path per sibling |
 | `repos.<id>` | none | per-repository overrides of `agent.*` (all keys), `cleanup.teardown` and `restore_on_failure` only |
 
 The store id is created at first run from a CSPRNG (128 bits, 26 characters of `[a-z2-7]`), kept in `meta`, and used as the last part of the claim holder `ticket-work:<instance>:<store id>`; a copied state directory is a clone that shares the store id and needs a new `instance`.
+
+Loading rules. `config.yaml` is optional; `config.d/*.yaml` are merged after it in lexical order of their names (hidden files and other extensions are skipped; a broken symbolic link is an error). Mappings merge key by key; lists, scalars and `null` replace. The merged result is validated once against `schemas/config.json`, then the environment overrides are applied and each is validated; a violation exits 2 `invalid_config` naming the key (for an environment value, the variable name, never its value). The YAML is read closed: no aliases or anchors, no duplicate keys, string keys only (quote a bare `on`, `off`, `yes`, `no`), finite numbers, at most 1 MiB per file and 256 drop-ins. `pattern` is matched against the whole string (a trailing newline never passes). Beyond the schema the loader refuses two boards with one `site`, and a `defaults.confirm` of `never` when a board's `started` rule has no `confirm` of its own. An environment value is the key's scalar as text (a number for `claim.renew_below`, a duration otherwise); an empty value is invalid, and the variable name must be spelled exactly as above (upper case). `--config PATH` replaces `config.yaml` and the drop-ins; the environment overrides still apply. `--board B` with a name that is no configured board exits 2 `invalid_combination`.
 
 Name grammars: variable names `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, hook decision ids as in Hooks. `repos.<id>` wins over the environment, the global config and the defaults; flags win over `repos.<id>`.
 

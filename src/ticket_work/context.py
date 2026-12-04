@@ -1,0 +1,103 @@
+"""The invocation context: configuration, actor, terminal, and the checks that need them.
+
+These are the argument checks of docs/interface.md that cannot be made by the parser alone
+(exit 2: ``invalid_config``, ``invalid_combination``, ``human_only``).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from typing import Any
+
+from . import actor as actor_module
+from .config import Config, ConfigError, load_config
+
+
+class ContextError(Exception):
+    """A usage error found while building the context: exit 2 with ``reason``."""
+
+    def __init__(self, message: str, reason: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.details = details or {}
+
+
+@dataclass(frozen=True)
+class Context:
+    """``config`` is ``None`` only for ``validate`` with an invalid config, whose error is then
+    in ``config_error`` (TODO(#10): validate reports it)."""
+
+    config: Config | None
+    config_error: ConfigError | None
+    actor: str
+    tty: bool
+
+    @property
+    def human(self) -> bool:
+        return actor_module.is_human(self.actor)
+
+
+def _config_context_error(exc: ConfigError) -> ContextError:
+    return ContextError(str(exc), "invalid_config", exc.details())
+
+
+def build_context(args: argparse.Namespace) -> Context:
+    """Load the config, resolve the actor and apply the config- and actor-dependent checks."""
+    config: Config | None = None
+    config_error: ConfigError | None = None
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        if args.command != "validate":
+            raise _config_context_error(exc) from exc
+        config_error = exc
+    tty = actor_module.has_terminal()
+    me_name = config.data["me"]["name"] if config is not None else "user"
+    context = Context(
+        config=config,
+        config_error=config_error,
+        actor=actor_module.resolve_actor(args.actor, me_name, tty=tty),
+        tty=tty,
+    )
+    _check_human_only(args, context)
+    _check_boards(args, context)
+    return context
+
+
+def _human_only(what: str) -> ContextError:
+    return ContextError(f"{what} needs a human actor", "human_only")
+
+
+def _check_human_only(args: argparse.Namespace, context: Context) -> None:
+    command = args.command
+    if args.yes and not context.human:
+        raise _human_only("--yes")
+    if command in ("link", "unlink") and not context.human:
+        raise _human_only(command)
+    if command == "prune" and args.item is not None and not context.human:
+        raise _human_only("prune --item")
+    if command in ("confirm", "reject") and not (context.human and (args.yes or context.tty)):
+        raise ContextError(
+            f"{command} needs a human actor at a terminal, or --yes with a human actor",
+            "human_only",
+        )
+    # TODO(#32): `stop` of a merged or failed item (a dismissal) needs a human actor; the phase
+    # is known only from the store.
+
+
+def _check_boards(args: argparse.Namespace, context: Context) -> None:
+    board = getattr(args, "board", None)
+    if board is None or context.config is None:
+        return
+    boards: dict[str, Any] = context.config.data["boards"]
+    if board not in boards:
+        raise ContextError(
+            f"--board {board!r} is not a configured board", "invalid_combination", {"board": board}
+        )
+    if args.command == "start" and not boards[board].get("queue_board"):
+        raise ContextError(
+            f"--board {board!r} needs boards.{board}.queue_board in the config",
+            "invalid_combination",
+            {"board": board, "key": f"boards.{board}.queue_board"},
+        )
