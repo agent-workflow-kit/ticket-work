@@ -28,15 +28,15 @@ import pwd
 import re
 import socket
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
-from jsonschema import Draft202012Validator
-from jsonschema import validators as _jsonschema_validators
 from jsonschema.exceptions import ValidationError, best_match
+
+from . import schemafiles
 
 CONFIG_DIR_NAME = "ticket-work"
 CONFIG_FILE_NAME = "config.yaml"
@@ -194,50 +194,13 @@ DEFAULT_INTERACTIVE_SETTING_SOURCES = ("project",)
 # Schema
 
 
-def _schema_path() -> Path:
-    here = Path(__file__).resolve().parent
-    for candidate in (
-        here / "schemas" / "config.json",
-        here.parent.parent / "schemas" / "config.json",
-    ):
-        if candidate.is_file():
-            return candidate
-    raise ConfigError(
-        "the bundled schema schemas/config.json is missing", source="schemas/config.json"
-    )
-
-
-def _fullmatch_pattern(
-    validator: Any, pattern: str, instance: Any, schema: Any
-) -> Iterator[ValidationError]:
-    """``pattern`` with whole-string semantics: the schema's anchored ``$`` would otherwise
-    accept a trailing newline ("30m\\n")."""
-    if validator.is_type(instance, "string") and not re.fullmatch(pattern, instance):
-        yield ValidationError(f"{instance!r} does not match {pattern!r}")
-
-
-def _is_integer(_checker: Any, instance: Any) -> bool:
-    """JSON Schema's ``integer`` accepts 2.0; a config integer must be an int (never a bool)."""
-    return isinstance(instance, int) and not isinstance(instance, bool)
-
-
-_Validator = _jsonschema_validators.extend(
-    Draft202012Validator,
-    {"pattern": _fullmatch_pattern},
-    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_integer),
-)
-_VALIDATOR: Any = None
-
-
 def _validator() -> Any:
-    global _VALIDATOR
-    if _VALIDATOR is None:
-        import json
-
-        schema = json.loads(_schema_path().read_text(encoding="utf-8"))
-        _Validator.check_schema(schema)
-        _VALIDATOR = _Validator(schema)
-    return _VALIDATOR
+    try:
+        return schemafiles.validator("config.json")
+    except FileNotFoundError:
+        raise ConfigError(
+            "the bundled schema schemas/config.json is missing", source="schemas/config.json"
+        ) from None
 
 
 def _show(value: object) -> str:
