@@ -25,6 +25,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,6 +38,8 @@ DB_FILE = "state.db"
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _B32 = "abcdefghijklmnopqrstuvwxyz234567"
 BUSY_TIMEOUT_SECONDS = 10.0
+_sleep = time.sleep
+_monotonic = time.monotonic
 
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     # Version 1: the data model (docs/design.md, Data model). Structured values are JSON text.
@@ -141,10 +144,11 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
+_IDENT = r'(?:\w+|"q")'
 _ADDITIVE = re.compile(
-    r"""^\s*(
+    rf"""^\s*(
         CREATE\s+(UNIQUE\s+)?(TABLE|INDEX)\s
-      | ALTER\s+TABLE\s+\w+\s+ADD\s+COLUMN\s
+      | ALTER\s+TABLE\s+({_IDENT}\s*\.\s*)?{_IDENT}\s+ADD\s+(COLUMN\s+)?
       | INSERT\s+INTO\s
     )""",
     re.IGNORECASE | re.VERBOSE,
@@ -152,16 +156,41 @@ _ADDITIVE = re.compile(
 _FORBIDDEN_WORD = re.compile(
     r"\b(DROP|RENAME|DELETE|UPDATE|REPLACE|VACUUM|DETACH)\b", re.IGNORECASE
 )
+# Single-quoted literals ('' escapes) and double-quoted identifiers, found left to right so that
+# one kind of quote cannot hide the other.
+_QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*\"""")
+_REFERENTIAL = re.compile(
+    r"\bON\s+(?:DELETE|UPDATE)\s+(?:SET\s+NULL|SET\s+DEFAULT|CASCADE|RESTRICT|NO\s+ACTION)\b",
+    re.IGNORECASE,
+)
+_REPLACE_CALL = re.compile(r"(\bOR\s+)?\bREPLACE\s*\(", re.IGNORECASE)
+
+
+def _mask_quoted(statement: str) -> str:
+    return _QUOTED.sub(lambda m: "'s'" if m.group(0)[0] == "'" else '"q"', statement)
 
 
 def is_additive(statement: str) -> bool:
-    """True for exactly one additive statement (no second statement, no comment tricks)."""
-    if ";" in statement or "--" in statement or "/*" in statement:
+    """True for exactly one additive statement (no second statement, no comment tricks).
+
+    Quoted literals and identifiers are masked first, so a ``;``, ``--`` or deny word inside one
+    is harmless and one cannot hide a real second statement. When in doubt the statement is refused.
+    """
+    if "\x00" in statement:
         return False
-    if _ADDITIVE.match(statement) is None:
+    masked = _mask_quoted(statement)
+    if "`" in masked or "[" in masked:
+        return False  # other identifier quoting styles can hide quotes
+    if "'" in masked.replace("'s'", "") or '"' in masked.replace('"q"', ""):
+        return False  # an unterminated literal or identifier
+    if ";" in masked or "--" in masked or "/*" in masked:
         return False
-    # CHECK constraints and defaults never need these words; a column named like one is refused.
-    return _FORBIDDEN_WORD.search(statement) is None
+    if _ADDITIVE.match(masked) is None:
+        return False
+    masked = _REFERENTIAL.sub(" ", masked)
+    # the replace() function is allowed; INSERT OR REPLACE is not
+    masked = _REPLACE_CALL.sub(lambda m: m.group(0) if m.group(1) else "(", masked)
+    return _FORBIDDEN_WORD.search(masked) is None
 
 
 class StoreLease(Protocol):
@@ -214,6 +243,24 @@ def _tighten_sidecars(path: Path) -> None:
             pass
         except OSError as exc:
             raise _io(exc) from exc
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL; the pragma ignores busy_timeout, so retry while another opener holds it."""
+    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+        return
+    deadline = _monotonic() + BUSY_TIMEOUT_SECONDS
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            break
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if ("locked" not in text and "busy" not in text) or _monotonic() >= deadline:
+                raise
+            _sleep(0.01)
+    if str(mode).lower() != "wal":
+        raise StateError("state_io", "the state database cannot use WAL mode")
 
 
 def _stored_version(conn: sqlite3.Connection) -> int:
@@ -278,9 +325,7 @@ class Store:
                 raise _newer(version)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA trusted_schema = OFF")
-            mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
-            if str(mode).lower() != "wal":
-                raise StateError("state_io", "the state database cannot use WAL mode")
+            _enable_wal(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 version = _stored_version(conn)  # another process may have migrated meanwhile
