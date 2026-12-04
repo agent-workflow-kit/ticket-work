@@ -28,7 +28,7 @@ class ContextError(Exception):
 @dataclass(frozen=True)
 class Context:
     """``config`` is ``None`` only for ``validate`` with an invalid config, whose error is then
-    in ``config_error`` (TODO(#10): validate reports it)."""
+    in ``config_error``, which validate reports as problems."""
 
     config: Config | None
     config_error: ConfigError | None

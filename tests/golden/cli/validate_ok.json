@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "probe": false,
+  "tools": [],
+  "boards": [
+    {
+      "name": "main",
+      "site": "example",
+      "repos_resolved": 0
+    }
+  ],
+  "problems": [],
+  "warnings": [
+    {
+      "code": "pass_env_missing_tmux",
+      "message": "agent.mode is interactive and jobs.pass_env does not list TMUX: an interactive launch from a job may need it",
+      "board": null,
+      "tool": null
+    }
+  ]
+}

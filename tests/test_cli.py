@@ -120,8 +120,13 @@ def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
 def test_every_documented_form_parses(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     # A parsed command reaches the dispatcher; commands are not implemented yet, so the
     # outcome is the not_implemented error (exit 1), never a usage error (exit 2).
-    assert main(["--json", *argv]) == 1
-    assert _envelope(capsys.readouterr().out)["reason"] == "not_implemented"
+    code = main(["--json", *argv])
+    out = capsys.readouterr().out
+    if argv[0] == "validate":  # implemented: 0, or 12 with problems (#10)
+        assert code in (0, 12)
+        return
+    assert code == 1
+    assert _envelope(out)["reason"] == "not_implemented"
 
 
 @pytest.mark.parametrize("command", ["sync", "list", "validate", "pending", "export"])
@@ -133,7 +138,8 @@ def test_global_flags_accepted_after_the_command(
         for i, f in enumerate(_global_flags(tmp_path))
         if f != "--hook" and GLOBAL_FLAGS[i - 1] != "--hook"
     ]
-    assert main([command, *flags]) == 1
+    expected = {0, 12} if command == "validate" else {1}  # validate is implemented (#10)
+    assert main([command, *flags]) in expected
     capsys.readouterr()
 
 

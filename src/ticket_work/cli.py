@@ -17,6 +17,7 @@ from typing import Any, NoReturn, TextIO
 
 from . import __version__
 from .context import ContextError, build_context
+from .offline_validate import render_text, validate_offline
 from .sanitize import sanitize_text
 from .statedir import StateError
 
@@ -340,11 +341,35 @@ def _not_implemented(args: argparse.Namespace) -> int:
     )
 
 
+def _validate(args: argparse.Namespace) -> int:
+    context = args.context
+    result = validate_offline(context.config, context.config_error, probe=args.probe)
+    if result.problems:
+        first = result.problems[0]["message"]
+        return _fail(
+            12,
+            "lower_failed",
+            f"validate found {len(result.problems)} problem(s); first: {first}",
+            reason=None,
+            details={"problems": result.problems, "warnings": result.warnings},
+            as_json=args.json,
+        )
+    if args.json:
+        print(json.dumps(result.payload))
+    elif not args.quiet:
+        for line in render_text(result, context.config, verbose=args.verbose):
+            print(line)
+    return EXIT_OK
+
+
 # Command name -> handler. Each later issue replaces its entry; the handler gets the parsed
 # arguments and returns the exit code.
 HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     name: _not_implemented for name in (*PUBLIC_COMMANDS, *INTERNAL_COMMANDS)
 }
+
+
+HANDLERS["validate"] = _validate
 
 
 # StateError reason -> (exit code, error code, error reason or None); docs/interface.md, Exit codes.
