@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests.fakebin import fakecore
+from ticket_work import artifact as artifact_module
 from ticket_work import prompt
 from ticket_work.artifact import (
     MAX_ARTIFACT_BYTES,
+    REASONS,
     ArtifactError,
     ValidArtifact,
     validate_artifact,
@@ -112,6 +116,8 @@ def test_stored_form_matches_last_artifact(tmp_path: Path) -> None:
 
 
 def test_empty_prs_is_valid(tmp_path: Path) -> None:
+    # By design: the validator accepts an empty prs; "no pull request" (no_pr) is decided at sync
+    # when no linked pull request is found (docs/interface.md, Artifact; issues #33 and #35).
     doc = good()
     doc["prs"] = []
     assert run_doc(tmp_path, doc).prs == ()
@@ -128,6 +134,14 @@ def test_unicode_summary(tmp_path: Path) -> None:
     doc["summary"] = "Zusammenfassung: ü ☃ \U0001f600 ‮"
     got = run_doc(tmp_path, doc)
     assert got.summary_sha256 == hashlib.sha256(doc["summary"].encode()).hexdigest()
+
+
+def test_lone_surrogate_summary_is_hashed_with_surrogatepass(tmp_path: Path) -> None:
+    doc = good()
+    doc["summary"] = "a\ud800b"  # a lone surrogate survives json.dumps and json.loads
+    got = run_doc(tmp_path, doc)
+    assert got.summary_sha256 == hashlib.sha256(b"a\xed\xa0\x80b").hexdigest()
+    assert got.summary_sha256 != hashlib.sha256("a\ufffdb".encode()).hexdigest()
 
 
 def test_uses_the_prompt_token_grammar() -> None:
@@ -238,54 +252,104 @@ def test_no_keys_known_rejects_every_ticket(tmp_path: Path) -> None:
 # Missing artifact (a wrong skill name exits 0 done with no artifact)
 
 
-@pytest.mark.parametrize(
-    "result",
-    [
-        {"run": {"report": {"status": "done", "implicit": True, "artifact": None}}},
-        {"run": {"report": {"status": "done", "implicit": False, "artifact": None}}},
-        {"run": {"report": None}},
-        {"run": None},
-        {},
-    ],
-)
-def test_missing_artifact(result: dict[str, Any]) -> None:
+MISSING_CASES: list[tuple[Any, str]] = [
+    ({"run": {"report": {"status": "done", "implicit": True, "artifact": None}}}, "no_artifact"),
+    ({"run": {"report": {"status": "done", "implicit": False, "artifact": None}}}, "no_artifact"),
+    ({"run": {"report": None}}, "no_report"),
+    ({"run": None}, "no_report"),
+    ({}, "no_report"),
+    (None, "no_report"),
+    ([], "no_report"),
+    ("x", "no_report"),
+    (3, "no_report"),
+    ({"run": []}, "no_report"),
+    ({"run": {"report": 5}}, "no_report"),
+]
+
+
+@pytest.mark.parametrize(("result", "reason"), MISSING_CASES)
+def test_missing_artifact(result: Any, reason: str) -> None:
     with pytest.raises(ArtifactError) as info:
         check(result)
-    assert info.value.detail == "artifact_missing"
+    assert (info.value.detail, info.value.reason) == ("artifact_missing", reason)
 
 
-@pytest.mark.parametrize("result", [None, [], "x", 3, {"run": []}, {"run": {"report": 5}}])
-def test_malformed_result_is_missing_or_invalid_never_a_crash(result: Any) -> None:
-    with pytest.raises(ArtifactError):
+def test_wrong_skill_name_is_artifact_missing(tmp_path: Path) -> None:
+    """A wrong skill name exits 0 `done` with no artifact (interface.md, Artifact)."""
+    result = {"run": {"report": {"status": "done", "implicit": True, "artifact": None}}}
+    with pytest.raises(ArtifactError) as info:
         check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_missing", "no_artifact")
 
 
-@pytest.mark.parametrize(
-    "artifact",
-    [
-        "path",
-        [],
-        {},
-        {"name": "a", "path": "/x", "sha256": "0" * 64},
-        {"name": "a", "path": "/x", "sha256": "0" * 64, "size": "5"},
-        {"name": "a", "path": "/x", "sha256": "0" * 64, "size": True},
-        {"name": "a", "path": "/x", "sha256": "0" * 64, "size": -1},
-        {"name": "a", "path": "/x", "sha256": "0" * 63, "size": 1},
-        {"name": "a", "path": "/x", "sha256": "G" * 64, "size": 1},
-        {"name": "a", "path": "/x", "sha256": "A" * 64, "size": 1},
-        {"name": "a", "path": "", "sha256": "0" * 64, "size": 1},
-        {"name": "a", "path": "relative.json", "sha256": "0" * 64, "size": 1},
-        {"name": "a", "path": "/x\x00y", "sha256": "0" * 64, "size": 1},
-        {"name": "a", "path": 5, "sha256": "0" * 64, "size": 1},
-        {"name": "a", "path": "/" + "x" * 5000, "sha256": "0" * 64, "size": 1},
-        {"name": "a", "path": "/x", "sha256": "0" * 64, "size": 1, "extra": 1},
-    ],
-)
+@pytest.mark.parametrize("status", ["blocked", "needs-input", "failed", None, "bogus", 5, ["done"]])
+def test_only_a_done_report_is_validated(tmp_path: Path, status: Any) -> None:
+    result = result_for(place(tmp_path, json.dumps(good()).encode()))
+    result["run"]["report"]["status"] = status
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_invalid", "not_done")
+
+
+def test_missing_status_is_not_done(tmp_path: Path) -> None:
+    result = result_for(place(tmp_path, json.dumps(good()).encode()))
+    del result["run"]["report"]["status"]
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_invalid", "not_done")
+
+
+REF = {"name": "a", "path": "/x", "sha256": "0" * 64, "size": 1}
+BAD_REFERENCES: list[Any] = [
+    "path",
+    [],
+    {},
+    {"name": "a", "path": "/x", "sha256": "0" * 64},
+    {**REF, "size": "5"},
+    {**REF, "size": True},
+    {**REF, "size": -1},
+    {**REF, "size": 1.0},
+    {**REF, "sha256": "0" * 63},
+    {**REF, "sha256": "G" * 64},
+    {**REF, "sha256": "A" * 64},
+    {**REF, "path": ""},
+    {**REF, "path": "relative.json"},
+    {**REF, "path": "/x\x00y"},
+    {**REF, "path": 5},
+    {**REF, "path": "/" + "x" * 4096},
+    {**REF, "extra": 1},
+    {**REF, "name": 5},
+    {**REF, "name": "n" * 257},
+]
+
+
+@pytest.mark.parametrize("artifact", BAD_REFERENCES)
 def test_malformed_artifact_reference_is_invalid(artifact: Any) -> None:
     result = {"run": {"report": {"status": "done", "implicit": False, "artifact": artifact}}}
     with pytest.raises(ArtifactError) as info:
         check(result)
-    assert info.value.detail == "artifact_invalid"
+    assert (info.value.detail, info.value.reason) == ("artifact_invalid", "bad_reference")
+
+
+def test_name_at_the_limit_and_path_at_the_limit_pass_the_reference_check() -> None:
+    long_name = {**REF, "name": "n" * 256, "path": "/" + "x" * 4095}
+    result = {"run": {"report": {"status": "done", "implicit": False, "artifact": long_name}}}
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert info.value.reason == "unreadable"  # past the reference check, the file is absent
+
+
+def test_relative_path_is_refused_even_when_the_hash_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = json.dumps(good()).encode()
+    place(tmp_path, data)
+    monkeypatch.chdir(tmp_path)
+    result = result_for(tmp_path / "artifact.json")
+    result["run"]["report"]["artifact"]["path"] = "artifact.json"
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_invalid", "bad_reference")
 
 
 def test_nonexistent_file_is_invalid(tmp_path: Path) -> None:
@@ -329,9 +393,28 @@ def test_directory_is_refused(tmp_path: Path) -> None:
 def test_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
     fifo = tmp_path / "fifo.json"
     os.mkfifo(fifo)
-    with pytest.raises(ArtifactError) as info:
-        check(result_for(fifo, b"{}"))
-    assert info.value.reason == "not_regular"
+    outcome: list[ArtifactError | None] = []
+
+    def attempt() -> None:
+        try:
+            check(result_for(fifo, b"{}"))
+            outcome.append(None)
+        except ArtifactError as err:
+            outcome.append(err)
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(5)
+    blocked = worker.is_alive()
+    if blocked:
+        # Release a worker stuck in a blocking open (O_NONBLOCK lost): opening a FIFO read-write
+        # never blocks and satisfies the pending open, so no thread or process is left behind.
+        release = os.open(fifo, os.O_RDWR)
+        os.close(release)
+        worker.join(5)
+    assert not blocked, "opening a FIFO blocked"
+    assert len(outcome) == 1 and outcome[0] is not None
+    assert (outcome[0].detail, outcome[0].reason) == ("artifact_invalid", "not_regular")
 
 
 def test_device_is_refused() -> None:
@@ -361,6 +444,34 @@ def test_file_at_the_limit_is_read(tmp_path: Path) -> None:
     padded = body + b" " * (MAX_ARTIFACT_BYTES - len(body))
     assert len(padded) == MAX_ARTIFACT_BYTES
     assert check(result_for(place(tmp_path, padded))).ticket == KEY
+
+
+def test_a_file_that_grows_after_fstat_is_never_read_past_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = json.dumps(good()).encode()
+    path = place(tmp_path, data)
+    result = result_for(path)
+    real_fstat, real_read = os.fstat, os.read
+    returned: list[int] = []
+
+    def growing_fstat(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        with path.open("ab") as handle:
+            handle.write(b" " * (4 * MAX_ARTIFACT_BYTES))
+        return info
+
+    def counting_read(fd: int, count: int) -> bytes:
+        chunk = real_read(fd, count)
+        returned.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(artifact_module.os, "fstat", growing_fstat)
+    monkeypatch.setattr(artifact_module.os, "read", counting_read)
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_invalid", "too_large")
+    assert sum(returned) == MAX_ARTIFACT_BYTES + 1
 
 
 def test_size_mismatch(tmp_path: Path) -> None:
@@ -536,6 +647,54 @@ def test_bad_pr_url(tmp_path: Path, url: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com@evil.example/a/b/pull/1",
+        "https://evil.example\\@github.com/a/b/pull/1",
+        "https://user:pw@git.example.org/a/b/pull/1",
+        "https://git.example.org/a/b@c/pull/1",
+        "https://git.example.org/a\\b/pull/1",
+        "https://git.example.org%2f@evil.example/a",
+        "https://git%2eexample.org/a/b/pull/1",
+        "https://git.example.org:/a",
+        "https://git.example.org:80a/a",
+        "https://:80/a",
+        "https://[::1]/a",
+        "https:///a/b",
+        "https://git.example.org?x=1@evil.example",
+    ],
+)
+def test_crafted_pr_urls_are_refused(tmp_path: Path, url: str) -> None:
+    doc = good()
+    doc["prs"] = [{"url": url}]
+    assert invalid(tmp_path, doc, "schema")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://git.example.org",
+        "http://git.example.org/a/b/pull/1",
+        "https://git.example.org:8443/team/app/pull/5",
+        "https://git.example.org/team/app/pull/5?x=1#frag",
+        "https://git.example.org/a%20b/pull/1",
+        "https://GIT.example-host.org/a",
+    ],
+)
+def test_ordinary_pr_urls_are_accepted(tmp_path: Path, url: str) -> None:
+    doc = good()
+    doc["prs"] = [{"url": url}]
+    assert run_doc(tmp_path, doc).prs == (url,)
+
+
+def test_duplicate_pr_urls_are_refused(tmp_path: Path) -> None:
+    doc = good()
+    url = "https://git.example.org/team/app/pull/5"
+    doc["prs"] = [{"url": url}, {"url": "https://git.example.org/team/app/pull/6"}, {"url": url}]
+    assert invalid(tmp_path, doc, "duplicate_pr")
+
+
+@pytest.mark.parametrize(
     "prs",
     [
         {"url": "https://git.example.org/x"},
@@ -600,11 +759,42 @@ def test_errors_never_echo_artifact_text(
 
 
 def test_error_reasons_are_a_closed_set(tmp_path: Path) -> None:
-    from ticket_work.artifact import REASONS
-
+    assert REASONS == {
+        "no_report",
+        "no_artifact",
+        "not_done",
+        "implicit",
+        "bad_reference",
+        "too_large",
+        "unreadable",
+        "not_regular",
+        "size_mismatch",
+        "hash_mismatch",
+        "not_json",
+        "schema",
+        "duplicate_pr",
+        "wrong_ticket",
+        "wrong_marker",
+        "wrong_token",
+    }
+    asserted = {reason for _result, reason in MISSING_CASES} | {"bad_reference", "not_done"}
+    assert asserted <= REASONS
     doc = good()
     doc["skill_marker"] = "nope"
-    assert invalid(tmp_path, doc).reason in REASONS
+    err = invalid(tmp_path, doc)
+    assert (err.detail, err.reason) == ("artifact_invalid", "wrong_marker")
+
+
+def test_schema_engine_failure_is_an_invalid_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Broken:
+        def iter_errors(self, _doc: Any) -> Any:
+            raise RuntimeError("engine blew up with secret text")
+
+    monkeypatch.setattr(artifact_module, "validator", lambda _name: Broken())
+    err = invalid(tmp_path, good(), "schema")
+    assert "secret" not in str(err)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -641,3 +831,40 @@ def test_schema_file_accepts_what_the_validator_accepts() -> None:
     from tests.helpers import validate_against
 
     validate_against("artifact-implement.json", good())
+
+
+# ---------------------------------------------------------------------------------------------
+# The agent-spawn result shape (pinned sibling schemas)
+
+
+def _pinned_defs() -> dict[str, Any]:
+    path = fakecore.SCHEMAS / "agent-spawn" / "defs.json"
+    return json.loads(path.read_text(encoding="utf-8"))["$defs"]
+
+
+def test_the_reference_keys_are_the_pinned_artifact_keys() -> None:
+    defs = _pinned_defs()
+    assert set(defs["artifact"]["properties"]) == artifact_module._REF_KEYS
+    assert set(defs["artifact"]["required"]) == artifact_module._REF_KEYS
+    assert {"status", "implicit", "artifact"} <= set(defs["report"]["properties"])
+    assert "report" in defs["outcome"]["properties"]
+
+
+@pytest.mark.parametrize("stem", ["launch", "wait"])
+def test_a_result_built_from_the_pinned_agent_spawn_shape_validates(
+    tmp_path: Path, stem: str
+) -> None:
+    """The pinned sample is the agent-spawn result; run.report.artifact is where the validator
+    looks, so renaming it in agent-spawn breaks the pinned schema check or this one."""
+    result = fakecore.load_sample("agent-spawn", stem, "done")
+    frozen = result_for(place(tmp_path, json.dumps(good()).encode()))["run"]["report"]["artifact"]
+    result["run"]["report"]["artifact"] = frozen
+    assert fakecore.schema_problem("agent-spawn", stem, result) is None
+    assert check(result).ticket == KEY
+
+
+def test_the_pinned_done_sample_has_no_artifact() -> None:
+    result = fakecore.load_sample("agent-spawn", "wait", "done")
+    with pytest.raises(ArtifactError) as info:
+        check(result)
+    assert (info.value.detail, info.value.reason) == ("artifact_missing", "no_artifact")

@@ -34,6 +34,7 @@ REASONS: Final = frozenset(
     {
         "no_report",
         "no_artifact",
+        "not_done",
         "implicit",
         "bad_reference",
         "too_large",
@@ -43,6 +44,7 @@ REASONS: Final = frozenset(
         "hash_mismatch",
         "not_json",
         "schema",
+        "duplicate_pr",
         "wrong_ticket",
         "wrong_marker",
         "wrong_token",
@@ -53,7 +55,11 @@ _REQUIRED: Final = frozenset(
 )
 _REF_KEYS: Final = frozenset({"name", "path", "sha256", "size"})
 _SHA_RE: Final = re.compile(r"[0-9a-f]{64}")
-_URL_CHARS_RE: Final = re.compile(r"[\x21-\x7e]+")
+# A pull request url: http(s), a bare host[:port] authority (no userinfo, no escapes, no backslash),
+# then an optional path, query or fragment of printable ASCII without ``@`` or a backslash.
+_URL_RE: Final = re.compile(
+    r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][\x21-\x3f\x41-\x5b\x5d-\x7e]*)?"
+)
 _MAX_PATH: Final = 4096
 _MAX_NAME: Final = 256
 
@@ -102,6 +108,8 @@ def _reference(result: object) -> _Ref:
     report = run.get("report") if isinstance(run, Mapping) else None
     if not isinstance(report, Mapping):
         raise ArtifactError("artifact_missing", "no_report")
+    if report.get("status") != "done":
+        raise _invalid("not_done")
     ref = report.get("artifact")
     if ref is None:
         raise ArtifactError("artifact_missing", "no_artifact")
@@ -207,7 +215,12 @@ def _check_expected(keys: object, skill_marker: object, run_token: object) -> fr
 def validate_artifact(
     result: object, *, keys: Collection[str], skill_marker: str, run_token: str
 ) -> ValidArtifact:
-    """Validate the artifact named by an agent-spawn result (``run.report``).
+    """Validate the artifact named by an agent-spawn result.
+
+    ``result`` is the whole agent-spawn result object (the launch, resume or wait JSON), not
+    ``run.report``. Only a ``done`` report is validated: the caller routes ``blocked``,
+    ``needs-input`` and ``failed`` reports elsewhere, and any other status is ``not_done``.
+    An empty ``prs`` is valid by design; ``no_pr`` is decided at sync (#33, #35).
 
     ``keys`` is the work item's ``key`` and ``requested_keys``. Raises ``ValueError`` for a bad
     expected value (a caller bug) and ``ArtifactError`` for everything about the artifact."""
@@ -222,8 +235,10 @@ def validate_artifact(
     if errors is not None or type(doc["schema_version"]) is not int:
         raise _invalid("schema")
     urls = tuple(entry["url"] for entry in doc["prs"])
-    if not all(_URL_CHARS_RE.fullmatch(url) for url in urls):
+    if not all(_URL_RE.fullmatch(url) for url in urls):
         raise _invalid("schema")
+    if len(set(urls)) != len(urls):
+        raise _invalid("duplicate_pr")
     if doc["ticket"] not in known:
         raise _invalid("wrong_ticket")
     if not _same(skill_marker, doc["skill_marker"]):
