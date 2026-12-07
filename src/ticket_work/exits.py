@@ -33,15 +33,15 @@ HOOK_NAMES: Final = frozenset(
         "post-attention",
     }
 )
-NOTHING_REASONS: Final = frozenset({"empty", "no_capacity", "pending_exists", "scan_exhausted"})
 JOB_EXITS: Final = frozenset({14, 15, 16, 17, 18, 130, 143})
 # Exit 12 codes of ticketctl that Apply outcomes decides.
 APPLY_OUTCOME_CODES: Final = frozenset({"partial", "outcome_unknown"})
-# Exit 12 codes that retrying cannot fix (Events: permanent) or a missing or old tool.
-PERMANENT_CODES: Final = frozenset({"rejected", "lookup_incomplete"}) | frozenset(
-    {"tool_missing", "tool_too_old", "schema_newer"}
-)
+# Exit 12 codes of ticketctl that retrying cannot fix (Events: permanent).
+PERMANENT_CODES: Final = frozenset({"rejected", "lookup_incomplete"})
+# Exit 12 codes that are permanent for every tool (a refusal to resolve, not a transient failure).
+PERMANENT_ANY_TOOL: Final = frozenset({"repo_unresolved"})
 MAX_CANDIDATES: Final = 64
+_ERROR_ENTRY_ITEMS: Final = 8
 _CANDIDATE_LIMIT: Final = 256
 
 
@@ -59,7 +59,8 @@ class CallContext:
     """What the caller knows that the lower result does not say."""
 
     subject: Subject = Subject.OTHER
-    # The call resolved a typed key at ``start`` (Lookup): ticketctl exit 21 is ``ambiguous_key``.
+    # The call resolved a typed key at ``start`` (Lookup): ticketctl ``ambiguous_site`` (exit 21)
+    # is ``ambiguous_key``.
     typed_key: bool = False
 
 
@@ -87,6 +88,7 @@ class LowerOutcome:
     attention: Attention | None = None
     error: Mapping[str, Any] | None = None
     reason: str | None = None  # a nothing_to_start reason, for exit 22
+    lower_error: Mapping[str, Any] | None = None  # a job_outcome keeps the lower error object
 
     @property
     def ok(self) -> bool:
@@ -168,11 +170,50 @@ def _candidates(fail: LowerFailure) -> list[str]:
     ]
 
 
+def _error_entries(result: LowerResult) -> list[Any]:
+    """The ``errors`` list of a normal ticket-queue object, bounded and sanitized.
+
+    A string is kept sanitized; a dict is summarized to its string-valued entries; the rest is
+    dropped.
+    """
+    data = result.data
+    raw = data.get("errors") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType]
+    if not isinstance(raw, list):
+        return []
+    out: list[Any] = []
+    for item in raw[:MAX_CANDIDATES]:  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(item, str):
+            out.append(sanitize_text(item, limit=_CANDIDATE_LIMIT))
+        elif isinstance(item, dict):
+            entry: dict[str, str] = {}
+            for key, value in list(item.items())[:_ERROR_ENTRY_ITEMS]:  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+                if isinstance(key, str) and isinstance(value, str):
+                    entry[sanitize_text(key, limit=64)] = sanitize_text(
+                        value, limit=_CANDIDATE_LIMIT
+                    )
+            out.append(entry)
+    return out
+
+
 def _exit_12(result: LowerResult, fail: LowerFailure) -> LowerOutcome:
     lower = fail.lower_code
+    if result.tool == "ticket-queue" and fail.lower_error is None and _error_entries(result):
+        # ticket-queue validate/refresh print the normal object with exit 12, no error key.
+        return _error(
+            "lower_failed",
+            12,
+            "transient",
+            fail,
+            code="partial_results",
+            message=f"{result.tool} reported partial results",
+            reason=fail.reason,
+            details={"errors": _error_entries(result)},
+        )
     if result.tool == "ticketctl" and lower in APPLY_OUTCOME_CODES:
         retry = "per_outcome"
-    elif fail.code in PERMANENT_CODES or (result.tool == "ticketctl" and lower in PERMANENT_CODES):
+    elif fail.code in PERMANENT_ANY_TOOL or (
+        result.tool == "ticketctl" and lower in PERMANENT_CODES
+    ):
         retry = "permanent"
     else:
         retry = "transient"
@@ -200,6 +241,8 @@ def _exit_10(result: LowerResult, fail: LowerFailure, ctx: CallContext) -> Lower
         )
     attention: Attention | None = None
     if ctx.subject is Subject.STORED_AGENT:
+        # todo(#30): the Job step 3 split on details.status (tearing_down -> job_failed, exit 20
+        # not_active) is the caller's; map_lower returns the table row.
         attention = Attention("agent_missing")
     elif ctx.subject is Subject.STORED_JOB:
         attention = Attention("job_failed", "job_missing")
@@ -216,7 +259,7 @@ def _exit_10(result: LowerResult, fail: LowerFailure, ctx: CallContext) -> Lower
 
 
 def _exit_21(result: LowerResult, fail: LowerFailure, ctx: CallContext) -> LowerOutcome:
-    if ctx.typed_key and result.tool == "ticketctl":
+    if ctx.typed_key and result.tool == "ticketctl" and fail.lower_code == "ambiguous_site":
         return _error(
             "ambiguous_key",
             21,
@@ -240,9 +283,8 @@ def _exit_21(result: LowerResult, fail: LowerFailure, ctx: CallContext) -> Lower
 
 def _exit_22(result: LowerResult, fail: LowerFailure) -> LowerOutcome:
     if result.tool == "ticket-queue" and command_of(result.tool, result.argv[1:]) == ("next",):
-        raw = fail.reason
-        reason = raw if raw in NOTHING_REASONS else None
-        return LowerOutcome("nothing_to_start", 22, "none", reason=reason)
+        # ``next`` prints a normal object, so the lower reason is never present: always ``empty``.
+        return LowerOutcome("nothing_to_start", 22, "none", reason="empty")
     return _error(
         "lower_failed",
         12,
@@ -254,20 +296,27 @@ def _exit_22(result: LowerResult, fail: LowerFailure) -> LowerOutcome:
     )
 
 
-def map_lower(result: LowerResult, ctx: CallContext | None = None) -> LowerOutcome:
+def _hook_field(fail: LowerFailure, key: str) -> Any:
+    """``details.<key>`` of the lower error first (ticketctl), the top level as fallback."""
+    details = _lower_error_value(fail, "details")
+    if isinstance(details, dict) and key in details:
+        return details[key]  # pyright: ignore[reportUnknownVariableType]
+    return _lower_error_value(fail, key)
+
+
+def map_lower(result: LowerResult, ctx: CallContext) -> LowerOutcome:
     """The ticket-work result of a lower call, per the Lower tool exits table."""
-    ctx = ctx or CallContext()
     code = result.exit_code
     if code == 0:
         return LowerOutcome("success", 0, "none")
-    if code in JOB_EXITS and result.tool == "agent-spawn":
-        return LowerOutcome("job_outcome", code, "per_table")
     fail = result.failure()
+    if code in JOB_EXITS and result.tool == "agent-spawn":
+        return LowerOutcome("job_outcome", code, "per_table", lower_error=fail.lower_error)
     if code == 10:
         return _exit_10(result, fail, ctx)
     if code == 11:
-        hook = _lower_error_value(fail, "hook")
-        stderr = _lower_error_value(fail, "hook_stderr")
+        hook = _hook_field(fail, "hook")
+        stderr = _hook_field(fail, "hook_stderr")
         return _error(
             "hook_vetoed",
             11,
@@ -276,6 +325,7 @@ def map_lower(result: LowerResult, ctx: CallContext | None = None) -> LowerOutco
             code="hook_vetoed",
             message=f"a hook of {result.tool} vetoed the action",
             reason=fail.reason,
+            details={"lower_error": fail.lower_error},
             hook=hook if isinstance(hook, str) and hook in HOOK_NAMES else None,
             hook_stderr=stderr if isinstance(stderr, str) else None,
         )
