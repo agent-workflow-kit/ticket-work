@@ -1,0 +1,33 @@
+{
+  "tool": "ticket-work",
+  "hook": "pre-transition",
+  "object_type": "work",
+  "object_id": "main:PROJ-12",
+  "repo": "github.com/example/widgets",
+  "labels": [
+    "ticket=PROJ-12",
+    "owner=ticket-work",
+    "repo=github.com/example/widgets",
+    "board=main"
+  ],
+  "board": "main",
+  "site": "main",
+  "key": "PROJ-12",
+  "phase": "working",
+  "actor": "human:alex",
+  "decision_ids": [
+    "gate-1"
+  ],
+  "event": "started",
+  "rule": "started",
+  "plan": {
+    "action": "transition",
+    "steps": [
+      "transition",
+      "sprint_add"
+    ],
+    "current_status": "To Do",
+    "target_status": "In Progress",
+    "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

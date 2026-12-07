@@ -19,10 +19,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, Literal
 
@@ -44,6 +45,8 @@ PASS_THROUGH_CODES = frozenset(
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 # After SIGTERM the child gets this long before SIGKILL.
 STOP_GRACE_SECONDS = 5.0
+# A hook's stdout and stderr are each read up to this many bytes; more stops the hook.
+HOOK_OUTPUT_CAP = 256 * 1024
 _MESSAGE_LIMIT = 512
 _STDERR_LIMIT = 2048
 # How often the wait of a running child looks at its output sizes.
@@ -321,6 +324,24 @@ class RawResult:
 
 
 @dataclass(frozen=True)
+class HookRun:
+    """The outcome of a hook that was started in its own process group (``Gateway.run_hook``).
+
+    ``exit_code`` is the leader's return code (negative: killed by that signal); ``timed_out`` and
+    ``output_too_large`` say why the group was stopped. ``pgid`` is the group the gateway created.
+    ``stdout`` and ``stderr`` hold at most the output cap, as read.
+    """
+
+    argv: tuple[str, ...]
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+    output_too_large: bool
+    pgid: int
+
+
+@dataclass(frozen=True)
 class LowerResult(RawResult):
     """The outcome of a sibling call that ran to its end: any exit code, parsed stdout.
 
@@ -498,6 +519,79 @@ def _stop(proc: subprocess.Popen[bytes], grace: float) -> None:
                 continue
 
 
+def _signal_group(pgid: int, sig: int) -> None:
+    """Signal the process group ``pgid``, which this module created (``start_new_session``).
+    Only ever called while the group leader is not yet reaped, so the id cannot have been reused."""
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
+    """Whether the hook leader ``proc`` has exited. Where ``waitid`` exists (Linux) the child is
+    not reaped, so its pid and group id stay reserved until ``wait``. Elsewhere (macOS has no
+    ``waitid``) this polls and reaps; a group signal after that could in theory reach a reused
+    group id, which needs the whole pid space to wrap within the call."""
+    if not hasattr(os, "waitid"):
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polite: bool) -> None:
+    """Stop the process group ``pgid`` of the hook ``proc`` started, then reap the leader.
+
+    ``polite``: SIGTERM first and wait up to ``grace`` seconds for the leader; otherwise (the
+    leader exited by itself, only stragglers can be left) SIGKILL at once. The group is always
+    SIGKILLed before the leader is reaped, so a straggler that ignored SIGTERM or a grandchild of
+    the leader never survives. The group id is the one recorded at launch; nothing is found by
+    name or pattern. A second interrupt while stopping is retried; it re-raises afterwards."""
+    try:
+        if polite and not _leader_exited(proc):
+            _signal_group(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline and not _leader_exited(proc):
+                time.sleep(_POLL_SECONDS)
+    finally:
+        for _ in range(10):
+            try:
+                _signal_group(pgid, signal.SIGKILL)
+                proc.wait()
+                break
+            except BaseException:  # a second interrupt: try again, the first one re-raises
+                continue
+
+
+def _wait_group(
+    proc: subprocess.Popen[bytes],
+    timeout: float | None,
+    outputs: Sequence[IO[bytes]],
+    cap: int,
+) -> str:
+    """Wait for the leader of a hook group: ``exited``, ``timeout`` or ``too_large``."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        if _leader_exited(proc):
+            return "exited"
+        if any(os.fstat(handle.fileno()).st_size > cap for handle in outputs):
+            return "too_large"
+        if deadline is not None and time.monotonic() >= deadline:
+            return "timeout"
+        time.sleep(
+            _POLL_SECONDS
+            if deadline is None
+            else min(_POLL_SECONDS, max(deadline - time.monotonic(), 0.0))
+        )
+
+
+def _read_head(handle: IO[bytes], cap: int) -> str:
+    handle.seek(0)
+    return handle.read(cap).decode("utf-8", errors="replace")
+
+
 def _read_capped(handle: IO[bytes]) -> str:
     handle.seek(0)
     data = handle.read(MAX_OUTPUT_BYTES + 1)
@@ -580,6 +674,72 @@ class Gateway:
         except _CwdMissing as exc:
             raise GatewayError(f"cwd_missing: {cwd!r} is not a directory") from exc
         return RawResult(argv=tuple(argv), exit_code=code, stdout=out, stderr=err)
+
+    def run_hook(
+        self,
+        argv: Sequence[str],
+        *,
+        stdin: str,
+        timeout: float,
+        env: Mapping[str, str],
+        cwd: str | None = None,
+        output_cap: int = HOOK_OUTPUT_CAP,
+        on_group: Callable[[int], None] | None = None,
+    ) -> HookRun:
+        """Run a hook in its own process group (a new session, so the group id is the child's pid).
+
+        ``stdin`` is the payload; ``env`` is the whole child environment. ``on_group`` is called
+        with the group id right after the launch. After ``timeout`` seconds, or when stdout or
+        stderr passes ``output_cap`` bytes, exactly that group is sent SIGTERM and, after the stop
+        grace, SIGKILL. The group is also killed when the leader exits by itself, so no grandchild
+        of a hook outlives the call. ``FileNotFoundError`` when the program is not found."""
+        if not argv:
+            raise GatewayError("an empty argv")
+        found = _find_executable(argv[0], env.get("PATH"))
+        if found is None:
+            raise FileNotFoundError(argv[0])
+        if cwd is not None and not os.path.isdir(cwd):
+            raise GatewayError(f"cwd_missing: {cwd!r} is not a directory")
+        full = [found, *argv[1:]]
+        with (
+            tempfile.TemporaryFile() as out,
+            tempfile.TemporaryFile() as err,
+            tempfile.TemporaryFile() as inp,
+        ):
+            inp.write(stdin.encode("utf-8", errors="replace"))
+            inp.flush()
+            inp.seek(0)
+            proc = subprocess.Popen(
+                full,
+                stdin=inp,
+                stdout=out,
+                stderr=err,
+                cwd=cwd,
+                env=dict(env),
+                shell=False,
+                close_fds=True,
+                start_new_session=True,
+            )
+            pgid = proc.pid
+            polite = True
+            try:
+                if on_group is not None:
+                    on_group(pgid)
+                state = _wait_group(proc, timeout, (out, err), output_cap)
+                polite = state != "exited"
+            except BaseException:
+                _stop_group(proc, pgid, self.stop_grace, polite=True)
+                raise
+            _stop_group(proc, pgid, self.stop_grace, polite=polite)
+            return HookRun(
+                argv=tuple(argv),
+                exit_code=proc.returncode,
+                stdout=_read_head(out, output_cap),
+                stderr=_read_head(err, output_cap),
+                timed_out=state == "timeout",
+                output_too_large=state == "too_large",
+                pgid=pgid,
+            )
 
     # --- sibling tools ------------------------------------------------------------------------
 

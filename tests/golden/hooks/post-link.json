@@ -1,0 +1,26 @@
+{
+  "tool": "ticket-work",
+  "hook": "post-link",
+  "object_type": "work",
+  "object_id": "main:PROJ-12",
+  "repo": "github.com/example/widgets",
+  "labels": [
+    "ticket=PROJ-12",
+    "owner=ticket-work",
+    "repo=github.com/example/widgets",
+    "board=main"
+  ],
+  "board": "main",
+  "site": "main",
+  "key": "PROJ-12",
+  "phase": "working",
+  "actor": "human:alex",
+  "decision_ids": [
+    "gate-1"
+  ],
+  "change": "link",
+  "pr_ids": [
+    "github.com/example/widgets#7"
+  ],
+  "event_id": "ev-12345678"
+}
