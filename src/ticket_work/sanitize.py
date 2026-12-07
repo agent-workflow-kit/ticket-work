@@ -30,6 +30,11 @@ _NEWLINES = re.compile(r"\r\n|\r")
 _MARKER_PREFIX = re.compile(r"<(?:U(?:\+[0-9A-F]{0,6})?)?$")
 
 
+def is_invisible(ch: str) -> bool:
+    """Whether the sanitizer turns ``ch`` into a visible marker (controls included)."""
+    return ord(ch) in _EXPLICIT or unicodedata.category(ch) in _CATEGORIES
+
+
 def _replacement(ch: str, *, body: bool) -> str:
     cp = ord(ch)
     if ch in "\n\t":
