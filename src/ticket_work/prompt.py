@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +35,9 @@ INLINE_COMMENTS_LIMIT = 32 * 1024
 COMMENT_BODY_LIMIT = 65536
 MAX_LINKS = 50
 MAX_COMMENTS = 10
+# The comments input file holds at most MAX_COMMENTS bodies of COMMENT_BODY_LIMIT characters (four
+# bytes each in UTF-8) and the fence and label text around them.
+MAX_INPUT_BYTES = MAX_COMMENTS * COMMENT_BODY_LIMIT * 4 + 64 * 1024
 NONCE_RE = re.compile(r"[0-9a-f]{32}")
 RUN_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
 # Trusted facts come from ticket-work's own state and configuration; a value outside these
@@ -82,6 +86,7 @@ def new_nonce() -> str:
 _LT_FORMS = frozenset({"<", "＜", "﹤", "‹", "〈", "⟨", "〈", "≮"})
 _SLASHES = frozenset("/\\⁄∕⧸／＼")
 _TAG_NAME = "untrusted"
+_TAG_LETTERS = frozenset(_TAG_NAME)
 
 
 def _skipped(ch: str) -> bool:
@@ -99,7 +104,8 @@ def _fold(ch: str) -> str:
 
 def _looks_like_tag(text: str, start: int) -> bool:
     """Whether the ``<`` form at ``start`` begins ``<untrusted`` or ``</untrusted`` once case,
-    compatibility forms, whitespace and invisible characters are ignored."""
+    compatibility forms, whitespace and invisible characters are ignored. This is the exact (and
+    slow) definition; ``neutralize`` calls it only for candidates its regex cannot decide."""
     wanted = _TAG_NAME
     pos = 0
     seen_slash = False
@@ -109,6 +115,9 @@ def _looks_like_tag(text: str, start: int) -> bool:
         folded = _fold(text[i])
         i += 1
         for ch in folded:
+            if pos == len(wanted):
+                # A fold that continues after the last letter (U+01C6 folds to "d" and a caron).
+                return True
             if pos == 0 and not seen_slash and ch in _SLASHES:
                 seen_slash = True
             elif ch == wanted[pos]:
@@ -118,16 +127,132 @@ def _looks_like_tag(text: str, start: int) -> bool:
     return pos == len(wanted)
 
 
+def _class(ranges: Sequence[tuple[int, int]]) -> str:
+    """A regex character class for inclusive code point ``ranges`` (escaped; adjacent ranges are
+    merged)."""
+    parts: list[str] = []
+    lo = hi = -2
+    for start, end in sorted(ranges):
+        if start <= hi + 1:
+            hi = max(hi, end)
+            continue
+        if hi >= 0:
+            parts.append(_range(lo, hi))
+        lo, hi = start, end
+    if hi >= 0:
+        parts.append(_range(lo, hi))
+    return "[" + "".join(parts) + "]"
+
+
+def _range(lo: int, hi: int) -> str:
+    return f"\\U{lo:08x}" if lo == hi else f"\\U{lo:08x}-\\U{hi:08x}"
+
+
+_PATTERN: re.Pattern[str] | None = None
+_ALWAYS_SKIPPED = {
+    cat: int(cat[0] == "M" or cat in ("Cn", "Co", "Cs"))
+    for cat in (
+        "Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co Cn"
+    ).split()
+}
+
+
+def _tag_pattern() -> re.Pattern[str]:
+    """The regex that finds every ``<``-look-alike of ``<untrusted`` and ``</untrusted``.
+
+    A match is a ``<`` form, skipped characters, an optional slash, then the letters of the tag
+    name, each followed by skipped characters. A character takes part through its fold (see
+    ``_fold``): one whose fold is a single letter or slash is in that letter's or the slash class
+    (so ``ｕ`` and ``U`` count as ``u``), one whose fold is several letters (``ﬅ`` is ``st``)
+    advances the match by that many letters, one whose fold is empty is skipped like whitespace.
+    A match is a tag when a capturing group took part (the empty group that ends the chain). A
+    match without one ended in the look-ahead of the slow class, a character the classes cannot
+    decide (a fold that begins with a slash and goes on); ``_looks_like_tag`` decides it. Any
+    other character ends the attempt, which is not a tag. The classes are computed from the
+    Unicode tables of the running Python, once, on first use.
+    """
+    global _PATTERN
+    if _PATTERN is not None:
+        return _PATTERN
+    wanted = _TAG_NAME
+    size = len(wanted)
+    # steps[(k, m)]: characters that, at letter k, consume m letters (m is cut at the end).
+    steps: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    slash_cps: list[tuple[int, int]] = []
+    slow_cps: list[tuple[int, int]] = []
+    # One C-speed pass flags every code point: 1 for the categories that are always skipped
+    # (marks, unassigned, private use, surrogates), else 0. Regexes over the flags give the runs
+    # of each; the Python loop sees only the others.
+    flags = bytes(
+        map(
+            _ALWAYS_SKIPPED.__getitem__,
+            map(unicodedata.category, map(chr, range(sys.maxunicode + 1))),
+        )
+    )
+    skipped = [(m.start(), m.end() - 1) for m in re.finditer(rb"\x01+", flags)]
+    for run in re.finditer(rb"\x00+", flags):
+        for cp in range(run.start(), run.end()):
+            ch = chr(cp)
+            if _skipped(ch):
+                skipped.append((cp, cp))
+                continue
+            folded = unicodedata.normalize("NFKC", ch).casefold()
+            if folded == ch and ch not in _TAG_LETTERS and ch not in _SLASHES:
+                continue
+            if folded != ch:
+                folded = "".join(c for c in folded if not _skipped(c))
+            if folded == "":
+                skipped.append((cp, cp))  # nothing to compare: skipped like whitespace
+            elif folded in _SLASHES:
+                slash_cps.append((cp, cp))
+            elif folded[0] in _SLASHES:
+                slow_cps.append((cp, cp))
+            else:
+                for k in range(size):
+                    m = min(len(folded), size - k)
+                    if folded[:m] == wanted[k : k + m]:
+                        steps.setdefault((k, m), []).append((cp, cp))
+    # A class with code points beyond U+FFFF is matched by a slow linear scan, so the skipped
+    # characters are split: the BMP part is one fast table; the rest is tried only after a
+    # look-ahead has seen a character beyond the BMP.
+    bmp = [(lo, min(hi, 0xFFFF)) for lo, hi in skipped if lo <= 0xFFFF]
+    astral = [(max(lo, 0x10000), hi) for lo, hi in skipped if hi >= 0x10000]
+    skip = f"(?:{_class(bmp)}|(?=[\\U00010000-\\U0010ffff]){_class(astral)})*+"
+    lookahead = f"(?={_class(slow_cps)})" if slow_cps else "(?!)"
+    chains = [""] * (size + 1)
+    chains[size] = "()"
+    for k in reversed(range(size)):
+        alts = [
+            f"{_class(cps)}{skip}{chains[k + m]}"
+            for (kk, m), cps in sorted(steps.items())
+            if kk == k
+        ]
+        chains[k] = "(?:" + "|".join([*alts, lookahead]) + ")"
+    lt = _class([(ord(c), ord(c)) for c in _LT_FORMS])
+    slash = f"{_class(slash_cps)}?+{skip}"
+    _PATTERN = re.compile(lt + skip + slash + chains[0])
+    return _PATTERN
+
+
 def neutralize(text: str) -> str:
-    """Replace the ``<`` of every ``<untrusted`` and ``</untrusted`` look-alike by ``&lt;``."""
+    """Replace the ``<`` of every ``<untrusted`` and ``</untrusted`` look-alike by ``&lt;``.
+
+    The regex of ``_tag_pattern`` decides nearly every candidate in C; the exact per-character
+    check runs only for the rare undecided ones, so hostile runs of ``<`` or ``<u`` cost little."""
     if not any(c in text for c in _LT_FORMS):
         return text
     out: list[str] = []
-    for i, ch in enumerate(text):
-        if ch in _LT_FORMS and _looks_like_tag(text, i):
-            out.append("&lt;")
-        else:
-            out.append(ch)
+    last = 0
+    for m in _tag_pattern().finditer(text):
+        start = m.start()
+        if m.lastindex is None and not _looks_like_tag(text, start):
+            continue
+        out.append(text[last:start])
+        out.append("&lt;")
+        last = start + 1
+    if not out:
+        return text
+    out.append(text[last:])
     return "".join(out)
 
 
@@ -445,7 +570,8 @@ def _build(
     if prompt.count(f.run_token) != 1 or (input_text and f.run_token in input_text):
         raise PromptError("token_leak", "the run token occurs in ticket text")
     # Only the prompt is held to 1 MiB. The comments in the input file are capped apart: at most
-    # MAX_COMMENTS bodies of COMMENT_BODY_LIMIT characters each.
+    # MAX_COMMENTS bodies of COMMENT_BODY_LIMIT characters each (MAX_INPUT_BYTES in all; the
+    # caller writes that file with ``write_prompt_file(..., max_bytes=MAX_INPUT_BYTES)``).
     if len(prompt.encode()) > MAX_PROMPT_BYTES:
         raise PromptTooLarge
     return BuiltPrompt(prompt, input_text, nonce, shown, omitted)
@@ -483,11 +609,15 @@ def _open_prompts_dir(state_dir: Path) -> int:
     return fd
 
 
-def write_prompt_file(state_dir: Path, text: str) -> Path:
+def write_prompt_file(state_dir: Path, text: str, *, max_bytes: int = MAX_PROMPT_BYTES) -> Path:
     """Write ``text`` to a new random-named file (mode 0600) in ``<state_dir>/prompts/`` and
-    return its path. The caller deletes it with ``remove_prompt_file`` when the call returns."""
+    return its path. The caller deletes it with ``remove_prompt_file`` when the call returns.
+
+    ``max_bytes`` is the size cap (``PromptTooLarge`` above it): the default is for a prompt; the
+    caller writes the comments input file (``BuiltPrompt.input_text``) with
+    ``max_bytes=MAX_INPUT_BYTES``."""
     data = text.encode("utf-8")
-    if len(data) > MAX_PROMPT_BYTES:
+    if len(data) > max_bytes:
         raise PromptTooLarge
     dir_fd = _open_prompts_dir(state_dir)
     try:

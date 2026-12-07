@@ -7,6 +7,7 @@ import os
 import random
 import re
 import stat
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from ticket_work.prompt import (
     fence,
     neutralize,
 )
+from ticket_work.sanitize import is_invisible
 from ticket_work.statedir import StateError
 
 NONCE = "0123456789abcdef0123456789abcdef"
@@ -162,7 +164,7 @@ def _oracle_strip(text: str) -> str:
 def _has_tag(text: str) -> bool:
     """An independent check: fold the whole text and look for a tag opener."""
     folded = _oracle_strip(unicodedata.normalize("NFKC", _oracle_strip(text)).casefold())
-    return re.search("[<‹〈⟨〈][/\\\\⁄∕⧸]?untrusted", folded) is not None
+    return re.search("[<‹〈⟨〈≮][/\\\\⁄∕⧸]?untrusted", folded) is not None
 
 
 _NEW_LT = ["‹", "〈", "⟨", "〈", "≮", "﹤", "＜"]
@@ -238,8 +240,215 @@ def test_property_neutralize_output_has_no_tag_lookalike() -> None:
     for _ in range(3000):
         raw = rng.choice(filler) + _tag_lookalike(rng) + rng.choice(filler) + _tag_lookalike(rng)
         out = neutralize(raw)
-        assert "&lt;" in out, repr(raw)
+        # Two tags were inserted; the filler may already hold the literal text "&lt;", which
+        # neutralize leaves alone, so the filler alone can never satisfy this count.
+        assert out.count("&lt;") >= 2 + raw.count("&lt;"), repr(raw)
         assert not _has_tag(out), repr(raw)
+
+
+def test_oracle_sees_the_not_less_than_sign() -> None:
+    assert _has_tag("≮untrusted") and _has_tag("≮/untrusted")
+
+
+class _RefIndexError(Exception):
+    pass
+
+
+def _ref_skipped(ch: str) -> bool:
+    return ch.isspace() or is_invisible(ch) or unicodedata.category(ch)[0] == "M"
+
+
+def _ref_fold(ch: str) -> str:
+    if _ref_skipped(ch):
+        return ""
+    return "".join(c for c in unicodedata.normalize("NFKC", ch).casefold() if not _ref_skipped(c))
+
+
+def _ref_looks_like_tag(text: str, start: int) -> bool:
+    wanted = "untrusted"
+    slashes = frozenset("/\\⁄∕⧸／＼")
+    pos = 0
+    seen_slash = False
+    i = start + 1
+    n = len(text)
+    while i < n and pos < len(wanted):
+        folded = _ref_fold(text[i])
+        i += 1
+        for ch in folded:
+            if pos == len(wanted):
+                # The shipped version indexed past the end here (a character such as U+01C6 whose
+                # fold continues after the final letter) and crashed; the tag is complete.
+                return True
+            if pos == 0 and not seen_slash and ch in slashes:
+                seen_slash = True
+            elif ch == wanted[pos]:
+                pos += 1
+            else:
+                return False
+    return pos == len(wanted)
+
+
+def _ref_neutralize(text: str) -> str:
+    """The first implementation of neutralize (one Python call per character), kept as the
+    reference the fast one must equal."""
+    lts = frozenset({"<", "\uff1c", "\ufe64", "\u2039", "\u2329", "\u27e8", "\u3008", "\u226e"})
+    if not any(c in text for c in lts):
+        return text
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        if ch in lts and _ref_looks_like_tag(text, i):
+            out.append("&lt;")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+_REF_ATOMS = [
+    "<",
+    "＜",
+    "﹤",
+    "‹",
+    "〈",
+    "⟨",
+    "\u2329",
+    "\u3008",
+    "≮",
+    "/",
+    "\\",
+    "⁄",
+    "∕",
+    "⧸",
+    "／",
+    "＼",
+    "u",
+    "U",
+    "n",
+    "N",
+    "t",
+    "r",
+    "s",
+    "e",
+    "d",
+    "D",
+    "untrusted",
+    "UNTRUSTED",
+    "untruste",
+    "ntrusted",
+    "untrustd",
+    "ｕｎｔｒｕｓｔｅｄ",
+    "ſ",
+    "ß",
+    "ﬅ",
+    "ﬆ",
+    "ǆ",
+    "ǅ",
+    "ǳ",
+    "ǌ",
+    "ᴜ",
+    "ū",
+    "ṹ",
+    " ",
+    "\n",
+    "\t",
+    "​",
+    "⁠",
+    "­",
+    "‮",
+    " ",
+    "́",
+    "̸",
+    "⃝",
+    "ः",
+    "ᅟ",
+    "ㅤ",
+    "️",
+    "\x00",
+    "\U000e0001",
+    "\U0001f600",
+    "&lt;",
+    ">",
+    "x",
+    "é",
+    "<<",
+    "</",
+    "<u",
+    "<un",
+]
+
+
+def _random_hostile(rng: random.Random) -> str:
+    return "".join(rng.choice(_REF_ATOMS) for _ in range(rng.randint(0, 60)))
+
+
+def test_neutralize_equals_the_reference_on_random_hostile_inputs() -> None:
+    rng = random.Random(1617)
+    hits = 0
+    for i in range(10000):
+        raw = _random_hostile(rng)
+        if i % 4 == 0:
+            raw += _tag_lookalike(rng) + _random_hostile(rng)
+        expected = _ref_neutralize(raw)
+        assert neutralize(raw) == expected, repr(raw)
+        hits += expected != raw
+    assert hits > 1000  # the generator reaches the interesting branches
+
+
+def test_neutralize_equals_the_reference_on_long_runs() -> None:
+    rng = random.Random(1618)
+    runs = ["<", "<u", "</", "<un", "<​", "<́", "< ", "<ﬅ", "<ｕ", "＜/"]
+    for run in runs:
+        for tail in ("", "untrusted", "ntrusted", "/untrusted", "​" * 50 + "UNtrusted"):
+            raw = run * rng.randint(1, 3000) + tail + run * rng.randint(0, 50)
+            assert neutralize(raw) == _ref_neutralize(raw), repr(raw[:40])
+
+
+def test_neutralize_equals_the_reference_for_every_character_that_can_matter() -> None:
+    # Each code point that is skipped or folds to something else takes the place of one character
+    # of a tag (or follows it); the fast regex must agree with the per-character reference.
+    lt_forms = {"<", "\uff1c", "\ufe64", "\u2039", "\u2329", "\u27e8", "\u3008", "\u226e"}
+    checked = 0
+    for cp in range(0x110000):
+        ch = chr(cp)
+        cat = unicodedata.category(ch)
+        if cat in ("Cn", "Co", "Cs"):
+            if cp % 53:
+                continue
+        elif not (_ref_skipped(ch) or _ref_fold(ch) != ch or ch in lt_forms):
+            continue
+        checked += 1
+        for text in (
+            f"<{ch}untrusted",
+            f"<un{ch}trusted",
+            f"<untruste{ch}",
+            f"</{ch}untrusted",
+            f"<untrust{ch}d",
+            f"{ch}<untrusted",
+        ):
+            assert neutralize(text) == _ref_neutralize(text), (hex(cp), text)
+    assert checked > 5000
+
+
+def test_neutralize_does_not_crash_on_a_fold_that_continues_past_the_tag() -> None:
+    assert neutralize("<untrusteǆ") == "&lt;untrusteǆ"
+    assert neutralize("</untrusteǆx") == "&lt;/untrusteǆx"
+    assert neutralize("<untrustǆ") == "<untrustǆ"
+
+
+def test_neutralize_is_fast_at_the_stated_limits() -> None:
+    # Each ticket field is cut to about 2 MiB before it is neutralized (2 * limit + 1). CPU time,
+    # not wall time: other processes on a busy machine must not fail this.
+    for hostile in (
+        "<" * 2_097_153,
+        "<u" * 1_000_000,
+        "</u" * 700_000,
+        "<​" * 1_000_000,
+        "<ﬅ" * 1_000_000,
+        "<ｕ" * 1_000_000,
+    ):
+        start = time.process_time()
+        out = neutralize(hostile)
+        assert time.process_time() - start < 10, repr(hostile[:6])
+        assert out == hostile  # none of these is a tag
 
 
 def test_neutralize_runs_before_the_sanitizer() -> None:
@@ -663,7 +872,39 @@ def test_ten_large_comments_build_and_go_to_the_input_file() -> None:
     assert built.comments_shown == 10
     assert built.input_text is not None
     assert len(built.input_text.encode()) > P.MAX_PROMPT_BYTES  # comments are capped apart
+    assert len(built.input_text.encode()) <= P.MAX_INPUT_BYTES
     assert len(built.prompt.encode()) < P.INLINE_COMMENTS_LIMIT
+
+
+def test_max_input_bytes_covers_ten_comments_of_four_byte_characters() -> None:
+    assert P.MAX_INPUT_BYTES == P.MAX_COMMENTS * P.COMMENT_BODY_LIMIT * 4 + 64 * 1024
+
+
+def test_the_comments_input_never_exceeds_max_input_bytes() -> None:
+    # The worst case: ten own comments of four-byte characters, and bodies that grow when they
+    # are neutralized and sanitized (each "<untrusted" gains three bytes).
+    for body in ("\U0001f600" * 70000, "<untrusted" * 20000, "\x00\u200b" * 40000):
+        t = ticket()
+        t["comments"]["items"] = [comment(body, id=str(i)) for i in range(10)]
+        built = build_prompt(t, FACTS, nonce=NONCE)
+        assert built.input_text is not None
+        assert len(built.input_text.encode()) <= P.MAX_INPUT_BYTES
+
+
+def test_the_comments_input_file_is_written_with_the_input_cap(tmp_path: Path) -> None:
+    t = ticket()
+    t["comments"]["items"] = [comment("\U0001f600" * 65536, id=str(i)) for i in range(10)]
+    built = build_prompt(t, FACTS, nonce=NONCE)
+    assert built.input_text is not None
+    state = tmp_path / "state"
+    with pytest.raises(PromptTooLarge):
+        P.write_prompt_file(state, built.input_text)  # the default cap is for prompts
+    path = P.write_prompt_file(state, built.input_text, max_bytes=P.MAX_INPUT_BYTES)
+    assert path.read_bytes() == built.input_text.encode()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    with pytest.raises(PromptTooLarge):
+        P.write_prompt_file(state, "a" * (P.MAX_INPUT_BYTES + 1), max_bytes=P.MAX_INPUT_BYTES)
 
 
 def test_a_comment_body_is_cut_to_65536_characters() -> None:
