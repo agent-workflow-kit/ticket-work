@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ticket_work import gateway as gateway_module
 from ticket_work.gateway import Gateway, HookRun
 
 # A grandchild that ignores SIGTERM, records its pid and sleeps; the leader does the same and then
@@ -168,6 +169,58 @@ def test_a_hook_that_writes_without_bound_is_stopped_and_its_output_capped(
     assert not result.timed_out
     assert len(result.stdout) == 100_000
     assert time.monotonic() - started < 10
+
+
+def test_a_hook_that_writes_past_the_cap_and_exits_at_once_is_still_over_the_cap(
+    groups: Groups, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Deterministic: a slow poll, so the leader is gone before any poll looks at the file size.
+    monkeypatch.setattr(gateway_module, "_POLL_SECONDS", 1.0)
+    code = "import sys; sys.stdout.write('x' * 300000)"
+    result = gateway().run_hook(
+        py(code),
+        stdin="",
+        timeout=10.0,
+        env={"PATH": "/nonexistent-dir"},
+        output_cap=100_000,
+        on_group=groups,
+    )
+    assert result.exit_code == 0
+    assert result.output_too_large
+    assert len(result.stdout) == 100_000
+
+
+def test_a_sigterm_ignoring_writer_is_killed_at_once_and_writes_little(
+    groups: Groups, tmp_path: Path
+) -> None:
+    code = (
+        "import signal, sys, os\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "progress = open(os.environ['PROGRESS'], 'w')\n"
+        "total = 0\n"
+        "while True:\n"
+        "    sys.stdout.write('x' * 65536)\n"
+        "    sys.stdout.flush()\n"
+        "    total += 65536\n"
+        "    progress.seek(0)\n"
+        "    progress.write(str(total))\n"
+        "    progress.flush()\n"
+    )
+    started = time.monotonic()
+    # A long grace: a stop that waited for it would take far longer than the assertion below.
+    result = Gateway(stop_grace=20.0).run_hook(
+        py(code),
+        stdin="",
+        timeout=60.0,
+        env={"PATH": "/nonexistent-dir", "PROGRESS": str(tmp_path / "progress")},
+        output_cap=100_000,
+        on_group=groups,
+    )
+    assert time.monotonic() - started < 5
+    assert result.output_too_large
+    assert result.exit_code == -signal.SIGKILL
+    # Bounded by the poll interval, not by the grace period (which allowed hundreds of MiB).
+    assert int((tmp_path / "progress").read_text()) < 256 * 1024 * 1024
 
 
 def test_an_interrupt_after_the_launch_still_kills_the_group(

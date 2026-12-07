@@ -7,9 +7,11 @@ import os
 import signal
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 
 from tests.helpers import validate_against
@@ -20,11 +22,13 @@ from ticket_work.hook_payloads import build_payload
 from ticket_work.hooks import (
     HOOK_NAMES,
     HookError,
+    HookOutcome,
     Hooks,
     decision_ids_of,
     hook_env,
     parse_timeout,
     specs_for,
+    validate_payload,
 )
 
 BASE_ENV = {"PATH": "/nonexistent-dir", "HOME": "/nonexistent-home", "LANG": "C"}
@@ -132,6 +136,23 @@ def test_a_payload_that_breaks_its_schema_runs_no_hook(recorder: Recorder, tmp_p
     assert recorder.groups == []
 
 
+def test_a_pre_transition_payload_with_plan_changes_is_refused(
+    recorder: Recorder, tmp_path: Path
+) -> None:
+    marker = tmp_path / "ran"
+    hooks = make_hooks(recorder, "pre-transition", [append(marker, "x")])
+    good = payload("pre-transition")
+    bad = {**good, "plan": {**good["plan"], "changes": [{"comment": "ticket text"}]}}
+    with pytest.raises(HookError):
+        hooks.run_pre("pre-transition", bad)
+    with pytest.raises(HookError):
+        validate_payload("pre-transition", bad)
+    with pytest.raises(jsonschema.ValidationError):
+        validate_against("hooks/pre-transition.json", bad)
+    assert not marker.exists()
+    assert "changes" not in good["plan"]
+
+
 def test_a_hook_is_run_only_under_its_own_kind(recorder: Recorder) -> None:
     hooks = make_hooks(recorder, "pre-enqueue", [])
     with pytest.raises(HookError):
@@ -226,6 +247,59 @@ def test_a_hook_that_floods_stdout_vetoes_and_is_stopped(recorder: Recorder) -> 
     assert result.vetoed_by is not None and result.vetoed_by.output_too_large
 
 
+def test_a_hook_that_traps_sigterm_and_exits_13_after_a_timeout_still_vetoes(
+    recorder: Recorder,
+) -> None:
+    code = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *a: sys.exit(13))\n"
+        "time.sleep(300)\n"
+    )
+    hooks = make_hooks(recorder, "pre-enqueue", [{"cmd": sh(code), "timeout": 1}])
+    result = hooks.run_pre("pre-enqueue", payload("pre-enqueue"))
+    assert result.verdict == "veto"
+    assert result.vetoed_by is not None
+    assert result.vetoed_by.timed_out
+    assert result.vetoed_by.exit_code == 13  # it did exit 13 during the grace
+    assert not result.vetoed_by.escalated
+    assert result.escalated_by is None
+
+
+def test_a_hook_that_floods_and_exits_13_vetoes_not_escalates(recorder: Recorder) -> None:
+    code = "import sys; sys.stdout.write('x' * 400000); sys.exit(13)"
+    hooks = make_hooks(recorder, "pre-enqueue", [sh(code)])
+    result = hooks.run_pre("pre-enqueue", payload("pre-enqueue"))
+    assert result.verdict == "veto"
+    assert result.vetoed_by is not None
+    assert result.vetoed_by.output_too_large
+    assert result.vetoed_by.exit_code == 13
+    assert not result.vetoed_by.escalated
+
+
+def test_exit_13_with_any_failure_to_finish_is_never_an_escalation() -> None:
+    base = HookOutcome(hook="pre-launch", cmd_source="config", exit_code=13)
+    assert base.escalated
+    for outcome in (
+        replace(base, timed_out=True),
+        replace(base, output_too_large=True),
+        replace(base, spawn_error="OSError"),
+    ):
+        assert not outcome.escalated
+        assert not outcome.ok
+
+
+def test_with_two_escalating_hooks_the_first_is_kept_and_ids_keep_their_order(
+    recorder: Recorder,
+) -> None:
+    first = sh('import sys; print(\'{"decision_id": ["gate-b", "gate-a"]}\'); sys.exit(13)')
+    second = sh('import sys; print(\'{"decision_id": ["gate-a", "gate-c"]}\'); sys.exit(13)')
+    hooks = make_hooks(recorder, "pre-launch", [first, second])
+    result = hooks.run_pre("pre-launch", payload("pre-launch"))
+    assert result.verdict == "escalate"
+    assert result.escalated_by is result.outcomes[0]
+    assert result.decision_ids == ("gate-b", "gate-a", "gate-c")
+
+
 def test_stderr_of_a_veto_is_sanitized_and_cut(recorder: Recorder) -> None:
     noisy = "\x1b[31mred\x1b[0m‮" + "a" * 100_000
     hooks = make_hooks(recorder, "pre-enqueue", [exit_with(1, noisy)])
@@ -301,6 +375,86 @@ def test_a_timed_out_hooks_decision_id_is_ignored(recorder: Recorder) -> None:
     result = hooks.run_pre("pre-enqueue", payload("pre-enqueue"))
     assert result.verdict == "veto"
     assert result.decision_ids == ()
+
+
+# --- the gate signal ----------------------------------------------------------------------------
+
+
+def prints(text: str, code: int = 0) -> str:
+    return sh(f"import sys; sys.stdout.write({text!r}); sys.exit({code})")
+
+
+ALLOW = '{"enforced": true, "decision": "allow", "decision_id": "gate-1"}'
+
+
+def test_an_enforced_allow_is_the_gate_signal(recorder: Recorder) -> None:
+    hooks = make_hooks(recorder, "pre-transition", [prints(ALLOW)])
+    result = hooks.run_pre("pre-transition", payload("pre-transition"))
+    assert result.verdict == "continue"
+    assert result.outcomes[0].gate_allows
+    assert result.gate_allows
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "not json",
+        "[1]",
+        '{"enforced": false, "decision": "allow"}',
+        '{"enforced": "true", "decision": "allow"}',
+        '{"enforced": 1, "decision": "allow"}',
+        '{"decision": "allow"}',
+        '{"enforced": true}',
+        '{"enforced": true, "decision": "deny"}',
+        '{"enforced": true, "decision": "ALLOW"}',
+        '{"enforced": true, "decision": ["allow"]}',
+        '{"enforced": NaN, "decision": "allow"}',
+    ],
+)
+def test_anything_but_an_enforced_allow_is_not_the_gate_signal(
+    recorder: Recorder, stdout: str
+) -> None:
+    hooks = make_hooks(recorder, "pre-transition", [prints(stdout)])
+    result = hooks.run_pre("pre-transition", payload("pre-transition"))
+    assert not result.outcomes[0].gate_allows
+    assert not result.gate_allows
+
+
+def test_an_allow_that_exits_non_zero_is_not_the_gate_signal(recorder: Recorder) -> None:
+    hooks = make_hooks(recorder, "pre-transition", [prints(ALLOW, 13)])
+    result = hooks.run_pre("pre-transition", payload("pre-transition"))
+    assert result.verdict == "escalate"
+    assert not result.gate_allows
+    vetoing = make_hooks(recorder, "pre-transition", [prints(ALLOW, 1)])
+    assert not vetoing.run_pre("pre-transition", payload("pre-transition")).gate_allows
+
+
+def test_an_allow_that_times_out_is_not_the_gate_signal(recorder: Recorder) -> None:
+    code = f"import sys, time; print({ALLOW!r}); sys.stdout.flush(); time.sleep(300)"
+    hooks = make_hooks(recorder, "pre-transition", [{"cmd": sh(code), "timeout": 1}])
+    result = hooks.run_pre("pre-transition", payload("pre-transition"))
+    assert result.verdict == "veto"
+    assert not result.gate_allows
+
+
+def test_an_allow_followed_by_a_flood_is_not_the_gate_signal(recorder: Recorder) -> None:
+    code = f"import sys; sys.stdout.write({ALLOW!r} + ' ' * 400000)"
+    hooks = make_hooks(recorder, "pre-transition", [sh(code)])
+    result = hooks.run_pre("pre-transition", payload("pre-transition"))
+    assert not result.outcomes[0].gate_allows
+    assert not result.gate_allows
+
+
+def test_the_aggregate_needs_every_hook_to_allow_and_at_least_one_to_run(
+    recorder: Recorder,
+) -> None:
+    both = make_hooks(recorder, "pre-transition", [prints(ALLOW), prints(ALLOW)])
+    assert both.run_pre("pre-transition", payload("pre-transition")).gate_allows
+    mixed = make_hooks(recorder, "pre-transition", [prints(ALLOW), prints("{}")])
+    assert not mixed.run_pre("pre-transition", payload("pre-transition")).gate_allows
+    none = make_hooks(recorder, "pre-transition", [])
+    assert not none.run_pre("pre-transition", payload("pre-transition")).gate_allows
 
 
 # --- the environment --------------------------------------------------------------------------

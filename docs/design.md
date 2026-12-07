@@ -61,6 +61,7 @@ No binding is of type B or C: no alternative provider exists for any of these ro
 | D-34 | Divergence after the read; `cleanup.claim` owns the claim | `cleanup.claim` (`held` or `released`) records ownership in every phase, so renewal, re-take and the orphan sweep agree | [Stale and diverged work](interface.md#stale-and-diverged-work), [Sync order](interface.md#sync-order) |
 | D-35 | One phase scope table | "active" was defined five ways; each sync step now names its phases in one table | [Phase scope](interface.md#phase-scope) |
 | D-36 | `start --auto` scan loop | after a permanent refusal the run releases with `--failed` and claims the next candidate, at most `start.scan_limit` claims per run, still starting at most one ticket, so a bad ticket does not cost a whole run; the run keeps a refused-key list and claims with `--query "key NOT IN (...)"`, so each claim is a distinct ticket (a failing ticket cannot spend several claims of one run) | [Claim release rules](interface.md#claim-release-rules) |
+| D-37 | Async hooks run like the others | design guide §8 has `async` hooks run detached; ticket-work waits for them (bounded by their timeout and output cap) and ignores their failure for the delivery result, because a command nobody waits for could not be bounded, stopped or killed with its group; a recorded deviation | [Hooks](interface.md#hooks) |
 
 ## Resolved open topics
 

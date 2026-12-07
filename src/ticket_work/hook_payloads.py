@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .hooks import HOOK_NAMES, HookError, validate_payload
-from .sanitize import sanitize_line
+from .sanitize import sanitize_text
 
 STATUS_NAME_LIMIT = 64
 _PLAN_FIELDS = ("action", "steps", "current_status", "target_status", "plan_sha256")
@@ -45,9 +45,10 @@ class WorkRef:
 
 
 def _status(value: object) -> object:
-    """A host status name: untrusted, so sanitized as a line and cut to 64 characters."""
+    """A host status name: untrusted, so sanitized as a line and cut to 64 characters (the
+    sanitizer's own cut, which never leaves part of a marker)."""
     if isinstance(value, str):
-        return sanitize_line(value)[:STATUS_NAME_LIMIT]
+        return sanitize_text(value, limit=STATUS_NAME_LIMIT)
     return value
 
 

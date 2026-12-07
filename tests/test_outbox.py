@@ -223,6 +223,53 @@ def test_a_failing_event_is_retried_with_the_same_id_then_dead(
     assert {r["event_id"] for r in log} == {event_id}
 
 
+def test_a_hook_that_kills_the_tool_every_run_ends_dead_and_the_next_row_goes_out(
+    store: Store, tmp_path: Path
+) -> None:
+    runs = tmp_path / "runs"
+    seen = tmp_path / "seen"
+
+    class Poison(Hooks):
+        def run_post(self, name: str, payload: Any, *, final: bool = False) -> PostResult:
+            if payload["pr_ids"] == ["bad"]:
+                with runs.open("a") as handle:
+                    handle.write("run\n")
+                raise Crash
+            return super().run_post(name, payload, final=final)
+
+    bad = add(store, pr_ids=["bad"])
+    good = add(store)
+    crashing = hooks_for(tmp_path, "post-link", recorder_cmd(seen), cls=Poison)
+    for _ in range(MAX_ATTEMPTS):
+        with pytest.raises(Crash):
+            deliver(store, crashing)
+    assert rows(store)[0] == (bad, "pending", MAX_ATTEMPTS)
+    report = deliver(store, crashing)
+    assert (report.dead, report.delivered) == (1, 1)
+    assert rows(store) == [(bad, "dead", MAX_ATTEMPTS)]
+    assert runs.read_text().count("run") == MAX_ATTEMPTS  # never a 7th run
+    assert seen.read_text() == good + "\n"
+
+
+def test_a_row_left_pending_at_the_attempt_limit_is_never_run_again(
+    store: Store, tmp_path: Path
+) -> None:
+    seen = tmp_path / "seen"
+    event_id = add(store)
+    with store.transaction() as conn:
+        conn.execute("UPDATE outbox SET attempts = ?", (MAX_ATTEMPTS,))
+    hooks = hooks_for(tmp_path, "post-link", recorder_cmd(seen), state=True)
+    report = deliver(store, hooks)
+    assert (report.delivered, report.failed, report.dead, report.deferred) == (0, 0, 1, 0)
+    assert rows(store) == [(event_id, "dead", MAX_ATTEMPTS)]
+    assert not seen.exists()
+    log = [json.loads(x) for x in (tmp_path / "state" / "log.jsonl").read_text().splitlines()]
+    assert [(r["level"], r["event_id"], r["hook"]) for r in log] == [
+        ("error", event_id, "post-link")
+    ]
+    validate_against("log.json", log[0])
+
+
 def test_a_failing_event_does_not_hold_back_the_later_ones(store: Store, tmp_path: Path) -> None:
     seen = tmp_path / "seen"
     command = sh(
@@ -304,6 +351,25 @@ def test_pending_events_are_bounded_oldest_dead_first(
     assert [(e, s) for e, s, _ in rows(store)] == [(e, "dead") for e in ids[:3]] + [
         (e, "pending") for e in ids[3:]
     ]
+
+
+def test_an_event_pushed_out_by_the_pending_bound_is_logged_as_an_error(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(outbox, "MAX_PENDING", 2)
+    state = tmp_path / "state"
+    ids: list[str] = []
+    for _ in range(4):
+        with store.transaction() as conn:
+            ids.append(enqueue(conn, "post-link", payload("post-link"), state_dir=state))
+    assert [e for e, s, _ in rows(store) if s == "dead"] == ids[:2]
+    log = [json.loads(x) for x in (state / "log.jsonl").read_text().splitlines()]
+    assert [(r["level"], r["event_id"], r["hook"]) for r in log] == [
+        ("error", ids[0], "post-link"),
+        ("error", ids[1], "post-link"),
+    ]
+    for record in log:
+        validate_against("log.json", record)
 
 
 def test_dead_events_are_bounded_oldest_deleted_first(

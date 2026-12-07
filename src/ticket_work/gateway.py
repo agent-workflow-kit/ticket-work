@@ -565,6 +565,10 @@ def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polit
                 continue
 
 
+def _over_cap(outputs: Sequence[IO[bytes]], cap: int) -> bool:
+    return any(os.fstat(handle.fileno()).st_size > cap for handle in outputs)
+
+
 def _wait_group(
     proc: subprocess.Popen[bytes],
     timeout: float | None,
@@ -576,7 +580,7 @@ def _wait_group(
     while True:
         if _leader_exited(proc):
             return "exited"
-        if any(os.fstat(handle.fileno()).st_size > cap for handle in outputs):
+        if _over_cap(outputs, cap):
             return "too_large"
         if deadline is not None and time.monotonic() >= deadline:
             return "timeout"
@@ -690,9 +694,13 @@ class Gateway:
 
         ``stdin`` is the payload; ``env`` is the whole child environment. ``on_group`` is called
         with the group id right after the launch. After ``timeout`` seconds, or when stdout or
-        stderr passes ``output_cap`` bytes, exactly that group is sent SIGTERM and, after the stop
-        grace, SIGKILL. The group is also killed when the leader exits by itself, so no grandchild
-        of a hook outlives the call. ``FileNotFoundError`` when the program is not found."""
+        stderr passes ``output_cap`` bytes, exactly that group is stopped: after a timeout SIGTERM
+        and, after the stop grace, SIGKILL; past the output cap SIGKILL at once (a writer must not
+        get a grace period). The group is also killed when the leader exits by itself, so no
+        process is left in the hook's process group after the call (a process that left the group
+        with ``setsid`` is out of reach). A leader that exited with more than ``output_cap`` bytes
+        on either stream counts as ``output_too_large`` too. ``FileNotFoundError`` when the
+        program is not found."""
         if not argv:
             raise GatewayError("an empty argv")
         found = _find_executable(argv[0], env.get("PATH"))
@@ -709,28 +717,42 @@ class Gateway:
             inp.write(stdin.encode("utf-8", errors="replace"))
             inp.flush()
             inp.seek(0)
-            proc = subprocess.Popen(
-                full,
-                stdin=inp,
-                stdout=out,
-                stderr=err,
-                cwd=cwd,
-                env=dict(env),
-                shell=False,
-                close_fds=True,
-                start_new_session=True,
-            )
-            pgid = proc.pid
+            pgid = 0
+            proc: subprocess.Popen[bytes] | None = None
             polite = True
+            state = "exited"
             try:
+                proc = subprocess.Popen(
+                    full,
+                    stdin=inp,
+                    stdout=out,
+                    stderr=err,
+                    cwd=cwd,
+                    env=dict(env),
+                    shell=False,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+                pgid = proc.pid
+                # todo(#24): install a SIGTERM/SIGHUP handler that stops the running hook groups
+                # (see on_group), so a killed tool does not leave a hook group behind.
                 if on_group is not None:
                     on_group(pgid)
                 state = _wait_group(proc, timeout, (out, err), output_cap)
-                polite = state != "exited"
+                # Only a timeout is stopped politely: a writer that passed the cap is killed at
+                # once (a SIGTERM grace would let it keep writing), and an exited leader leaves
+                # only stragglers.
+                polite = state == "timeout"
             except BaseException:
-                _stop_group(proc, pgid, self.stop_grace, polite=True)
+                # Once the process exists, any failure (an interrupt included) kills its group.
+                if proc is not None:
+                    _stop_group(proc, pgid, self.stop_grace, polite=True)
                 raise
+            assert proc is not None  # the launch above did not raise
             _stop_group(proc, pgid, self.stop_grace, polite=polite)
+            if state == "exited" and _over_cap((out, err), output_cap):
+                # The leader (or a straggler) wrote past the cap between two polls.
+                state = "too_large"
             return HookRun(
                 argv=tuple(argv),
                 exit_code=proc.returncode,

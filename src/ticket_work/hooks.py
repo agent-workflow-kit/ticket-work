@@ -13,7 +13,8 @@ text). Its environment is a fixed base plus three names; argv holds only the con
   succeeded (the outbox retries, ``outbox.py``). A post hook never raises for its own failure.
 
 What a hook prints is untrusted: stderr is sanitized and cut before it is kept, stdout is read
-only for a ``decision_id`` that matches the grammar. Both are capped by the gateway.
+only for a ``decision_id`` that matches the grammar and for the gate signal (``gate_allows``:
+exit 0 and ``{"enforced": true, "decision": "allow"}``). Both are capped by the gateway.
 """
 
 from __future__ import annotations
@@ -57,6 +58,34 @@ _WORK_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 class HookError(Exception):
     """A misuse by ticket-work's own code (a bug: exit 1): an unknown hook name, a payload that
     breaks its schema or is too large."""
+
+
+def log_event_dropped(state_dir: Path | None, hook: str, raw_payload: str, event_id: str) -> None:
+    """Log at ``error`` an outbox event that will never be delivered although no hook failed on
+    it just now (a row dead at its attempt limit, or pushed out by the pending bound). The record
+    is a ``hook`` record with exit 0: the closed log schema has no field for the reason. Nothing
+    is logged without a state directory or when the stored payload has no actor to name."""
+    if state_dir is None:
+        return
+    try:
+        data: Any = json.loads(raw_payload)
+        actor = data["actor"]
+        decision_ids = data["decision_ids"]
+    except (ValueError, KeyError, TypeError):
+        return
+    append_log(
+        state_dir,
+        {
+            "event": "hook",
+            "level": "error",
+            "actor": actor,
+            "decision_ids": decision_ids,
+            "hook": hook,
+            "event_id": event_id,
+            "exit": 0,
+            "timed_out": False,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -178,6 +207,23 @@ def decision_ids_of(stdout: str) -> list[str]:
     return found
 
 
+def gate_allows_of(stdout: str) -> bool:
+    """Whether a hook's stdout is the gate signal: a JSON object with ``"enforced": true`` and
+    ``"decision": "allow"`` (docs/interface.md, Confirmation matrix, row 4); else it is not."""
+    text = stdout.strip()
+    if not text.startswith("{"):
+        return False
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("enforced") is True  # pyright: ignore[reportUnknownMemberType]
+        and data.get("decision") == "allow"  # pyright: ignore[reportUnknownMemberType]
+    )
+
+
 @dataclass(frozen=True)
 class HookOutcome:
     """One command that ran (or failed to start)."""
@@ -191,6 +237,8 @@ class HookOutcome:
     stderr: str = ""
     decision_ids: tuple[str, ...] = ()
     async_: bool = False
+    # Exit 0 and stdout ``{"enforced": true, "decision": "allow"}``: the gate auto-confirm signal.
+    gate_allows: bool = False
 
     @property
     def ok(self) -> bool:
@@ -220,6 +268,11 @@ class PreResult:
     decision_ids: tuple[str, ...] = ()
     vetoed_by: HookOutcome | None = None
     escalated_by: HookOutcome | None = None
+
+    @property
+    def gate_allows(self) -> bool:
+        """At least one hook ran and every hook that ran gave the gate signal (``allow``)."""
+        return bool(self.outcomes) and all(o.gate_allows for o in self.outcomes)
 
 
 @dataclass(frozen=True)
@@ -345,6 +398,7 @@ class Hooks:
                 stderr=sanitize_text(run.stderr, body=True, limit=STDERR_LIMIT),
                 decision_ids=tuple(decision_ids_of(run.stdout)) if finished else (),
                 async_=spec.async_,
+                gate_allows=finished and run.exit_code == 0 and gate_allows_of(run.stdout),
             )
         self._log(name, payload, outcome, event_id, final)
         return outcome

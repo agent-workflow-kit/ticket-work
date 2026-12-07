@@ -5,7 +5,10 @@ the state change that caused it was committed. ``deliver`` runs the pending rows
 printed its result (and at later syncs): the row's attempt counter is raised and committed before
 the hooks run, so a crash during a delivery leaves the row pending and counted, the next delivery
 sends the same payload with the same ``event_id`` again, and a hook that keeps crashing the tool
-ends dead after ``MAX_ATTEMPTS`` runs. A delivered row is deleted.
+ends dead after ``MAX_ATTEMPTS`` runs (a pending row found with that many attempts is marked dead
+without a run). A delivered row is deleted. Two overlapping deliveries may both run one row's
+hooks, and each claim counts as an attempt: delivery is at least once and consumers dedupe on
+``event_id``.
 
 Growth is bounded: at most ``MAX_PENDING`` pending rows (the oldest becomes dead when a new event
 would pass it) and ``MAX_DEAD`` dead rows (the oldest are deleted); one delivery looks at most at
@@ -23,9 +26,10 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from .hooks import POST_HOOKS, HookError, Hooks, validate_payload
+from .hooks import POST_HOOKS, HookError, Hooks, log_event_dropped, validate_payload
 from .store import Store, StoreLease
 
 # docs/interface.md, Hooks: retried at most 5 times after the first run, then dead.
@@ -46,10 +50,19 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def enqueue(conn: sqlite3.Connection, hook: str, payload: Mapping[str, Any]) -> str:
+def enqueue(
+    conn: sqlite3.Connection,
+    hook: str,
+    payload: Mapping[str, Any],
+    *,
+    state_dir: Path | None = None,
+) -> str:
     """Add a post hook event and return its ``event_id``. ``payload`` is the hook payload without
     ``event_id``; it is validated with the id added. Must run inside ``store.transaction(...)``,
-    in the transaction of the state change that the event reports."""
+    in the transaction of the state change that the event reports.
+
+    When the pending bound pushes older rows to dead, each one is logged at ``error`` if
+    ``state_dir`` is given; without it the eviction is silent."""
     if hook not in POST_HOOKS:
         raise HookError(f"{hook!r} is not a post hook")
     if not conn.in_transaction:
@@ -61,11 +74,16 @@ def enqueue(conn: sqlite3.Connection, hook: str, payload: Mapping[str, Any]) -> 
         conn.execute("SELECT COUNT(*) FROM outbox WHERE status = 'pending'").fetchone()[0]
     )
     if pending >= MAX_PENDING:
-        conn.execute(
-            "UPDATE outbox SET status = 'dead' WHERE seq IN "
-            "(SELECT seq FROM outbox WHERE status = 'pending' ORDER BY seq LIMIT ?)",
+        evicted = conn.execute(
+            "SELECT seq, event_id, hook, payload FROM outbox WHERE status = 'pending' "
+            "ORDER BY seq LIMIT ?",
             (pending - MAX_PENDING + 1,),
+        ).fetchall()
+        conn.executemany(
+            "UPDATE outbox SET status = 'dead' WHERE seq = ?", [(r[0],) for r in evicted]
         )
+        for _, old_id, old_hook, old_raw in evicted:
+            log_event_dropped(state_dir, old_hook, old_raw, old_id)
     conn.execute(
         "INSERT INTO outbox(event_id, hook, payload, status, attempts, created) "
         "VALUES (?, ?, ?, 'pending', 0, ?)",
@@ -115,16 +133,29 @@ def deliver(
         store.conn.execute("SELECT COUNT(*) FROM outbox WHERE status = 'pending'").fetchone()[0]
     )
     rows = store.conn.execute(
-        "SELECT seq, hook, payload, attempts FROM outbox WHERE status = 'pending' "
+        "SELECT seq, hook, payload, attempts, event_id FROM outbox WHERE status = 'pending' "
         "ORDER BY seq LIMIT ?",
         (limit,),
     ).fetchall()
     started = clock()
     delivered = failed = dead = begun = 0
-    for seq, hook, raw, attempts in rows:
+    for seq, hook, raw, attempts, event_id in rows:
         if clock() - started >= budget_s:
             break
         begun += 1
+        if attempts >= MAX_ATTEMPTS:
+            # Counted but never finished (a run that kills the tool every time): dead, not run.
+            with store.transaction(*leases) as conn:
+                dead_now = conn.execute(
+                    "UPDATE outbox SET status = 'dead' WHERE seq = ? AND status = 'pending' "
+                    "AND attempts >= ?",
+                    (seq, MAX_ATTEMPTS),
+                ).rowcount
+                _trim_dead(conn)
+            if dead_now == 1:
+                dead += 1
+                log_event_dropped(hooks.state_dir, hook, raw, event_id)
+            continue
         # Write ahead: the attempt is counted before the hooks run.
         with store.transaction(*leases) as conn:
             claimed = conn.execute(
@@ -133,7 +164,9 @@ def deliver(
                 (seq, attempts),
             ).rowcount
         if claimed != 1:
-            continue  # another process took the row
+            # Another delivery counted an attempt on this row after we read it; its hooks may
+            # also run, so a row can be delivered twice (at least once; consumers dedupe).
+            continue
         attempt = attempts + 1
         ok = _run_row(hooks, hook, raw, final=attempt >= MAX_ATTEMPTS)
         with store.transaction(*leases) as conn:

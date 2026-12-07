@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import jsonschema
@@ -50,6 +51,16 @@ def test_a_plan_loses_its_changes_and_its_status_names_are_sanitized_and_cut() -
     assert len(reduced["current_status"]) == 64
     assert "\x1b" not in reduced["current_status"]
     assert "\n" not in reduced["current_status"]
+
+
+def test_a_long_status_name_is_cut_without_breaking_a_marker() -> None:
+    for text in ("a" * 60 + "\x1b[2J" + "z" * 200, "a" * 58 + "\x1b" * 5, "é" * 500):
+        reduced = plan_for_hook({"current_status": text, "target_status": text})
+        for name in ("current_status", "target_status"):
+            shown = reduced[name]
+            assert len(shown) <= 64
+            assert shown.endswith("<truncated>")
+            assert "<U+" not in re.sub(r"<U\+[0-9A-F]{4,6}>", "", shown)
 
 
 @pytest.mark.parametrize(
