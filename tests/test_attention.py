@@ -293,12 +293,49 @@ def test_active_only_reasons_use_scope_active() -> None:
         assert at.allowed_in_phase("pr_idle", phase)
 
 
+# Literal copies of the reason names in docs/interface.md (Attention reasons and the stop rules):
+# `stop` of an active item clears every reason except teardown_refused, `stop` of a failed item
+# clears them all.
+ALL_REASONS = [
+    "restore_failed",
+    "pr_idle",
+    "pr_closed_unmerged",
+    "superseded",
+    "ticket_diverged",
+    "candidate_link",
+    "teardown_refused",
+    "agent_blocked",
+    "agent_failed",
+    "job_held",
+    "job_failed",
+    "pending_expired",
+    "sync_failed",
+    "sprint_failed",
+    "claim_lost",
+    "agent_missing",
+    "rule_failed",
+]
+ALL_REASONS_BUT_TEARDOWN = [r for r in ALL_REASONS if r != "teardown_refused"]
+
+
+def test_reason_set_is_pinned() -> None:
+    assert len(at.REASONS) == 17
+    assert list(at.REASONS) == ALL_REASONS
+
+
+def test_stop_active_keeps_teardown_refused() -> None:
+    assert "teardown_refused" not in at.CLEARS_ON[Trigger.STOP_ACTIVE]
+    assert len(at.CLEARS_ON[Trigger.STOP_ACTIVE]) == 16
+    assert "teardown_refused" in at.CLEARS_ON[Trigger.STOP_FAILED]
+    assert len(at.CLEARS_ON[Trigger.STOP_FAILED]) == 17
+
+
 @pytest.mark.parametrize(
     ("trigger", "reasons"),
     [
         (Trigger.RESTART, ["restore_failed", "pending_expired"]),
-        (Trigger.STOP_ACTIVE, [r for r in at.REASONS if r != "teardown_refused"]),
-        (Trigger.STOP_FAILED, list(at.REASONS)),
+        (Trigger.STOP_ACTIVE, ALL_REASONS_BUT_TEARDOWN),
+        (Trigger.STOP_FAILED, ALL_REASONS),
         (Trigger.STOP_MERGED, ["teardown_refused", "rule_failed"]),
         (Trigger.JOB_ADDED, ["job_failed"]),
         (Trigger.SYNC_OK, ["sync_failed"]),
