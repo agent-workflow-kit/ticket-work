@@ -20,6 +20,7 @@ from ticket_work.prompt import _MARKER_RE
 PLUGIN_NAME: Final = "ticket-work"
 SKILL_NAME: Final = "implement-ticket"
 MARKER_RELPATH: Final = Path("skills") / SKILL_NAME / "references" / "marker.md"
+_MANIFEST_RELPATH: Final = Path(".claude-plugin") / "plugin.json"
 PROFILE_RELPATH: Final = Path("profiles") / "implement.json"
 # One marker is at most 256 characters; a file far larger than that is not a marker file.
 MAX_MARKER_FILE_BYTES: Final = 1024
@@ -37,11 +38,10 @@ def plugin_dir() -> Path:
     """The bundled plugin directory: ``importlib.resources.files('ticket_work') / 'plugin'`` in an
     installed wheel, the repository's ``plugin/`` in a source checkout."""
     packaged = Path(str(resources.files("ticket_work") / "plugin"))
-    if packaged.is_dir():
-        return packaged
     source = Path(__file__).resolve().parent.parent.parent / "plugin"
-    if (source / ".claude-plugin" / "plugin.json").is_file():
-        return source
+    for candidate in (packaged, source):
+        if (candidate / _MANIFEST_RELPATH).is_file():
+            return candidate
     raise BundleError("plugin_missing")
 
 
