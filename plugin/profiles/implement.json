@@ -1,0 +1,41 @@
+{
+  "permissions": {
+    "allow": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Edit(/${CWD}/**)",
+      "Write(/${CWD}/**)",
+      "Bash(git:*)",
+      "Bash(gh:*)",
+      "Bash(memoctl add:*)",
+      "Skill(ticket-work:implement-ticket)"
+    ],
+    "deny": [
+      "Read(~/.ssh/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.config/glab-cli/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.netrc)",
+      "Read(~/.claude/**)",
+      "Read(~/.config/awkit/**)",
+      "Read(~/.config/agent-spawn/**)",
+      "Read(~/.config/claude-session/**)",
+      "Read(~/.config/forgectl/**)",
+      "Read(~/.config/jobsctl/**)",
+      "Read(~/.config/memoctl/**)",
+      "Read(~/.config/ticket-create/**)",
+      "Read(~/.config/ticket-queue/**)",
+      "Read(~/.config/ticket-work/**)",
+      "Read(~/.config/ticketctl/**)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git push --force-with-lease:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(gh auth:*)",
+      "Bash(gh secret:*)",
+      "Bash(gh repo delete:*)"
+    ]
+  }
+}
