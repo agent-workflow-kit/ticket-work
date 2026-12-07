@@ -646,41 +646,41 @@ def test_bad_pr_url(tmp_path: Path, url: str) -> None:
     assert invalid(tmp_path, doc)
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://github.com@evil.example/a/b/pull/1",
-        "https://evil.example\\@github.com/a/b/pull/1",
-        "https://user:pw@git.example.org/a/b/pull/1",
-        "https://git.example.org/a/b@c/pull/1",
-        "https://git.example.org/a\\b/pull/1",
-        "https://git.example.org%2f@evil.example/a",
-        "https://git%2eexample.org/a/b/pull/1",
-        "https://git.example.org:/a",
-        "https://git.example.org:80a/a",
-        "https://:80/a",
-        "https://[::1]/a",
-        "https:///a/b",
-        "https://git.example.org?x=1@evil.example",
-    ],
-)
+CRAFTED_URLS = [
+    "https://github.com@evil.example/a/b/pull/1",
+    "https://evil.example\\@github.com/a/b/pull/1",
+    "https://user:pw@git.example.org/a/b/pull/1",
+    "https://git.example.org/a/b@c/pull/1",
+    "https://git.example.org/a\\b/pull/1",
+    "https://git.example.org%2f@evil.example/a",
+    "https://git%2eexample.org/a/b/pull/1",
+    "https://git.example.org:/a",
+    "https://git.example.org:80a/a",
+    "https://:80/a",
+    "https://[::1]/a",
+    "https:///a/b",
+    "https://git.example.org?x=1@evil.example",
+]
+
+
+@pytest.mark.parametrize("url", CRAFTED_URLS)
 def test_crafted_pr_urls_are_refused(tmp_path: Path, url: str) -> None:
     doc = good()
     doc["prs"] = [{"url": url}]
     assert invalid(tmp_path, doc, "schema")
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://git.example.org",
-        "http://git.example.org/a/b/pull/1",
-        "https://git.example.org:8443/team/app/pull/5",
-        "https://git.example.org/team/app/pull/5?x=1#frag",
-        "https://git.example.org/a%20b/pull/1",
-        "https://GIT.example-host.org/a",
-    ],
-)
+ORDINARY_URLS = [
+    "https://git.example.org",
+    "http://git.example.org/a/b/pull/1",
+    "https://git.example.org:8443/team/app/pull/5",
+    "https://git.example.org/team/app/pull/5?x=1#frag",
+    "https://git.example.org/a%20b/pull/1",
+    "https://GIT.example-host.org/a",
+]
+
+
+@pytest.mark.parametrize("url", ORDINARY_URLS)
 def test_ordinary_pr_urls_are_accepted(tmp_path: Path, url: str) -> None:
     doc = good()
     doc["prs"] = [{"url": url}]
@@ -831,6 +831,37 @@ def test_schema_file_accepts_what_the_validator_accepts() -> None:
     from tests.helpers import validate_against
 
     validate_against("artifact-implement.json", good())
+
+
+def _schema_accepts_url(url: str) -> bool:
+    from jsonschema import ValidationError
+
+    from tests.helpers import validate_against
+
+    doc = good()
+    doc["prs"] = [{"url": url}]
+    try:
+        validate_against("artifact-implement.json", doc)
+    except ValidationError:
+        return False
+    return True
+
+
+def test_schema_file_refuses_the_crafted_pr_urls() -> None:
+    assert [url for url in CRAFTED_URLS if _schema_accepts_url(url)] == []
+
+
+def test_schema_file_accepts_the_ordinary_pr_urls() -> None:
+    assert [url for url in ORDINARY_URLS if not _schema_accepts_url(url)] == []
+
+
+def test_validator_may_be_stricter_than_the_schema_file(tmp_path: Path) -> None:
+    # The schema file lets non-ASCII through; the validator's own pattern refuses it.
+    url = "https://git.example.org/ü"
+    assert _schema_accepts_url(url)
+    doc = good()
+    doc["prs"] = [{"url": url}]
+    assert invalid(tmp_path, doc, "schema")
 
 
 # ---------------------------------------------------------------------------------------------

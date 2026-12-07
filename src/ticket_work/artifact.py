@@ -237,6 +237,8 @@ def validate_artifact(
     urls = tuple(entry["url"] for entry in doc["prs"])
     if not all(_URL_RE.fullmatch(url) for url in urls):
         raise _invalid("schema")
+    # Exact string comparison only: near-duplicate spellings (case, trailing slash, fragment) are
+    # not merged here; sync verifies each claim through forgectl.
     if len(set(urls)) != len(urls):
         raise _invalid("duplicate_pr")
     if doc["ticket"] not in known:
