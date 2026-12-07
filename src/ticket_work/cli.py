@@ -19,6 +19,7 @@ from . import __version__
 from .context import ContextError, build_context
 from .offline_validate import render_text, validate_offline
 from .sanitize import sanitize_text
+from .scope import PHASES
 from .statedir import StateError
 
 PROG = "ticket-work"
@@ -68,17 +69,6 @@ PUBLIC_COMMANDS = (
     "validate",
 )
 INTERNAL_COMMANDS = ("_job",)
-# Closed set of work item phases (schemas/defs.json `phase`, docs/interface.md Work item).
-PHASES = (
-    "pending",
-    "applying",
-    "starting",
-    "working",
-    "in_review",
-    "merged",
-    "stopped",
-    "failed",
-)
 # schemas/defs.json `decision_ids` maxItems.
 MAX_DECISION_IDS = 16
 
