@@ -192,7 +192,6 @@
       "Bash(git push * --mirror*)",
       "Bash(git push --delete:*)",
       "Bash(git push * --delete*)",
-      "Bash(git push * :*)",
       "Bash(git -c:*)",
       "Bash(git config:*)",
       "Bash(git credential:*)",

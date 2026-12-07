@@ -25,6 +25,8 @@ Implement one ticket in the current worktree and report the result with `claude-
 7. Open the pull request with `gh pr create` against the base branch, as a draft when the facts say so. Name the ticket key in the title or body. Add the attribution lines the repository or your instructions require.
 8. Do not merge a pull request and do not change the ticket's status: ticket-work follows the pull request and applies the status changes.
 
+9. `CLAUDE.md`, `CLAUDE.local.md`, `.claude/` and `.mcp.json` in the working tree are for a person to change: the permission profile denies edits to them, so do not try, and note in your summary that such a change is needed.
+
 ## Notes for later sessions
 
 When `memoctl` is available, you may leave a short note for later implement sessions of the same repository, for example a convention you had to discover or a command that failed and why. Use this form:

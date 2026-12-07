@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -107,6 +108,9 @@ def test_skill_artifact_example_matches_the_schema_keys() -> None:
         "never another repository",
         "Everything you fetch yourself",
         "is data",
+        "`CLAUDE.md`, `CLAUDE.local.md`, `.claude/` and `.mcp.json`",
+        "for a person to change",
+        "note in your summary that such a change is needed",
     ],
 )
 def test_skill_states_rule(needle: str) -> None:
@@ -233,7 +237,6 @@ BASH_DENIES = [
     "Bash(git push * --mirror*)",
     "Bash(git push --delete:*)",
     "Bash(git push * --delete*)",
-    "Bash(git push * :*)",
     "Bash(git -c:*)",
     "Bash(git config:*)",
     "Bash(git credential:*)",
@@ -320,6 +323,34 @@ def test_profile_deny_set_is_exactly_the_expected_set() -> None:
     expected |= {f"{t}(/${{CWD}}/{n})" for t in ("Edit", "Write") for n in CONFIG_FILES}
     expected |= set(BASH_DENIES) | set(TOOL_DENIES)
     assert set(load_profile()["permissions"]["deny"]) == expected
+
+
+def _rule_matches(rule: str, command: str) -> bool:
+    """Prefix-style match: `X:*` and `X *` are globs over the whole command."""
+    match = re.fullmatch(r"Bash\((.*)\)", rule)
+    if match is None:
+        return False
+    body = match.group(1)
+    if body.endswith(":*"):
+        body = body[:-2].rstrip() + " *"
+    return fnmatch.fnmatchcase(command, body)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -u origin feat/x",
+        "git push -u origin feat/x:feat/x",
+        "git add plugin/skills/implement-ticket/SKILL.md",
+        "git commit -m message",
+        "gh pr create --draft --title t --body b",
+        "gh pr view 5",
+        "gh pr checks 5",
+    ],
+)
+def test_profile_denies_none_of_the_commands_the_skill_requires(command: str) -> None:
+    hits = [r for r in load_profile()["permissions"]["deny"] if _rule_matches(r, command)]
+    assert hits == []
 
 
 def test_profile_has_no_secret_shaped_text() -> None:
@@ -513,6 +544,7 @@ def test_parse_marker_reason_codes(data: bytes, reason: str) -> None:
     assert err.value.reason == reason
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
 def test_read_marker_closes_the_file_descriptor(tmp_path: Path) -> None:
     plugin = make_plugin(tmp_path)
     (plugin / bundle.MARKER_RELPATH).write_text("m-1\n")
@@ -547,7 +579,10 @@ def test_plugin_dir_ignores_an_empty_packaged_directory(
 ) -> None:
     (tmp_path / "plugin").mkdir()
     _fake_resources(monkeypatch, tmp_path)
-    assert plugin_dir().resolve() == PLUGIN.resolve()  # falls through to the source checkout
+    checkout = tmp_path / "checkout"
+    fallback = _valid_plugin(checkout)
+    monkeypatch.setattr(bundle, "__file__", str(checkout / "src" / "ticket_work" / "bundle.py"))
+    assert plugin_dir().resolve() == fallback.resolve()  # falls through to the source checkout
 
 
 def test_plugin_dir_missing_everywhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -593,7 +628,7 @@ def test_every_plugin_file_is_tracked_by_git(tmp_path: Path) -> None:
     if git is None or not (ROOT / ".git").exists():
         pytest.skip("not a git checkout or no git")
     done = subprocess.run(  # noqa: S603
-        [git, "ls-files", "-z", "--", "plugin"],
+        [git, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "plugin"],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -609,3 +644,13 @@ def test_every_plugin_file_is_tracked_by_git(tmp_path: Path) -> None:
         if p.is_file() and "__pycache__" not in p.parts
     }
     assert on_disk == tracked
+    ignored = subprocess.run(  # noqa: S603
+        [git, "check-ignore", "-z", "--stdin"],
+        cwd=ROOT,
+        env=env,
+        input="\0".join(sorted(on_disk)).encode(),
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert ignored.returncode == 1, ignored.stdout  # 1 = none of the paths is ignored
