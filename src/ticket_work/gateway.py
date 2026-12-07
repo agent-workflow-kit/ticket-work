@@ -522,6 +522,8 @@ def _stop(proc: subprocess.Popen[bytes], grace: float) -> None:
 def _signal_group(pgid: int, sig: int) -> None:
     """Signal the process group ``pgid``, which this module created (``start_new_session``).
     Only ever called while the group leader is not yet reaped, so the id cannot have been reused."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return  # never a group this module did not create: 0 is our own group, 1 is init's
     try:
         os.killpg(pgid, sig)
     except (ProcessLookupError, PermissionError):
@@ -746,7 +748,8 @@ class Gateway:
             except BaseException:
                 # Once the process exists, any failure (an interrupt included) kills its group.
                 if proc is not None:
-                    _stop_group(proc, pgid, self.stop_grace, polite=True)
+                    # start_new_session makes the pid the group id; pgid may not be assigned yet.
+                    _stop_group(proc, proc.pid, self.stop_grace, polite=True)
                 raise
             assert proc is not None  # the launch above did not raise
             _stop_group(proc, pgid, self.stop_grace, polite=polite)

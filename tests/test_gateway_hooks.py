@@ -245,6 +245,68 @@ def test_an_interrupt_after_the_launch_still_kills_the_group(
         os.killpg(recorded[0], 0)
 
 
+@pytest.mark.parametrize("pgid", [0, 1, -1, "own"])
+def test_a_group_id_that_was_not_recorded_is_never_signalled(
+    pgid: int | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda g, s: calls.append((g, s)))
+    target = os.getpgrp() if pgid == "own" else pgid
+    assert isinstance(target, int)
+    gateway_module._signal_group(target, signal.SIGKILL)
+    assert calls == []
+
+
+def test_an_interrupt_before_the_group_id_is_recorded_kills_the_hook_group(
+    groups: Groups, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_popen = gateway_module.subprocess.Popen
+    started: list[int] = []
+
+    class InterruptedPopen(real_popen):  # type: ignore[type-arg, misc]
+        armed = False
+
+        @property
+        def pid(self) -> int:  # type: ignore[override]
+            if self.armed:
+                self.armed = False
+                raise KeyboardInterrupt  # lands between Popen returning and the pgid assignment
+            return self._pid
+
+        @pid.setter
+        def pid(self, value: int) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
+            self._pid = value
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[call-overload]
+            started.append(self._pid)
+            self.armed = True
+
+    calls: list[int] = []
+    real_killpg = os.killpg
+
+    def record(pgid: int, sig: int) -> None:
+        calls.append(pgid)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(gateway_module.subprocess, "Popen", InterruptedPopen)
+    monkeypatch.setattr(os, "killpg", record)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            gateway().run_hook(
+                py(ORPHAN_MAKER),
+                stdin="",
+                timeout=10.0,
+                env={"PATH": "/nonexistent-dir", "PIDFILE": str(tmp_path / "g")},
+            )
+    finally:
+        groups(started[0])
+    assert 0 not in calls
+    assert started[0] in calls
+    with pytest.raises(ProcessLookupError):
+        real_killpg(started[0], 0)
+
+
 def test_a_missing_program_is_reported_and_nothing_starts(groups: Groups) -> None:
     with pytest.raises(FileNotFoundError):
         run(groups, ["/nonexistent-dir/hook"])
