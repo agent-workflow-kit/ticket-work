@@ -1,0 +1,25 @@
+{
+  "tool": "ticket-work",
+  "hook": "pre-launch",
+  "object_type": "work",
+  "object_id": "main:PROJ-12",
+  "repo": "github.com/example/widgets",
+  "labels": [
+    "ticket=PROJ-12",
+    "owner=ticket-work",
+    "repo=github.com/example/widgets",
+    "board=main"
+  ],
+  "board": "main",
+  "site": "main",
+  "key": "PROJ-12",
+  "phase": "working",
+  "actor": "human:alex",
+  "decision_ids": [
+    "gate-1"
+  ],
+  "mode": "interactive",
+  "skill": "ticket-work:implement-ticket",
+  "branch": "feat/proj-12",
+  "base": "main"
+}

@@ -65,6 +65,14 @@
       "maxLength": 1024,
       "description": "Trusted text built by ticket-work."
     },
+    "reads_third_party": {
+      "const": false,
+      "description": "The payload carries no third-party text: summary is built by ticket-work. A router includes free text only when this and tainted are both false."
+    },
+    "tainted": {
+      "const": false,
+      "description": "The payload carries no tainted text."
+    },
     "expires": {
       "$ref": "../defs.json#/$defs/ts"
     },
@@ -91,6 +99,8 @@
     "action",
     "event",
     "summary",
+    "reads_third_party",
+    "tainted",
     "expires",
     "dedupe_key"
   ]

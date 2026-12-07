@@ -1,0 +1,24 @@
+{
+  "tool": "ticket-work",
+  "hook": "post-attention",
+  "object_type": "work",
+  "object_id": "main:PROJ-12",
+  "repo": "github.com/example/widgets",
+  "labels": [
+    "ticket=PROJ-12",
+    "owner=ticket-work",
+    "repo=github.com/example/widgets",
+    "board=main"
+  ],
+  "board": "main",
+  "site": "main",
+  "key": "PROJ-12",
+  "phase": "working",
+  "actor": "human:alex",
+  "decision_ids": [
+    "gate-1"
+  ],
+  "reason": "pr_idle",
+  "dedupe_key": "main:PROJ-12:pr_idle",
+  "event_id": "ev-12345678"
+}

@@ -57,7 +57,19 @@
       ]
     },
     "plan": {
-      "$ref": "../defs.json#/$defs/plan"
+      "allOf": [
+        {
+          "$ref": "../defs.json#/$defs/plan"
+        },
+        {
+          "not": {
+            "required": [
+              "changes"
+            ]
+          }
+        }
+      ],
+      "description": "The five plan fields; the ticketctl dry-run changes list can hold ticket text and is never sent to a hook."
     }
   },
   "additionalProperties": false,

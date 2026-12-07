@@ -1,0 +1,25 @@
+{
+  "tool": "ticket-work",
+  "hook": "post-start-failed",
+  "object_type": "work",
+  "object_id": "main:PROJ-12",
+  "repo": "github.com/example/widgets",
+  "labels": [
+    "ticket=PROJ-12",
+    "owner=ticket-work",
+    "repo=github.com/example/widgets",
+    "board=main"
+  ],
+  "board": "main",
+  "site": "main",
+  "key": "PROJ-12",
+  "phase": "working",
+  "actor": "human:alex",
+  "decision_ids": [
+    "gate-1"
+  ],
+  "reason": "no_such_transition",
+  "restore_state": "done",
+  "dedupe_key": "main:PROJ-12:start_failed:3",
+  "event_id": "ev-12345678"
+}
