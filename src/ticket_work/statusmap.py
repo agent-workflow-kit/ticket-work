@@ -47,7 +47,7 @@ class Rule:
         return {
             "event": self.event,
             "to": self.to,
-            "from": list(self.from_) if self.from_ is not None else None,
+            "from": sorted(self.from_) if self.from_ is not None else None,  # order is no change
             "confirm": self.confirm,
             "resolution": self.resolution,
             "comment": self.comment,
@@ -193,11 +193,13 @@ def guard_passes(rule: Rule, caught_up: Sequence[Rule], live_status: str | None)
     caught-up events in event order (earliest first). Start with the set F of the rule's
     ``from``; walking the caught-up rules latest first, a rule whose ``to`` is in F adds its
     ``from`` to F; the guard passes when the live status is in F. A rule without ``from`` has no
-    guard. A caught-up rule without ``from`` adds nothing (the narrower reading)."""
+    guard, but it is not applied while the live status is unreadable (not text, or empty): the
+    outcome is ``from_mismatch``, which is re-evaluated once a status is seen. A caught-up rule
+    without ``from`` adds nothing (the narrower reading)."""
+    if not isinstance(live_status, str) or not live_status:
+        return False
     if rule.from_ is None:
         return True
-    if not isinstance(live_status, str):
-        return False
     allowed = set(rule.from_)
     for earlier in reversed(caught_up):
         if earlier.to in allowed and earlier.from_ is not None:
@@ -214,7 +216,12 @@ def evaluate_due(
     ``pr_closed_unmerged`` (events of one name keep the given order, oldest first). The latest one
     that has a rule (not ``confirm: never``) is evaluated; every pull request event before it is
     ``caught_up``, every one after it ``no_rule`` (``never`` when its rule is ``confirm: never``).
-    Every other event is evaluated alone. An unknown event name is ``no_rule``."""
+    Every other event is evaluated alone. An unknown event name is ``no_rule``.
+
+    The caller must pass every pull request event of the item that is still live, including the
+    ones already applied (they are final and only shape the catch-up). A stale retry event
+    evaluated alone, after a later pull request event was applied, would apply again.
+    todo(#36): the sync step builds that set from the stored events."""
     events = list(due)
     order = {name: i for i, name in enumerate(EVENT_NAMES)}
     events.sort(key=lambda e: order.get(e.name, len(order)))  # stable
@@ -279,7 +286,11 @@ def needs_reevaluation(
     A new event always is. ``applied``, ``declined``, an open ``pending`` and the skips
     ``no_rule``, ``never``, ``caught_up`` and ``item_diverged`` are final. ``from_mismatch``,
     ``vetoed`` and ``failed`` retry only when the rule text changed or the live status differs
-    from the one seen at the last evaluation. An outcome that is not known is final."""
+    from the one seen at the last evaluation. An outcome that is not known is final.
+
+    This looks at one stored event. A retry event whose item has since applied a later pull
+    request event must be evaluated together with it (see ``evaluate_due``), not alone.
+    todo(#36): the sync step passes every live pull request event."""
     if stored is None:
         return True
     retry = stored.outcome == "failed" or (

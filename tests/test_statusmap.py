@@ -112,6 +112,16 @@ def bad(raw: Any, key: str, default_confirm: str = "ask") -> None:
             {"started": {"to": "X", "from": ["A"], "confirm": "never"}},
             "boards.main.status_map.started.confirm",
         ),
+        ({"pr_opened": {"to": "X", "comment": 1}}, "boards.main.status_map.pr_opened.comment"),
+        ({"pr_opened": {"to": "X", "comment": 0}}, "boards.main.status_map.pr_opened.comment"),
+        (
+            {"pr_opened": {"to": "X", "resolution": "r" * 129}},
+            "boards.main.status_map.pr_opened.resolution",
+        ),
+        (
+            {"pr_opened": {"to": "X", "from": ["A", "x" * 65]}},
+            "boards.main.status_map.pr_opened.from[1]",
+        ),
         ({"started": {**STARTED, "sprint": "later"}}, "boards.main.status_map.started.sprint"),
         ({"started": {**STARTED, "sprint": 0}}, "boards.main.status_map.started.sprint"),
         ({"started": {**STARTED, "sprint": True}}, "boards.main.status_map.started.sprint"),
@@ -119,6 +129,23 @@ def bad(raw: Any, key: str, default_confirm: str = "ask") -> None:
 )
 def test_bad_shape_fails_at_load_naming_the_key(raw: Any, key: str) -> None:
     bad(raw, key)
+
+
+def test_length_boundaries_are_accepted() -> None:
+    smap = load(
+        {
+            "pr_opened": {
+                "to": "t" * 64,
+                "from": [f"s{i}" for i in range(32)],
+                "resolution": "r" * 128,
+            },
+            "started": {**STARTED, "sprint": 1},
+        }
+    )
+    assert len(smap.rules["pr_opened"].to) == 64
+    assert len(smap.rules["pr_opened"].from_ or ()) == 32
+    assert len(smap.rules["pr_opened"].resolution or "") == 128
+    assert smap.rules["started"].sprint == 1
 
 
 def test_started_with_default_confirm_never_fails() -> None:
@@ -152,6 +179,18 @@ def test_rule_hash_changes_with_any_field() -> None:
         {"to": "X", "from": ["A"], "assign": "me"},
     ):
         assert rule_hash(load({"pr_opened": edited}).rules["pr_opened"]) != rule_hash(base)
+
+
+def test_rule_hash_ignores_the_order_of_from() -> None:
+    a = load({"pr_opened": {"to": "X", "from": ["A", "B"]}}).rules["pr_opened"]
+    b = load({"pr_opened": {"to": "X", "from": ["B", "A"]}}).rules["pr_opened"]
+    assert rule_hash(a) == rule_hash(b)
+
+
+def test_rule_hash_covers_the_sprint() -> None:
+    a = load({"started": {**STARTED, "sprint": "open"}}).rules["started"]
+    b = load({"started": {**STARTED, "sprint": "next"}}).rules["started"]
+    assert rule_hash(a) != rule_hash(b)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -253,13 +292,22 @@ def test_started_guard_mismatch() -> None:
 def test_unknown_live_status_never_passes_a_guard() -> None:
     smap = load({"pr_opened": {"to": "R", "from": ["Doing"]}})
     assert outcomes(smap, [ev("pr_opened")], None) == {"pr_opened": "from_mismatch"}
-    assert outcomes(load({"pr_opened": {"to": "R"}}), [ev("pr_opened")], None) == {
-        "pr_opened": None
-    }
+    # a rule without from is not applied while the live status is unreadable either
+    no_from = load({"pr_opened": {"to": "R"}})
+    for live in (None, "", 5):
+        assert outcomes(no_from, [ev("pr_opened")], live) == {  # type: ignore[arg-type]
+            "pr_opened": "from_mismatch"
+        }
+    assert outcomes(no_from, [ev("pr_opened")], "Doing") == {"pr_opened": None}
 
 
 def test_unknown_event_name_is_no_rule() -> None:
     assert outcomes(load({}), [ev("bogus")], "X") == {"bogus": "no_rule"}
+
+
+def test_unknown_event_name_sorts_after_the_known_ones() -> None:
+    result = evaluate_due(load({}), [ev("bogus"), ev("pr_opened")], "X")
+    assert [e.event.name for e in result] == ["pr_opened", "bogus"]
 
 
 def test_caught_up_rule_without_from_adds_nothing() -> None:
@@ -267,6 +315,28 @@ def test_caught_up_rule_without_from_adds_nothing() -> None:
     assert outcomes(smap, [ev("pr_opened"), ev("pr_merged", "a")], "Todo")["pr_merged"] == (
         "from_mismatch"
     )
+
+
+def test_non_pr_event_is_evaluated_alone_not_through_the_pr_chain() -> None:
+    smap = load(
+        {
+            "pr_opened": {"to": "Review", "from": ["Doing"]},
+            "pr_merged": {"to": "Done", "from": ["Review"]},
+            "agent_failed": {"to": "Blocked", "from": ["Review"]},
+        }
+    )
+    due = [ev("pr_opened"), ev("pr_merged", "a"), ev("agent_failed", "a:1")]
+    got = outcomes(smap, due, "Doing")
+    assert got == {"pr_opened": "caught_up", "pr_merged": None, "agent_failed": "from_mismatch"}
+
+
+def test_caller_passes_the_applied_later_event_to_make_the_earlier_one_caught_up() -> None:
+    """The documented contract: a stale pr_opened evaluated alone would apply again, so the
+    caller passes the live, already applied pr_merged with it."""
+    smap = load(CHAIN)
+    assert outcomes(smap, [ev("pr_opened")], "Doing")["pr_opened"] is None
+    both = outcomes(smap, [ev("pr_opened"), ev("pr_merged", "a")], "Doing")
+    assert both["pr_opened"] == "caught_up"
 
 
 def test_same_name_events_keep_given_order_latest_wins() -> None:
@@ -308,66 +378,84 @@ def test_retry_class_is_quiet_when_nothing_changed() -> None:
 STATUSES = ["A", "B", "C", "D", "E"]
 
 
+ALL_EVENTS = ("started", *PR_EVENT_ORDER, "agent_blocked", "agent_failed", "stopped")
+
+
 def random_map(rng: random.Random) -> StatusMap:
     rules: dict[str, Rule] = {}
-    for name in PR_EVENT_ORDER:
+    for name in ALL_EVENTS:
         if rng.random() < 0.7:
             rules[name] = Rule(
                 event=name,
                 to=rng.choice(STATUSES),
-                from_=tuple(rng.sample(STATUSES, rng.randint(1, 3))),
+                from_=None
+                if name != "started" and rng.random() < 0.3
+                else tuple(rng.sample(STATUSES, rng.randint(1, 3))),
                 confirm=rng.choice(["ask", "auto", "never"]) if rng.random() < 0.3 else "ask",
             )
     return StatusMap(rules)
 
 
 def random_due(rng: random.Random) -> list[Event]:
-    names = [n for n in PR_EVENT_ORDER if rng.random() < 0.6]
-    if "pr_merged" in names and "pr_closed_unmerged" in names:
-        names.remove("pr_closed_unmerged")
-    return [Event(n, "once" if n in ("pr_opened", "pr_ready") else "k") for n in names]
+    """Due events in canonical order: same-name events carry distinct keys."""
+    due: list[Event] = []
+    for name in ALL_EVENTS:
+        if rng.random() < 0.6:
+            for k in range(rng.choice([1, 1, 2])):
+                due.append(Event(name, f"{name}-{k}"))
+    if any(e.name == "pr_merged" for e in due):
+        due = [e for e in due if e.name != "pr_closed_unmerged"]
+    return due
 
 
 def reachable(caught: list[Rule], live: str) -> set[str]:
     """Forward reference: statuses the ticket may be in after any subset of the caught-up rules
-    applied in order."""
+    applied in order. A rule without from adds nothing."""
     seen = {live}
     for rule in caught:
-        assert rule.from_ is not None
-        if seen & set(rule.from_):
+        if rule.from_ is not None and seen & set(rule.from_):
             seen.add(rule.to)
     return seen
 
 
 def test_property_catch_up_ordering() -> None:
     rng = random.Random(20261207)
-    for _ in range(3000):
+    for _ in range(4000):
         smap = random_map(rng)
         due = random_due(rng)
-        live = rng.choice(STATUSES)
+        live = rng.choice([*STATUSES, None])
         result = evaluate_due(smap, due, live)
         assert [e.event for e in result] == due  # canonical order, one result per event
-        active = [i for i, e in enumerate(due) if smap.active(e.name) is not None]
-        applied = [e for e in result if e.apply]
-        if not active:
-            assert not applied
-            assert all(e.skip_reason in ("no_rule", "never") for e in result)
-            continue
-        latest = active[-1]
+        pr_idx = [i for i, e in enumerate(due) if e.name in PR_EVENT_ORDER]
+        active = [i for i in pr_idx if smap.active(due[i].name) is not None]
+        latest = active[-1] if active else None
+        caught: list[Rule] = []
+        applied = 0
         for i, e in enumerate(result):
-            if i < latest:
+            rule = smap.active(due[i].name)
+            if due[i].name in PR_EVENT_ORDER and latest is not None and i < latest:
                 assert e.skip_reason == "caught_up"
-            elif i > latest:
+                if rule is not None:
+                    caught.append(rule)
+                continue
+            if rule is None or (due[i].name in PR_EVENT_ORDER and latest is None):
                 assert e.skip_reason in ("no_rule", "never")
-        main = result[latest]
-        rule = smap.active(due[latest].name)
-        assert rule is not None and rule.from_ is not None
-        caught = [r for e in due[:latest] if (r := smap.active(e.name)) is not None]
-        expect = live == rule.to or bool(reachable(caught, live) & set(rule.from_))
-        assert main.apply is expect
-        if not expect:
-            assert main.skip_reason == "from_mismatch"
-        assert len(applied) <= 1
+                continue
+            if due[i].name in PR_EVENT_ORDER and i > latest:  # type: ignore[operator]
+                raise AssertionError("an event after the latest active one has no rule")
+            chain = caught if due[i].name in PR_EVENT_ORDER else []
+            if not isinstance(live, str):
+                expect = False
+            elif live == rule.to or rule.from_ is None:
+                expect = True
+            else:
+                expect = bool(reachable(chain, live) & set(rule.from_))
+            assert e.apply is expect
+            if not expect:
+                assert e.skip_reason == "from_mismatch"
+            applied += e.apply
+        pr_applied = [e for e in result if e.apply and e.event.name in PR_EVENT_ORDER]
+        assert len(pr_applied) <= 1
 
 
 def test_property_input_order_does_not_matter_across_names() -> None:
@@ -375,8 +463,12 @@ def test_property_input_order_does_not_matter_across_names() -> None:
     for _ in range(500):
         smap = random_map(rng)
         due = random_due(rng)
-        shuffled = due[:]
-        rng.shuffle(shuffled)
+        groups: dict[str, list[Event]] = {}
+        for e in due:
+            groups.setdefault(e.name, []).append(e)
+        order = list(groups)
+        rng.shuffle(order)  # across names only: same-name events keep their order
+        shuffled = [e for n in order for e in groups[n]]
         live = rng.choice(STATUSES)
         assert evaluate_due(smap, due, live) == evaluate_due(smap, shuffled, live)
 

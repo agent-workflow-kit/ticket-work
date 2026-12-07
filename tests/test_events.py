@@ -8,6 +8,8 @@ import random
 import pytest
 
 from ticket_work.events import (
+    EVENT_NAMES,
+    PR_EVENT_ORDER,
     AgentFacts,
     ArtifactPr,
     Event,
@@ -116,6 +118,13 @@ def test_merge_wait_precedence() -> None:
     assert merge_wait([pr("1", "merged", landed=True), pr("2")], False) == "others_open"
 
 
+def test_merged_landed_and_merged_not_landed_fires_with_the_whole_merged_set() -> None:
+    facts = [pr("1", "merged", landed=True), pr("2", "merged")]
+    assert merge_wait(facts, True) is None
+    merged = [e for e in pr_events(facts, True) if e.name == "pr_merged"]
+    assert [e.key for e in merged] == [pr_set_key(["1", "2"])]
+
+
 def test_closed_with_a_merged_one_is_merged_not_closed_unmerged() -> None:
     facts = [pr("1", "closed"), pr("2", "merged", landed=True)]
     got = pr_events(facts, True)
@@ -146,6 +155,51 @@ def test_a_pr_that_does_not_count_drives_nothing() -> None:
 )
 def test_unreadable_facts_drive_nothing(fact: object) -> None:
     assert pr_events([fact], True) == ()  # type: ignore[list-item]
+
+
+BAD_FACTS = [
+    PrFact("", "open", False),
+    PrFact("2", "Open", False),  # wrong case
+    PrFact("2", "weird", False),
+    PrFact("2", ["open"], False),  # type: ignore[arg-type]
+    PrFact("2", {"a": 1}, False),  # type: ignore[arg-type]
+    PrFact("2", "open", False, counts="yes"),  # type: ignore[arg-type]
+    PrFact("2", "open", False, counts=[1]),  # type: ignore[arg-type]
+    PrFact(None, "open", False),  # type: ignore[arg-type]
+    PrFact(["x"], "open", False),  # type: ignore[arg-type]
+    "not a fact",
+]
+
+
+@pytest.mark.parametrize("bad", BAD_FACTS)
+def test_an_unreadable_pr_blocks_terminal_events_of_the_readable_ones(bad: object) -> None:
+    facts = [pr("1", "merged", landed=True), bad]
+    assert pr_events(facts, True) == ()  # type: ignore[arg-type]
+    assert merge_wait(facts, True) == "others_open"  # type: ignore[arg-type]
+    closed = [pr("1", "closed"), bad]
+    assert pr_events(closed, True) == ()  # type: ignore[arg-type]
+
+
+def test_conflicting_duplicate_pr_ids_block_terminal_events() -> None:
+    facts = [pr("1", "merged", landed=True), pr("1", "open")]
+    assert pr_events(facts, True) == ()
+    assert merge_wait(facts, True) == "others_open"
+    assert pr_events([pr("1", "closed"), pr("1", "merged", landed=True)], True) == ()
+
+
+def test_unreadable_pr_that_does_not_count_for_sure_is_ignored() -> None:
+    facts = [pr("1", "merged", landed=True), pr("2", "weird", counts=False)]
+    assert pr_events(facts, True) == ()  # state unreadable: still unsure
+    assert "pr_merged" in names(
+        pr_events([pr("1", "merged", landed=True), pr("2", counts=False)], True)
+    )
+
+
+def test_unhashable_agent_values_do_not_crash() -> None:
+    assert agent_events(AgentFacts(agent_id="a", run="1", attention=["failed"])) == ()  # type: ignore[arg-type]
+    assert agent_events(AgentFacts(agent_id="a", run="1", attention={"x": 1})) == ()  # type: ignore[arg-type]
+    assert not agent_condition(finished(("junk", None)))  # type: ignore[arg-type]
+    assert not agent_condition(finished((ArtifactPr("linked", "merged"), 5)))  # type: ignore[arg-type]
 
 
 def test_non_bool_draft_is_not_ready() -> None:
@@ -183,14 +237,39 @@ def test_second_pull_request_merging_later_is_a_new_pr_merged_key() -> None:
     ]
 
 
+def test_due_events_checks_a_list_of_recorded_idents_in_one_pass() -> None:
+    class Counting(list):  # type: ignore[type-arg]
+        calls = 0
+
+        def __contains__(self, item: object) -> bool:
+            Counting.calls += 1
+            return super().__contains__(item)
+
+    current = pr_events([pr("1", "merged", landed=True)], True)
+    recorded = Counting([("pr_opened", "once")])
+    got = due_events(current, recorded)
+    assert names(got) == ["pr_ready", "pr_merged"]
+    assert Counting.calls == 0  # copied once into a set, never probed per event
+
+
+def test_canonical_event_order_puts_started_before_the_pull_request_events() -> None:
+    assert EVENT_NAMES.index("started") < EVENT_NAMES.index("pr_opened")
+    assert [n for n in EVENT_NAMES if n in PR_EVENT_ORDER] == list(PR_EVENT_ORDER)
+
+
 def test_draft_then_ready_fires_ready_later() -> None:
     recorded = {e.ident for e in pr_events([pr("1", draft=True)], True)}
     assert names(due_events(pr_events([pr("1")], True), recorded)) == ["pr_ready"]
 
 
 def test_reopened_after_closed_unmerged_has_the_same_key_when_closed_again() -> None:
-    a = pr_events([pr("1", "closed")], True)
-    assert {e.ident for e in a} == {e.ident for e in pr_events([pr("1", "closed")], True)}
+    closed = pr_events([pr("1", "closed")], True)
+    recorded = {e.ident for e in closed}
+    reopened = pr_events([pr("1", "open")], True)
+    assert [e.name for e in due_events(reopened, recorded)] == ["pr_ready"]
+    recorded |= {e.ident for e in reopened}
+    again = pr_events([pr("1", "closed")], True)
+    assert due_events(again, recorded) == ()  # the same key as the first closed run
 
 
 # ----------------------------------------------------------------------------------------------
@@ -323,20 +402,36 @@ def test_scenario_second_pr_does_not_move_the_ticket_again() -> None:
 
 
 def test_property_every_event_is_due_exactly_once() -> None:
-    """Replaying the sync with the recorded set of the previous run never yields a repeat."""
+    """Each current event ends recorded and is due only if it was not recorded before."""
     rng = random.Random(41)
     recorded: set[tuple[str, str]] = set()
     facts: list[PrFact] = []
-    for step in range(200):
+    seen_merged = False
+    for step in range(300):
         if facts and rng.random() < 0.5:
             i = rng.randrange(len(facts))
             f = facts[i]
             if f.state == "open":
-                facts[i] = pr(f.pr_id, rng.choice(["open", "closed", "merged"]), False, landed=True)
+                state = rng.choice(["open", "closed", "merged"])
+                facts[i] = pr(f.pr_id, state, f.draft, landed=rng.random() < 0.7)
         elif len(facts) < 4:
-            facts.append(pr(str(step), "open", rng.random() < 0.5, landed=True))
-        current = pr_events(facts, True)
-        due = due_events(current, recorded)
-        assert not any(e.ident in recorded for e in due)
+            facts.append(pr(str(step), "open", rng.random() < 0.5))
+        agent_ok = rng.random() < 0.7
+        current = pr_events(facts, agent_ok)
+        before = set(recorded)
+        due = due_events(current, before)
+        assert {e.ident for e in due} == {e.ident for e in current} - before
+        assert len({e.ident for e in due}) == len(due)
         recorded |= {e.ident for e in due}
+        assert {e.ident for e in current} <= recorded  # none lost
         assert due_events(current, recorded) == ()
+        merged = [f for f in facts if f.state == "merged"]
+        if (
+            merged
+            and any(f.landed for f in merged)
+            and not any(f.state == "open" for f in facts)
+            and agent_ok
+        ):
+            seen_merged = True
+            assert ("pr_merged", pr_set_key(f.pr_id for f in merged)) in recorded
+    assert seen_merged  # the seeded run does reach a merge

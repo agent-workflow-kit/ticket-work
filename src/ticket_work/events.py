@@ -31,7 +31,8 @@ EVENT_NAMES: Final = (
     "agent_failed",
     "stopped",
 )
-# Pull request events are caught up in this order: the latest one that has a rule is applied.
+# The pull request events. They are caught up in the order they have in ``EVENT_NAMES`` (this
+# tuple is only used to tell them from the other events): the latest one with a rule is applied.
 PR_EVENT_ORDER: Final = ("pr_opened", "pr_ready", "pr_merged", "pr_closed_unmerged")
 
 BLOCKED_ATTENTION: Final = frozenset({"blocked", "escalated"})
@@ -83,8 +84,9 @@ class ArtifactPr:
 class AgentFacts:
     """What the ``pr_merged`` agent condition and the agent events read.
 
-    ``adoption`` is the Agent adoption result (``adopted``, ``none`` or ``unknown``); it is only
-    read when no agent id is stored. ``attention`` is the agent attention value (or ``None``).
+    ``adoption`` is the Agent adoption result (``adopted``, ``none`` or ``unknown``). ``unknown``
+    fails the condition even when an agent id is stored; ``none`` counts only when no agent id
+    is stored. ``attention`` is the agent attention value (or ``None``).
     ``artifact_problem`` is true when the stored artifact is invalid or missing.
     """
 
@@ -121,22 +123,36 @@ def pr_set_key(pr_ids: Iterable[str]) -> str:
     return _digest16(",".join(sorted(pr_ids)))
 
 
-def _readable(facts: Iterable[PrFact]) -> list[PrFact]:
-    """The counting pull requests whose facts can be read; anything else drives nothing."""
+def _classify(facts: Iterable[PrFact]) -> tuple[list[PrFact], bool]:
+    """Split the facts into the readable counting pull requests and a flag ``unsure``.
+
+    ``unsure`` is true when some fact that could count cannot be read: not a ``PrFact``, an empty
+    or non-text ``pr_id``, an unknown state, a ``counts`` that is not a bool, or a repeated
+    ``pr_id`` whose states conflict. Such a fact might be an open pull request, so the caller
+    must not let the readable ones fire terminal events. A fact with ``counts`` exactly false
+    is ignored."""
     out: list[PrFact] = []
-    seen: set[str] = set()
+    states: dict[str, str] = {}
+    unsure = False
     for fact in facts:
-        if (
+        if not (
             isinstance(fact, PrFact)
             and isinstance(fact.pr_id, str)
             and fact.pr_id
-            and fact.pr_id not in seen
+            and isinstance(fact.state, str)
             and fact.state in PR_STATES
-            and fact.counts is True
+            and isinstance(fact.counts, bool)
         ):
-            seen.add(fact.pr_id)
-            out.append(fact)
-    return out
+            unsure = True
+            continue
+        if fact.counts is not True:
+            continue
+        if fact.pr_id in states:
+            unsure = unsure or states[fact.pr_id] != fact.state
+            continue
+        states[fact.pr_id] = fact.state
+        out.append(fact)
+    return out, unsure
 
 
 def agent_condition(agent: AgentFacts) -> bool:
@@ -147,6 +163,9 @@ def agent_condition(agent: AgentFacts) -> bool:
     and adoption returned ``none``; or the agent is not live, its last outcome is ``done`` with a
     valid stored artifact and every artifact pull request is settled (linked and not open,
     rejected, or its link is ignored)."""
+    # The spec lists the blockers as making the condition fail, so they beat ``torn_down``.
+    # todo(#36): whether a manually torn-down agent may beat ``agent_missing`` is settled with
+    # the sync step that sets that attention.
     if agent.job_active or agent.agent_missing or agent.adoption == "unknown":
         return False
     if agent.torn_down:
@@ -159,6 +178,8 @@ def agent_condition(agent: AgentFacts) -> bool:
 
 
 def _settled(entry: ArtifactPr) -> bool:
+    if not isinstance(entry, ArtifactPr):
+        return False  # an entry that cannot be read is not settled
     if entry.link_ignored is True or entry.verdict == "rejected":
         return True
     return entry.verdict == "linked" and entry.link_state in ("closed", "merged")
@@ -168,14 +189,14 @@ def merge_wait(facts: Iterable[PrFact], agent_ok: bool) -> str | None:
     """Why a merge does not yet fire ``pr_merged`` (``post-status`` ``pr_merged_partial``), or
     ``None`` when no counting pull request merged or the condition holds. When several reasons
     hold, the first of ``not_landed``, ``others_open``, ``agent_unfinished`` is reported."""
-    readable = _readable(facts)
+    readable, unsure = _classify(facts)
     merged = [f for f in readable if f.state == "merged"]
     if not merged:
         return None
     if not any(f.landed is True for f in merged):
         return "not_landed"
-    if any(f.state == "open" for f in readable):
-        return "others_open"
+    if unsure or any(f.state == "open" for f in readable):
+        return "others_open"  # an unreadable pull request may be open
     if agent_ok is not True:
         return "agent_unfinished"
     return None
@@ -188,9 +209,9 @@ def pr_events(facts: Iterable[PrFact], agent_ok: bool) -> tuple[Event, ...]:
     and is open or merged. ``pr_merged``: one merged and landed, none is open and the agent
     condition (``agent_ok``) holds; the key is the merged set. ``pr_closed_unmerged``: every
     counting pull request is closed (so none merged); the key is the whole set."""
-    readable = _readable(facts)
-    if not readable:
-        return ()
+    readable, unsure = _classify(facts)
+    if unsure or not readable:
+        return ()  # an unreadable pull request might change every event: drive nothing
     events = [Event("pr_opened", ONCE)]
     if any(f.draft is False and f.state in ("open", "merged") for f in readable):
         events.append(Event("pr_ready", ONCE))
@@ -206,7 +227,8 @@ def due_events(
     current: Iterable[Event], recorded: Collection[tuple[str, str]]
 ) -> tuple[Event, ...]:
     """The events of ``current`` whose ``(name, key)`` is not recorded yet (once per item)."""
-    return tuple(e for e in current if e.ident not in recorded)
+    seen = frozenset(recorded)  # one pass, however ``recorded`` is stored
+    return tuple(e for e in current if e.ident not in seen)
 
 
 def agent_events(agent: AgentFacts, phase: str | None = None) -> tuple[Event, ...]:
@@ -219,12 +241,13 @@ def agent_events(agent: AgentFacts, phase: str | None = None) -> tuple[Event, ..
         return ()
     key = f"{agent.agent_id}:{agent.run}"
     out: list[Event] = []
-    if agent.attention in BLOCKED_ATTENTION:
+    attention = agent.attention if isinstance(agent.attention, str) else None
+    if attention in BLOCKED_ATTENTION:
         out.append(Event("agent_blocked", key))
     if (
-        agent.attention in FAILED_ATTENTION
+        attention in FAILED_ATTENTION
         or agent.artifact_problem is True
-        or (agent.attention == "launch_failed" and phase in ("working", "in_review"))
+        or (attention == "launch_failed" and phase in ("working", "in_review"))
     ):
         out.append(Event("agent_failed", key))
     return tuple(out)
