@@ -187,12 +187,30 @@ def test_conflicting_duplicate_pr_ids_block_terminal_events() -> None:
     assert pr_events([pr("1", "closed"), pr("1", "merged", landed=True)], True) == ()
 
 
-def test_unreadable_pr_that_does_not_count_for_sure_is_ignored() -> None:
+def test_pr_that_does_not_count_for_sure_is_ignored_even_with_unreadable_state() -> None:
     facts = [pr("1", "merged", landed=True), pr("2", "weird", counts=False)]
-    assert pr_events(facts, True) == ()  # state unreadable: still unsure
+    assert "pr_merged" in names(pr_events(facts, True))
+    assert merge_wait(facts, True) is None
     assert "pr_merged" in names(
         pr_events([pr("1", "merged", landed=True), pr("2", counts=False)], True)
     )
+
+
+@pytest.mark.parametrize("state", ["weird", None, ["open"]])
+def test_counting_pr_with_unreadable_state_still_blocks(state: object) -> None:
+    facts = [pr("1", "merged", landed=True), PrFact("2", state, False, counts=True)]  # type: ignore[arg-type]
+    assert pr_events(facts, True) == ()
+    assert merge_wait(facts, True) == "others_open"
+
+
+def test_pr_with_non_bool_counts_and_bad_state_blocks() -> None:
+    facts = [pr("1", "merged", landed=True), PrFact("2", "weird", False, counts="no")]  # type: ignore[arg-type]
+    assert pr_events(facts, True) == ()
+
+
+@pytest.mark.parametrize("prs", [None, 5, "ab", {"a": 1}])
+def test_non_sequence_artifact_prs_is_unsettled(prs: object) -> None:
+    assert not agent_condition(finished(prs))  # type: ignore[arg-type]
 
 
 def test_unhashable_agent_values_do_not_crash() -> None:

@@ -139,13 +139,14 @@ def _classify(facts: Iterable[PrFact]) -> tuple[list[PrFact], bool]:
             isinstance(fact, PrFact)
             and isinstance(fact.pr_id, str)
             and fact.pr_id
-            and isinstance(fact.state, str)
-            and fact.state in PR_STATES
             and isinstance(fact.counts, bool)
         ):
             unsure = True
             continue
-        if fact.counts is not True:
+        if fact.counts is False:
+            continue  # decided before the state: it cannot block whatever its state says
+        if not (isinstance(fact.state, str) and fact.state in PR_STATES):
+            unsure = True
             continue
         if fact.pr_id in states:
             unsure = unsure or states[fact.pr_id] != fact.state
@@ -174,6 +175,8 @@ def agent_condition(agent: AgentFacts) -> bool:
         return agent.adoption == "none"
     if agent.live or agent.last_outcome != "done" or agent.artifact_valid is not True:
         return False
+    if not isinstance(agent.artifact_prs, (tuple, list)):
+        return False  # a container that cannot be read is not settled
     return all(_settled(entry) for entry in agent.artifact_prs)
 
 
