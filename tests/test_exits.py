@@ -432,6 +432,17 @@ def test_ticket_queue_partial_results_errors_are_capped_at_64() -> None:
     assert len(out.error["details"]["errors"]) == 64  # type: ignore[index]
 
 
+def test_ticket_queue_partial_results_drops_entries_that_reduce_to_empty() -> None:
+    out = checked(map_lower(queue_partial([{"details": {"x": 1}}, {"code": "a"}]), OTHER))
+    assert out.error["details"]["errors"] == [{"code": "a"}]  # type: ignore[index]
+
+
+def test_ticket_queue_partial_results_with_every_entry_dropped_keeps_an_empty_list() -> None:
+    out = checked(map_lower(queue_partial([7, {"details": {"x": 1}}]), OTHER))
+    assert out.error["code"] == "partial_results"  # type: ignore[index]
+    assert out.error["details"]["errors"] == []  # type: ignore[index]
+
+
 @pytest.mark.parametrize("errors", [[], "x", None, {"a": 1}])
 def test_ticket_queue_exit_12_without_errors_list_is_lower_failed(errors: Any) -> None:
     out = checked(map_lower(queue_partial(errors), OTHER))

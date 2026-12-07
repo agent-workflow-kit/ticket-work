@@ -191,14 +191,26 @@ def _error_entries(result: LowerResult) -> list[Any]:
                     entry[sanitize_text(key, limit=64)] = sanitize_text(
                         value, limit=_CANDIDATE_LIMIT
                     )
-            out.append(entry)
+            if entry:
+                out.append(entry)
     return out
+
+
+def _has_errors_list(result: LowerResult) -> bool:
+    data = result.data
+    raw = data.get("errors") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType]
+    return isinstance(raw, list) and len(raw) > 0  # pyright: ignore[reportUnknownArgumentType]
 
 
 def _exit_12(result: LowerResult, fail: LowerFailure) -> LowerOutcome:
     lower = fail.lower_code
-    if result.tool == "ticket-queue" and fail.lower_error is None and _error_entries(result):
-        # ticket-queue validate/refresh print the normal object with exit 12, no error key.
+    if result.tool == "ticket-queue" and fail.lower_error is None and _has_errors_list(result):
+        # Only ``refresh`` prints a normal object (no error key) with a non-empty ``errors``
+        # list on exit 12: that is partial_results with details.errors. Any other ticket-queue
+        # exit 12 without an error object (including ``validate``, which has ok/checks[], and a
+        # ``refresh`` board that ended truncated/disabled with an empty errors list) falls
+        # through to lower_failed.
+        # todo(#41): live-verify validate/refresh partial_results shapes
         return _error(
             "lower_failed",
             12,
