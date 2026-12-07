@@ -32,7 +32,7 @@ Acceptance criteria:
 
 ## Comments (untrusted)
 
-Comments: 0 shown, 0 omitted (other authors, edited, or written by automation).
+Comments: 0 shown, 0 omitted (other authors, edited, written by automation, or not fetched).
 
 ## Reminder
 

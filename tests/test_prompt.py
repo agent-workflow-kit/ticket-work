@@ -147,14 +147,105 @@ def test_neutralize_leaves_ordinary_text_alone() -> None:
         assert neutralize(text) == text
 
 
+_ORACLE_BLANKS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
+
+
+def _oracle_strip(text: str) -> str:
+    """Drop whitespace, controls, format characters, combining marks and blank letters."""
+    return "".join(
+        c
+        for c in text
+        if not (c.isspace() or ord(c) in _ORACLE_BLANKS or unicodedata.category(c)[0] in "CMZ")
+    )
+
+
 def _has_tag(text: str) -> bool:
     """An independent check: fold the whole text and look for a tag opener."""
-    kept = "".join(
-        c for c in text if not (unicodedata.category(c) in ("Cf", "Cc", "Zl", "Zp") and c != "\n")
-    )
-    folded = unicodedata.normalize("NFKC", kept).casefold()
-    folded = re.sub(r"\s+", "", folded)
-    return re.search(r"<[/\\⁄∕]?untrusted", folded) is not None
+    folded = _oracle_strip(unicodedata.normalize("NFKC", _oracle_strip(text)).casefold())
+    return re.search("[<‹〈⟨〈][/\\\\⁄∕⧸]?untrusted", folded) is not None
+
+
+_NEW_LT = ["‹", "〈", "⟨", "〈", "≮", "﹤", "＜"]
+_SLASH_VARIANTS = ["/", "\\", "⁄", "∕", "⧸", "／", "＼"]
+_PADS = [
+    " ",
+    "\n",
+    "\t",
+    "​",
+    "⁠",
+    "­",
+    "‮",
+    "́",
+    "̸",
+    "⃝",
+    "ः",
+    "ᅟ",
+    "ㅤ",
+    "️",
+    "͏",
+    "\U000e0001",
+    "\x00",
+]
+
+
+@pytest.mark.parametrize("lt", _NEW_LT)
+def test_every_angle_bracket_lookalike_opens_a_tag(lt: str) -> None:
+    for text in (f"{lt}untrusted", f"{lt}/untrusted", f'{lt}untrusted id="x">'):
+        out = neutralize(text)
+        assert out.startswith("&lt;"), repr(text)
+        assert not _has_tag(out)
+
+
+@pytest.mark.parametrize("slash", _SLASH_VARIANTS)
+def test_every_slash_variant_is_seen_in_a_closing_tag(slash: str) -> None:
+    out = neutralize(f"<{slash}untrusted>")
+    assert out.startswith("&lt;") and not _has_tag(out)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "</unt́rusted",
+        "<́untrusted",
+        "<́/untrusted",
+        "</̸untrusted",
+        "</untrusted́",
+        "<untrusted⃝",
+        "<ःuntrusted",
+        "<ः/unःtrusted",
+    ],
+)
+def test_combining_marks_inside_a_tag_do_not_hide_it(text: str) -> None:
+    out = neutralize(text)
+    assert out.startswith("&lt;") and not _has_tag(out)
+
+
+def _tag_lookalike(rng: random.Random) -> str:
+    def pad() -> str:
+        return "".join(rng.choice(_PADS) for _ in range(rng.randint(0, 2)))
+
+    parts = [rng.choice(["<", "＜", "﹤", *_NEW_LT]), pad()]
+    if rng.random() < 0.6:
+        parts += [rng.choice(_SLASH_VARIANTS), pad()]
+    for ch in "untrusted":
+        parts += [rng.choice([ch, ch.upper(), chr(ord(ch) - 0x61 + 0xFF41)]), pad()]
+    return "".join(parts)
+
+
+def test_property_neutralize_output_has_no_tag_lookalike() -> None:
+    rng = random.Random(1616)
+    filler = ["", "a ", "< ", "text\n", "x>", "<", "&lt;"]
+    for _ in range(3000):
+        raw = rng.choice(filler) + _tag_lookalike(rng) + rng.choice(filler) + _tag_lookalike(rng)
+        out = neutralize(raw)
+        assert "&lt;" in out, repr(raw)
+        assert not _has_tag(out), repr(raw)
+
+
+def test_neutralize_runs_before_the_sanitizer() -> None:
+    # The sanitizer would turn the zero width space into a visible marker and hide the tag.
+    assert P.clean_untrusted("</un​trusted", body=True, limit=100) == ("&lt;/un<U+200B>trusted")
+    assert P.clean_untrusted("<‮untrusted", body=False, limit=100) == "&lt;<U+202E>untrusted"
 
 
 # ---------------------------------------------------------------- fence property
@@ -529,6 +620,88 @@ def test_only_the_first_ten_comments_are_considered() -> None:
     assert built.comments_shown == 10 and "c10" not in built.prompt
 
 
+def _comment_totals(total: object, truncated: object, n: int = 1) -> dict[str, Any]:
+    t = ticket()
+    t["comments"] = {
+        "items": [comment(f"c{i}", id=str(i)) for i in range(n)],
+        "total": total,
+        "truncated": truncated,
+    }
+    return t
+
+
+def test_omitted_count_uses_the_total_of_ticketctl() -> None:
+    built = build_prompt(_comment_totals(50, True), FACTS, nonce=NONCE)
+    assert (built.comments_shown, built.comments_omitted) == (1, 49)
+    assert "Comments: 1 shown, 49 omitted" in built.prompt
+
+
+def test_omitted_count_is_the_larger_of_total_and_item_count() -> None:
+    t = ticket()
+    t["comments"]["total"] = 1  # inconsistent: the items omitted by trust count anyway
+    built = build_prompt(t, FACTS, trusted_authors=TRUSTED, nonce=NONCE)
+    assert (built.comments_shown, built.comments_omitted) == (2, 1)
+
+
+@pytest.mark.parametrize("total", [None, "50", -1, True, 1.5])
+def test_truncated_without_a_valid_total_says_at_least_one_more(total: object) -> None:
+    built = build_prompt(_comment_totals(total, True), FACTS, nonce=NONCE)
+    assert built.comments_omitted == 1
+    assert "Comments: 1 shown, at least 1 omitted" in built.prompt
+
+
+def test_untruncated_without_a_total_counts_only_the_items() -> None:
+    built = build_prompt(_comment_totals(None, False), FACTS, nonce=NONCE)
+    assert built.comments_omitted == 0
+    assert "Comments: 1 shown, 0 omitted" in built.prompt
+
+
+def test_ten_large_comments_build_and_go_to_the_input_file() -> None:
+    t = ticket()
+    t["comments"]["items"] = [comment("\U0001f600" * 65536, id=str(i)) for i in range(10)]
+    built = build_prompt(t, FACTS, nonce=NONCE)
+    assert built.comments_shown == 10
+    assert built.input_text is not None
+    assert len(built.input_text.encode()) > P.MAX_PROMPT_BYTES  # comments are capped apart
+    assert len(built.prompt.encode()) < P.INLINE_COMMENTS_LIMIT
+
+
+def test_a_comment_body_is_cut_to_65536_characters() -> None:
+    t = ticket()
+    t["comments"]["items"] = [comment("y" * 70000)]
+    built = build_prompt(t, FACTS, nonce=NONCE)
+    assert built.input_text is not None
+    match = re.search(
+        r'<untrusted source="comment"[^\n]*>\n(.*)\n</untrusted', built.input_text, re.S
+    )
+    assert match is not None
+    body = match.group(1)
+    assert len(body) == 65536 and body.endswith("<truncated>")
+
+
+def test_untrusted_text_is_cut_before_it_is_neutralized(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[int] = []
+
+    def record(text: str) -> str:
+        seen.append(len(text))
+        return text
+
+    monkeypatch.setattr(P, "neutralize", record)
+    assert P.clean_untrusted("a" * 10_000, body=True, limit=100) == "a" * 89 + "<truncated>"
+    assert seen == [201]
+    seen.clear()
+    big = "<" * 3_000_000
+    t = ticket(title=big)
+    t["comments"]["items"] = [comment(big)]
+    build_prompt(t, FACTS, nonce=NONCE)
+    assert 2 * 4096 + 1 in seen  # the title is a line
+    assert max(seen) == 2 * P.COMMENT_BODY_LIMIT + 1
+    seen.clear()
+    with pytest.raises(PromptTooLarge):
+        build_prompt(ticket(), FACTS, answer=big, nonce=NONCE)
+    assert max(seen) <= 2 * P.MAX_PROMPT_BYTES + 1
+
+
 def test_include_comments_false_has_no_comment_section() -> None:
     built = build_prompt(ticket(), FACTS, include_comments=False, nonce=NONCE)
     assert "Own comment." not in built.prompt and "Comments" not in built.prompt
@@ -560,6 +733,21 @@ def test_description_up_to_the_ticketctl_cap_is_kept_whole_when_it_fits() -> Non
 
 
 # ---------------------------------------------------------------- answer
+
+
+def test_unattended_rules_are_restated_after_the_last_untrusted_section() -> None:
+    built = build_prompt(ticket(), HEADLESS, trusted_authors=TRUSTED, answer="go on", nonce=NONCE)
+    marker = "Unattended run rules:"
+    assert built.prompt.count(marker) == 2
+    assert built.prompt.rindex(marker) > built.prompt.rindex(f'</untrusted id="{NONCE}">')
+    tail = built.prompt[built.prompt.rindex("## Reminder") :]
+    assert "report `blocked`" in tail and "credentials" in tail
+    assert tail.count("Never write the run token") == 1
+
+
+def test_interactive_prompt_has_no_unattended_rules() -> None:
+    built = build_prompt(ticket(), FACTS, answer="go on", nonce=NONCE)
+    assert "Unattended run rules:" not in built.prompt
 
 
 def test_resume_answer_is_fenced_with_facts_restated() -> None:
@@ -660,13 +848,25 @@ def test_prompts_directory_that_is_a_symlink_is_refused(tmp_path: Path) -> None:
     assert list(target.iterdir()) == []
 
 
-def test_loose_prompts_directory_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o770, 0o722])
+def test_group_or_other_writable_prompts_directory_is_refused(tmp_path: Path, mode: int) -> None:
     state = tmp_path / "state"
-    (state / "prompts").mkdir(parents=True, mode=0o755)
+    (state / "prompts").mkdir(parents=True)
     os.chmod(state, 0o700)
-    os.chmod(state / "prompts", 0o755)
-    with pytest.raises(StateError):
+    os.chmod(state / "prompts", mode)
+    with pytest.raises(StateError) as exc:
         P.write_prompt_file(state, "x")
+    assert exc.value.reason == "unsafe_state_dir"
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o700])
+def test_readable_but_not_writable_prompts_directory_is_accepted(tmp_path: Path, mode: int) -> None:
+    state = tmp_path / "state"
+    (state / "prompts").mkdir(parents=True)
+    os.chmod(state, 0o700)
+    os.chmod(state / "prompts", mode)
+    path = P.write_prompt_file(state, "x")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_symlinked_state_directory_is_refused(tmp_path: Path) -> None:

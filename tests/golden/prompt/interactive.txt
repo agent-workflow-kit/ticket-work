@@ -42,7 +42,7 @@ link DEMO-7 (Blocks): Gadget base
 
 ## Comments (untrusted)
 
-Comments: 2 shown, 1 omitted (other authors, edited, or written by automation).
+Comments: 2 shown, 1 omitted (other authors, edited, written by automation, or not fetched).
 
 Comment 1 (from your own account):
 <untrusted source="comment" id="0123456789abcdef0123456789abcdef">

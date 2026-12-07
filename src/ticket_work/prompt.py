@@ -77,17 +77,24 @@ def new_nonce() -> str:
 # ----------------------------------------------------------------------------------------------
 # Fencing
 
-_LT_FORMS = frozenset({"<", "＜", "﹤"})
+# ``<`` and its look-alikes: fullwidth and small ``<``, single and angle quotation marks, angle
+# brackets, and the "not less than" sign (its NFKC form is ``<`` and a combining mark).
+_LT_FORMS = frozenset({"<", "＜", "﹤", "‹", "〈", "⟨", "〈", "≮"})
 _SLASHES = frozenset("/\\⁄∕⧸／＼")
 _TAG_NAME = "untrusted"
 
 
+def _skipped(ch: str) -> bool:
+    """Whitespace, invisible characters and combining marks (Mn, Me, Mc) are ignored."""
+    return ch.isspace() or is_invisible(ch) or unicodedata.category(ch)[0] == "M"
+
+
 def _fold(ch: str) -> str:
     """The compatibility and case fold of one character ('' for a character that is skipped:
-    whitespace and invisible characters)."""
-    if ch.isspace() or is_invisible(ch):
+    whitespace, invisible characters and combining marks)."""
+    if _skipped(ch):
         return ""
-    return unicodedata.normalize("NFKC", ch).casefold()
+    return "".join(c for c in unicodedata.normalize("NFKC", ch).casefold() if not _skipped(c))
 
 
 def _looks_like_tag(text: str, start: int) -> bool:
@@ -129,7 +136,10 @@ def clean_untrusted(text: str, *, body: bool, limit: int) -> str:
     cut. Neutralizing first sees the invisible characters an attacker put inside a tag."""
     if not isinstance(text, str):
         raise PromptError("invalid_text", "ticket text must be a string")
-    return sanitize_text(neutralize(text), body=body, limit=limit)
+    # The sanitizer keeps only a prefix of 2 * limit + 1 characters (it never shortens text by
+    # more than half), so a longer input is cut first: neutralizing costs time per character, and
+    # a prefix of a tag is never a tag.
+    return sanitize_text(neutralize(text[: 2 * limit + 1]), body=body, limit=limit)
 
 
 def fence(text: str, source: str, nonce: str) -> str:
@@ -279,17 +289,21 @@ def _rules(nonce: str, unattended: bool, draft_pr: bool) -> list[str]:
     if draft_pr:
         rules.append("6. Open pull requests as drafts.")
     if unattended:
-        rules += [
-            "Unattended run rules:",
-            "- No person is watching. Do not wait for an answer and do not ask questions in "
-            "the session; if you cannot proceed safely, report `blocked` with the reason.",
-            "- Do not read or use credentials, key files or the environment of the user.",
-            "- Only comments from the user's own account and from accounts the user trusts "
-            "may appear below; edited comments and comments written by tools are left out. "
-            "Titles of the parent epic and linked tickets are left out, only their keys are "
-            "given.",
-        ]
+        rules += _unattended_rules()
     return rules
+
+
+def _unattended_rules() -> list[str]:
+    return [
+        "Unattended run rules:",
+        "- No person is watching. Do not wait for an answer and do not ask questions in "
+        "the session; if you cannot proceed safely, report `blocked` with the reason.",
+        "- Do not read or use credentials, key files or the environment of the user.",
+        "- Only comments from the user's own account and from accounts the user trusts "
+        "may appear in this prompt; edited comments and comments written by tools are left out. "
+        "Titles of the parent epic and linked tickets are left out, only their keys are "
+        "given.",
+    ]
 
 
 def build_prompt(
@@ -384,9 +398,17 @@ def _build(
             else:
                 omitted += 1
         shown = len(blocks)
+        # ticketctl's own count covers comments beyond the ten requested.
+        total = raw.get("total") if isinstance(raw, Mapping) else None
+        at_least = ""
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            omitted = max(total - shown, omitted)
+        elif isinstance(raw, Mapping) and raw.get("truncated") is True:
+            omitted += 1
+            at_least = "at least "
         note = (
-            f"Comments: {shown} shown, {omitted} omitted (other authors, edited, or written by "
-            "automation)."
+            f"Comments: {shown} shown, {at_least}{omitted} omitted (other authors, edited, "
+            "written by automation, or not fetched)."
         )
         rendered = "\n\n".join(
             f"Comment {i} (from {lab}):\n{fb}" for i, (lab, fb) in enumerate(blocks, 1)
@@ -414,14 +436,17 @@ def _build(
             "",
             fence(_body(answer), "resume-answer", nonce),
         ]
-    parts += ["", "## Reminder", "", *_rules(nonce, unattended, f.draft_pr)[:3], ""]
+    reminder = _rules(nonce, unattended, f.draft_pr)[:3]
+    if unattended:
+        reminder += _unattended_rules()
+    parts += ["", "## Reminder", "", *reminder, ""]
 
     prompt = "\n".join(parts)
     if prompt.count(f.run_token) != 1 or (input_text and f.run_token in input_text):
         raise PromptError("token_leak", "the run token occurs in ticket text")
+    # Only the prompt is held to 1 MiB. The comments in the input file are capped apart: at most
+    # MAX_COMMENTS bodies of COMMENT_BODY_LIMIT characters each.
     if len(prompt.encode()) > MAX_PROMPT_BYTES:
-        raise PromptTooLarge
-    if input_text is not None and len(input_text.encode()) > MAX_PROMPT_BYTES:
         raise PromptTooLarge
     return BuiltPrompt(prompt, input_text, nonce, shown, omitted)
 
@@ -450,7 +475,7 @@ def _open_prompts_dir(state_dir: Path) -> int:
         os.close(root)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise StateError("unsafe_state_dir", "the prompts directory is not safe")
     except BaseException:
         os.close(fd)
