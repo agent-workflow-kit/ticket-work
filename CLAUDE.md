@@ -19,7 +19,7 @@ It must work fully standalone at a terminal: it never depends on the harness (`a
 - Never import sibling repos. Read their docs and schemas by path only. Copying a sibling's schema files into `tests/` pinned to a version is allowed.
 - No upward awareness: this tool never knows about, or behaves differently for, tools that call it. Behavior may differ only by explicit arguments.
 - Interface first: write `docs/interface.md` and `schemas/` before implementation.
-- Semver. A breaking interface change is, before 1.0, a `feat` commit whose title names the break (never `!` before 1.0), and from 1.0 on a `!` commit; the title becomes the changelog line (details go in the PR body). Either way, update `awkit-docs/interface-registry.md`. Never hand-edit CHANGELOG.md or the version.
+- Semver. A breaking interface change is, before 1.0, a `feat` commit whose title names the break (never `!` before 1.0), and from 1.0 on a `!` commit; the title becomes the changelog line (details go in the PR body). Either way, update `awkit-docs/interface-registry.md`. Never hand-edit CHANGELOG.md or the version. The plugin manifest version (`plugin/.claude-plugin/plugin.json`) is release-owned too: the release job bumps it with `pyproject.toml` (`version_variables`); never edit it by hand.
 - Run `make verify` before every commit; it must pass.
 - All subprocess and HTTP calls go through `src/ticket_work/gateway.py` so tests can substitute fakes.
 - Never run destructive git commands (reset, checkout of files, clean, restore, forced push). Never kill processes by name or pattern; only exact PIDs the tool started, or process groups it created for hooks.

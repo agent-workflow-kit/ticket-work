@@ -45,6 +45,22 @@ def test_manifest() -> None:
     assert isinstance(manifest["description"], str) and manifest["description"]
 
 
+MANIFEST_RELPATH = "plugin/.claude-plugin/plugin.json"
+
+
+def test_manifest_version_equals_package_version() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    manifest = json.loads((ROOT / MANIFEST_RELPATH).read_text())
+    assert manifest["version"] == project["project"]["version"]
+
+
+def test_release_config_bumps_manifest_version() -> None:
+    # The release job owns the manifest version; without this entry it would lag every release.
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    release = project["tool"]["semantic_release"]
+    assert f"{MANIFEST_RELPATH}:version" in release["version_variables"]
+
+
 def test_skill_frontmatter_and_name() -> None:
     meta, _ = frontmatter(SKILL)
     assert meta["name"] == "implement-ticket" == SKILL.parent.name
