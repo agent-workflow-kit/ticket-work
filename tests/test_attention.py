@@ -77,7 +77,6 @@ def test_hostile_text_is_sanitized_and_bounded() -> None:
         ("restore_failed", None),
         ("candidate_link", {"pr_ids": []}),
         ("candidate_link", {"pr_ids": "pr#1"}),
-        ("candidate_link", {"pr_ids": ["x"] * 3 + [str(i) for i in range(at.MAX_IDS)]}),
         ("candidate_link", {"pr_ids": [1]}),
         ("agent_failed", {"__proto__": "x"}),
         (
@@ -103,6 +102,45 @@ def test_detail_shapes() -> None:
         "code": "lease_held_long"
     }
     assert at.clean_detail("sync_failed", {}) is None
+
+
+def test_id_lists_are_truncated_to_the_first_sorted_unique_ids() -> None:
+    ids = [f"p{i:03d}" for i in range(at.MAX_IDS + 1)] * 2
+    for reason in ("superseded", "candidate_link"):
+        out = at.clean_detail(reason, {"pr_ids": ids})
+        assert out == {"pr_ids": sorted(set(ids))[: at.MAX_IDS]}
+        assert len(out["pr_ids"]) == at.MAX_IDS  # type: ignore[index]
+    with pytest.raises(AttentionError):
+        at.clean_detail("candidate_link", {"pr_ids": []})
+
+
+def test_rule_failed_blank_reason_falls_back_to_failed() -> None:
+    for blank in ("", "   ", " \n\t "):
+        assert at.clean_detail("rule_failed", {"event": "started", "reason": blank}) == {
+            "event": "started",
+            "reason": "failed",
+        }
+    # the event is still required, and a non-string reason is still refused
+    with pytest.raises(AttentionError):
+        at.clean_detail("rule_failed", {"reason": "x"})
+    with pytest.raises(AttentionError):
+        at.clean_detail("rule_failed", {"event": "started", "reason": 5})
+
+
+def test_teardown_refused_detail_carries_holders() -> None:
+    assert at.clean_detail("teardown_refused", {"code": "held", "holders": ["b", "a", "b"]}) == {
+        "code": "held",
+        "holders": ["a", "b"],
+    }
+    assert at.clean_detail("teardown_refused", {"holders": ["a"]}) == {"holders": ["a"]}
+    assert at.clean_detail("teardown_refused", "dirty") == {"code": "dirty"}
+    many = [f"a{i:03d}" for i in range(at.MAX_IDS + 5)]
+    out = at.clean_detail("teardown_refused", {"code": "held", "holders": many})
+    assert out is not None and out["holders"] == many[: at.MAX_IDS]
+    with pytest.raises(AttentionError):
+        at.clean_detail("teardown_refused", {"holders": []})
+    with pytest.raises(AttentionError):
+        at.clean_detail("pr_idle", {"holders": ["a"]})
 
 
 # --- pull request rules -------------------------------------------------------------------------
@@ -185,14 +223,21 @@ def test_agent_failed_other_causes_and_clears() -> None:
     with pytest.raises(AttentionError):
         at.agent_failed(bad, "working", artifact_code="other")
     nopr = AgentFacts(last_outcome="done", artifact_valid=False)
-    assert at.agent_failed(nopr, "working", no_pr_after_done=True) == Hold(
-        {"code": "no_pull_request"}
-    )
+    assert at.agent_failed(nopr, "working", no_pr_after_done=True) == Hold({"code": "no_pr"})
     assert at.agent_failed(nopr, "working") is None
     # a later run that is live, or done with a valid artifact, clears it
     assert at.agent_failed(AgentFacts(attention="failed", live=True), "working") is None
     ok = AgentFacts(attention="failed", last_outcome="done", artifact_valid=True)
-    assert at.agent_failed(ok, "working", no_pr_after_done=True) is None
+    assert at.agent_failed(ok, "working") is None
+
+
+def test_no_pr_after_done_holds_with_a_valid_artifact_and_live_clears_it() -> None:
+    done = AgentFacts(last_outcome="done", artifact_valid=True)
+    assert at.agent_failed(done, "working", no_pr_after_done=True) == Hold({"code": "no_pr"})
+    assert at.agent_failed(done, "in_review", no_pr_after_done=True) == Hold({"code": "no_pr"})
+    assert at.agent_failed(done, "working") is None
+    live = AgentFacts(last_outcome="done", artifact_valid=True, live=True)
+    assert at.agent_failed(live, "working", no_pr_after_done=True) is None
 
 
 def test_job_held() -> None:
@@ -252,24 +297,16 @@ def test_active_only_reasons_use_scope_active() -> None:
     ("trigger", "reasons"),
     [
         (Trigger.RESTART, ["restore_failed", "pending_expired"]),
-        (
-            Trigger.STOP,
-            [
-                "restore_failed",
-                "pr_closed_unmerged",
-                "job_failed",
-                "pending_expired",
-                "sprint_failed",
-                "rule_failed",
-            ],
-        ),
+        (Trigger.STOP_ACTIVE, [r for r in at.REASONS if r != "teardown_refused"]),
+        (Trigger.STOP_FAILED, list(at.REASONS)),
+        (Trigger.STOP_MERGED, ["teardown_refused", "rule_failed"]),
         (Trigger.JOB_ADDED, ["job_failed"]),
         (Trigger.SYNC_OK, ["sync_failed"]),
         (Trigger.TEARDOWN_DONE, ["teardown_refused"]),
         (Trigger.MERGED, ["sprint_failed"]),
         (Trigger.CLAIM_HELD, ["claim_lost"]),
         (Trigger.AGENT_FOUND, ["agent_missing"]),
-        (Trigger.LEFT_ACTIVE, ["ticket_diverged", "claim_lost"]),
+        (Trigger.LEFT_ACTIVE, ["ticket_diverged"]),
     ],
 )
 def test_clear_table(trigger: Trigger, reasons: list[str]) -> None:

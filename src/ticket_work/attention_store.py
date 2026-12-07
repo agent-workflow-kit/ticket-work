@@ -104,8 +104,8 @@ def _fire(
 ) -> None:
     ref = WorkRef(
         work_id=row[0],
-        repo=row[4] if row[4] is not None else "",
-        board=row[3] if row[3] is not None else "",
+        repo=row[4],
+        board=row[3],
         site=row[1],
         key=row[2],
         phase=row[5],
@@ -113,6 +113,24 @@ def _fire(
     )
     payload = build_payload("post-attention", ref, reason=reason, dedupe_key=f"{row[0]}:{reason}")
     outbox.enqueue(conn, "post-attention", payload, state_dir=state_dir)
+
+
+def _fires(entries: list[dict[str, Any]], reason: str, clean: dict[str, Any] | None) -> int:
+    """How many ``post-attention`` events setting ``reason`` to ``clean`` fires on ``entries``."""
+    current = next((e for e in entries if e["reason"] == reason), None)
+    if current is not None and current["detail"] == clean:
+        return 0
+    if reason == "candidate_link":
+        before = set((current["detail"] or {}).get("pr_ids", ())) if current else set()
+        return len(set((clean or {}).get("pr_ids", ())) - before)
+    return 1 if current is None else 0
+
+
+def _require_hook_fields(row: Any) -> None:
+    if row[4] is None:
+        raise AttentionError("no_repo", "the work item has no repository, so no hook can fire")
+    if row[3] is None:
+        raise AttentionError("no_board", "the work item has no board, so no hook can fire")
 
 
 def set_attention(
@@ -130,13 +148,16 @@ def set_attention(
     Added: the entry is stored with ``since`` and one ``post-attention`` event is enqueued (one
     per added ``pr_id`` for ``candidate_link``). Already set with another detail: the detail is
     replaced, ``since`` stays, nothing fires (``candidate_link``: one event per ``pr_id`` newly in
-    the detail). Same detail: nothing."""
+    the detail). Same detail: nothing. An item with no repository or board cannot fire the hook:
+    a set that would fire raises ``AttentionError`` (``no_repo``, ``no_board``) before any write."""
     _require_transaction(conn)
     rules.check_reason(reason)
     clean = rules.clean_detail(reason, detail)
     row, entries = _load(conn, work_id)
     if not rules.allowed_in_phase(reason, row[5]):
         return SKIPPED
+    if _fires(entries, reason, clean):
+        _require_hook_fields(row)
     stamp = now or _now()
     current = next((e for e in entries if e["reason"] == reason), None)
     if current is not None and current["detail"] == clean:
@@ -198,8 +219,14 @@ def reconcile(
     ``REASONS`` order; reasons not listed are untouched. Returns ``{reason: outcome}`` for the
     ones that changed (``added``, ``updated``, ``cleared``)."""
     _require_transaction(conn)
+    ordered = rules.holds_sorted(holds)
+    row, entries = _load(conn, work_id)
+    for reason, hold in ordered:  # refuse before the first write
+        if hold is not None and rules.allowed_in_phase(reason, row[5]):
+            if _fires(entries, reason, rules.clean_detail(reason, hold.detail)):
+                _require_hook_fields(row)
     changed: dict[str, str] = {}
-    for reason, hold in rules.holds_sorted(holds):
+    for reason, hold in ordered:
         if hold is None:
             if clear_attention(conn, work_id, reason, now=now):
                 changed[reason] = "cleared"

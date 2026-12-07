@@ -14,7 +14,6 @@ from tests.helpers import validate_against
 from ticket_work import attention_store as ast
 from ticket_work import outbox
 from ticket_work.attention import AttentionError, Hold, Trigger
-from ticket_work.hooks import HookError
 from ticket_work.statedir import StateError
 from ticket_work.store import Store
 
@@ -170,7 +169,7 @@ def test_writers_refuse_to_run_outside_a_transaction(item: Store) -> None:
     with pytest.raises(AttentionError):
         ast.clear_attention(item.conn, WID, "pr_idle")
     with pytest.raises(AttentionError):
-        ast.clear_on(item.conn, WID, Trigger.STOP)
+        ast.clear_on(item.conn, WID, Trigger.STOP_ACTIVE)
     with pytest.raises(AttentionError):
         ast.reconcile(item.conn, WID, {}, actor=ACTOR)
 
@@ -215,11 +214,57 @@ def test_a_failure_in_the_caller_after_the_writer_rolls_back(item: Store) -> Non
     assert entries(item) == [] and events(item) == []
 
 
-def test_item_without_a_repository_cannot_fire_and_rolls_back(store: Store) -> None:
+def test_item_without_a_repository_is_an_attention_error_and_writes_nothing(store: Store) -> None:
     add_item(store, "main:NOREPO-1", repo=None)
-    with pytest.raises(HookError):
+    with pytest.raises(AttentionError) as info:
         put(store, "pr_idle", wid="main:NOREPO-1")
+    assert info.value.code == "no_repo"
     assert entries(store, "main:NOREPO-1") == []
+    assert events(store) == []
+
+
+def test_item_without_a_board_is_an_attention_error_and_writes_nothing(store: Store) -> None:
+    add_item(store, "main:NOBOARD-1", board=None)
+    with pytest.raises(AttentionError) as info:
+        put(store, "pr_idle", wid="main:NOBOARD-1")
+    assert info.value.code == "no_board"
+    assert entries(store, "main:NOBOARD-1") == []
+
+
+def test_reconcile_on_a_repo_less_item_refuses_a_set_but_not_a_clear(store: Store) -> None:
+    wid = "main:NOREPO-2"
+    add_item(
+        store,
+        wid,
+        repo=None,
+        attention=json.dumps([{"reason": "pr_idle", "detail": None, "since": T1}]),
+    )
+    with store.transaction() as conn:  # clear-only change: no hook needed
+        assert ast.reconcile(conn, wid, {"pr_idle": None}, actor=ACTOR, now=T2) == {
+            "pr_idle": "cleared"
+        }
+    add_item(store, "main:NOREPO-3", repo=None)
+    with pytest.raises(AttentionError) as info:
+        with store.transaction() as conn:
+            ast.reconcile(
+                conn,
+                "main:NOREPO-3",
+                {"restore_failed": Hold({"code": "step_failed"}), "pr_idle": Hold()},
+                actor=ACTOR,
+                now=T2,
+            )
+    assert info.value.code == "no_repo"
+    assert entries(store, "main:NOREPO-3") == []
+
+
+def test_long_id_lists_do_not_block_a_reconcile(item: Store) -> None:
+    ids = [f"p{i:03d}" for i in range(70)]
+    with item.transaction() as conn:
+        changed = ast.reconcile(conn, WID, {"candidate_link": Hold({"pr_ids": ids})}, actor=ACTOR)
+    assert changed == {"candidate_link": "added"}
+    ((_, detail, _),) = entries(item)
+    assert detail == {"pr_ids": ids[:64]}
+    assert len(events(item)) == 64
 
 
 class LostLease:

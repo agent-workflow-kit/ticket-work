@@ -16,7 +16,9 @@ store. The store writers (one transaction under the caller's lease) are in ``att
 Detail shapes (the schemas leave the object open; these are ticket-work's choice):
 
 * ``rule_failed``: ``{event, reason}`` (the shape the interface names).
-* ``candidate_link`` and ``superseded``: ``{pr_ids}`` (sorted, unique, at most ``MAX_IDS``).
+* ``candidate_link`` and ``superseded``: ``{pr_ids}`` (sorted, unique; a longer list is cut to
+  its first ``MAX_IDS``, never refused).
+* ``teardown_refused``: ``{code, holders}``, either optional; ``holders`` is an id list as above.
 * ``restore_failed``: ``{code}`` from the closed list ``RESTORE_FAILED_CODES``.
 * ``sync_failed``: ``{step, code}``, either key optional (``{code: lease_held_long}`` alone).
 * every other reason: ``None`` or ``{code}`` (a short token such as ``artifact_invalid``).
@@ -90,10 +92,11 @@ def check_reason(reason: object) -> str:
 
 # reason -> {key: (kind, required)}; kind is ``text``, ``event``, ``restore`` or ``ids``.
 _SHAPES: Final[dict[str, dict[str, tuple[str, bool]]]] = {
-    "rule_failed": {"event": ("event", True), "reason": ("text", True)},
+    "rule_failed": {"event": ("event", True), "reason": ("reason", True)},
     "candidate_link": {"pr_ids": ("ids", True)},
     "superseded": {"pr_ids": ("ids", False)},
     "restore_failed": {"code": ("restore", True)},
+    "teardown_refused": {"code": ("text", False), "holders": ("ids", False)},
     "sync_failed": {"step": ("text", False), "code": ("text", False)},
 }
 _DEFAULT_SHAPE: Final = {"code": ("text", False)}
@@ -111,6 +114,10 @@ def _text(value: object) -> str:
 def _value(kind: str, value: object) -> object:
     if kind == "text":
         return _text(value)
+    if kind == "reason":
+        if not isinstance(value, str):
+            raise AttentionError("invalid_detail", "a detail text is not a string")
+        return sanitize_text(value, limit=TEXT_LIMIT).strip() or "failed"
     if kind == "event":
         if not isinstance(value, str) or value not in EVENT_NAMES:
             raise AttentionError("invalid_detail", "not a status-map event")
@@ -122,9 +129,9 @@ def _value(kind: str, value: object) -> object:
     if not isinstance(value, (list, tuple, set, frozenset)):
         raise AttentionError("invalid_detail", "a detail id list is not a list")
     ids = sorted({_text(item) for item in value})
-    if not ids or len(ids) > MAX_IDS:
-        raise AttentionError("invalid_detail", "a detail id list is empty or too long")
-    return ids
+    if not ids:
+        raise AttentionError("invalid_detail", "a detail id list is empty")
+    return ids[:MAX_IDS]
 
 
 def clean_detail(reason: str, detail: object) -> dict[str, Any] | None:
@@ -253,10 +260,12 @@ def agent_failed(
     """The agent failed (attention ``failed``, ``timeout``, ``lost``, ``unreported``), is
     ``launch_failed`` in ``working`` or ``in_review``, its artifact is invalid or missing
     (``artifact_code``: ``artifact_invalid`` or ``artifact_missing``), or no pull request exists
-    after ``done`` (``no_pr_after_done``). A later run that is live, or ``done`` with a valid
-    artifact, clears it."""
-    if agent.live is True or (agent.last_outcome == "done" and agent.artifact_valid is True):
+    after ``done`` (``no_pr_after_done``, detail ``no_pr``, also with a valid artifact). A later
+    run that is live, or ``done`` with a valid artifact and a pull request, clears it."""
+    if agent.live is True:
         return None
+    if agent.last_outcome == "done" and agent.artifact_valid is True:
+        return Hold({"code": "no_pr"}) if no_pr_after_done else None
     if artifact_code not in ("artifact_invalid", "artifact_missing"):
         raise AttentionError("invalid_detail", "not an artifact problem code")
     code: str | None = None
@@ -267,7 +276,7 @@ def agent_failed(
     elif agent.artifact_problem is True:
         code = artifact_code
     elif no_pr_after_done:
-        code = "no_pull_request"
+        code = "no_pr"
     return Hold({"code": code}) if code is not None else None
 
 
@@ -317,7 +326,9 @@ class Trigger(enum.Enum):
     """A moment at which the interface clears reasons outright."""
 
     RESTART = "restart"  # start of a stopped or failed item
-    STOP = "stop"
+    STOP_ACTIVE = "stop_active"  # stop of a starting, working or in_review item
+    STOP_FAILED = "stop_failed"  # stop of a failed item (the dismissal)
+    STOP_MERGED = "stop_merged"  # stop of a merged item with outstanding cleanup
     JOB_ADDED = "job_added"  # resume added a new job
     SYNC_OK = "sync_ok"  # the next sync handled the item without error
     TEARDOWN_DONE = "teardown_done"
@@ -329,21 +340,16 @@ class Trigger(enum.Enum):
 
 CLEARS_ON: Final[dict[Trigger, tuple[str, ...]]] = {
     Trigger.RESTART: ("restore_failed", "pending_expired"),
-    Trigger.STOP: (
-        "restore_failed",
-        "pr_closed_unmerged",
-        "job_failed",
-        "pending_expired",
-        "sprint_failed",
-        "rule_failed",
-    ),
+    Trigger.STOP_ACTIVE: tuple(r for r in REASONS if r != "teardown_refused"),
+    Trigger.STOP_FAILED: REASONS,
+    Trigger.STOP_MERGED: ("teardown_refused", "rule_failed"),
     Trigger.JOB_ADDED: ("job_failed",),
     Trigger.SYNC_OK: ("sync_failed",),
     Trigger.TEARDOWN_DONE: ("teardown_refused",),
     Trigger.MERGED: ("sprint_failed",),
     Trigger.CLAIM_HELD: ("claim_lost",),
     Trigger.AGENT_FOUND: ("agent_missing",),
-    Trigger.LEFT_ACTIVE: tuple(r for r in REASONS if r in ACTIVE_ONLY),
+    Trigger.LEFT_ACTIVE: ("ticket_diverged",),
 }
 
 
