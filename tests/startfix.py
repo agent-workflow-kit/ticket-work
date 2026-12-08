@@ -170,8 +170,8 @@ class StartEnv:
 
         original = cli.build_start_services
 
-        def build(args: Any, context: Any) -> Any:
-            services = original(args, context)
+        def build(args: Any, context: Any, **kwargs: Any) -> Any:
+            services = original(args, context, **kwargs)
             for name, value in over.items():
                 setattr(services, name, value)
             return services

@@ -266,6 +266,17 @@ class Services:
         return self.actor.startswith("human:")
 
 
+@dataclass(frozen=True)
+class PendingOrigin:
+    """What a confirmed pending start keeps of the original start (Pending confirmations): the
+    ``unattended`` flag and the starter's ``actor`` come from the record, never from the
+    confirmer; the confirmer's actor still signs the writes."""
+
+    actor: str
+    unattended: bool
+    hint: str | None = None
+
+
 @dataclass
 class Candidate:
     """A claimed ticket (steps 0 to 2). ``claim`` is ticket-queue's claim object verbatim and
@@ -372,6 +383,10 @@ class Start:
         self.decision_ids: list[str] = list(services.decision_ids)
         self._me: dict[str, str | None] = {}
         self._prompted = False
+        # set by ``confirm`` (pendingcmd.py): the record this start continues, and the
+        # ``pre-`` hooks it skips (the one that escalated is not asked again)
+        self.origin: PendingOrigin | None = None
+        self.skip_hooks: frozenset[str] = frozenset()
 
     # --- driver ---------------------------------------------------------------------------------
 
@@ -821,6 +836,8 @@ class Start:
 
     def _modes(self, repo_id: str | None) -> tuple[str, bool]:
         mode = self.cfg.effective("agent.mode", repo_id=repo_id, flag=self.req.mode)
+        if self.origin is not None:
+            return mode, self.origin.unattended
         return mode, preconditions.is_unattended(mode, self.svc.actor)
 
     def _check_reporter(
@@ -1253,7 +1270,7 @@ class Start:
             "model": self.cfg.effective("agent.model", repo_id=repo),
             "timeout": self.cfg.effective("agent.timeout", repo_id=repo),
             "unattended": unattended,
-            "actor": self.svc.actor,
+            "actor": self.origin.actor if self.origin is not None else self.svc.actor,
             "decision_ids": list(self.decision_ids),
         }
         hashes = {w.name: w.plan.sha256 for w in writes}
@@ -1378,14 +1395,18 @@ class Start:
         write. Returns the vetoing or escalating result (a veto wins) and the gate signal."""
         item = prep.cand.item
         phase = str(item["phase"]) if item is not None else None
-        enqueue = self.svc.hooks.run_pre(
-            "pre-enqueue", build_payload("pre-enqueue", self._ref(prep, phase))
-        )
-        self._add_decisions(enqueue)
-        results = [enqueue]
+        results: list[PreResult] = []
+        if "pre-enqueue" not in self.skip_hooks:
+            enqueue = self.svc.hooks.run_pre(
+                "pre-enqueue", build_payload("pre-enqueue", self._ref(prep, phase))
+            )
+            self._add_decisions(enqueue)
+            results.append(enqueue)
         gates: list[bool] = []
-        if enqueue.verdict != "veto":
+        if not results or results[0].verdict != "veto":
             for write in prep.writes:
+                if "pre-transition" in self.skip_hooks:
+                    break
                 result = self._pre_transition(prep, write, phase)
                 results.append(result)
                 gates.append(result.gate_allows)
@@ -1549,7 +1570,12 @@ class Start:
         pending_id = self._store_pending(prep, escalated_by=escalated_by)
         return self._pending_output(prep, pending_id)
 
-    def _store_pending(self, prep: Prepared, *, escalated_by: str | None) -> str:
+    def _store_pending(
+        self, prep: Prepared, *, escalated_by: str | None, supersedes: str | None = None
+    ) -> str:
+        """The pending start and the item in phase ``pending``, in one transaction. ``supersedes``
+        (the id of the record this one replaces) is marked ``rejected`` in the same transaction,
+        so a crash never leaves two open records of one item."""
         assert self.svc.store is not None and self.lease is not None
         cand = prep.cand
         expiry = durations.parse_duration(self.data["pending"]["start_expiry"])
@@ -1562,7 +1588,12 @@ class Start:
             "previous": prep.previous,
             "intent": prep.intent,
         }
+        if cand.restart:
+            details["restart"] = True
+        if self.origin is not None and self.origin.hint is not None and escalated_by == "ticketctl":
+            details["hint"] = self.origin.hint
         summary = f"Start {prep.key} in {prep.repo} (board {prep.board_name}, mode {prep.mode})"
+        starter = self.origin.actor if self.origin is not None else self.svc.actor
         with self.svc.store.transaction(self.lease) as conn:
             self._store_item(
                 conn, prep, "pending", {"steps": [], "started_status": None, "job": None}
@@ -1571,7 +1602,7 @@ class Start:
                 conn,
                 cand.work_id,
                 action="start",
-                actor=self.svc.actor,
+                actor=starter,
                 summary=sanitize_text(summary, limit=1024),
                 expires_in=expiry,
                 plan_sha256=prep.plan_hashes,
@@ -1581,6 +1612,17 @@ class Start:
                 rule="started",
                 escalated_by=escalated_by,
             )
+            if supersedes is not None:
+                workstore.update_pending(
+                    conn,
+                    supersedes,
+                    status="rejected",
+                    resolved=workstore.now_ts(),
+                    details={
+                        **workstore.pending_details(conn, supersedes),
+                        "superseded_by": pending_id,
+                    },
+                )
             self._enqueue_pending_hook(conn, prep, pending_id, expiry, summary, "pending")
         return pending_id
 
@@ -1924,6 +1966,9 @@ class Start:
             fresh = self.evaluate(cand, replan=True, queue_full=prep.queue_full)
         except Failure as exc:
             raise self._nothing_landed(prep, exc, pending_id) from exc
+        if pending_id is not None and self._differs_from_record(fresh, pending_id):
+            # a confirm never applies a plan the human did not see, not even with --yes
+            return self._back_to_pending(fresh, run, pending_id, escalated_by=None)
         if fresh.plan_hashes != prep.plan_hashes:
             blocking, gate = self.run_hooks_changed(fresh, prep)
         else:
@@ -1959,6 +2004,21 @@ class Start:
                 **{k: v for k, v in self._item_fields(fresh).items() if k != "title"},
             )
         return fresh
+
+    def _differs_from_record(self, fresh: Prepared, pending_id: str) -> bool:
+        """Whether a re-plan is not what the pending record stored (the same test as ``confirm``'s
+        stale check: an empty plan with the same launch summary is fine)."""
+        assert self.svc.store is not None
+        row = workstore.load_pending(self.svc.store.conn, pending_id)
+        assert row is not None
+        launch_same = fresh.launch_sha256 == row["launch_sha256"]
+        if fresh.empty and launch_same:
+            return False
+        try:
+            stored: Any = json.loads(row["plan_sha256"] or "{}")
+        except ValueError as exc:
+            raise StateError("state_corrupt", "the stored plan hashes are not valid") from exc
+        return fresh.plan_hashes != stored or not launch_same
 
     def _replan_later_write(
         self,
@@ -2129,20 +2189,7 @@ class Start:
         """Apply outcomes, exit 13 at the first write (or a hook escalation of a re-plan): nothing
         landed; the item returns from ``applying`` to ``pending`` (steps cleared, claim held)."""
         _ = run
-        new_id = self._store_pending(prep, escalated_by=escalated_by)
-        if pending_id is not None:
-            assert self.svc.store is not None and self.lease is not None
-            with self.svc.store.transaction(self.lease) as conn:
-                workstore.update_pending(
-                    conn,
-                    pending_id,
-                    status="rejected",
-                    resolved=workstore.now_ts(),
-                    details={
-                        **workstore.pending_details(conn, pending_id),
-                        "superseded_by": new_id,
-                    },
-                )
+        new_id = self._store_pending(prep, escalated_by=escalated_by, supersedes=pending_id)
         return self._pending_output(prep, new_id)
 
     # --- step 11: enqueue -----------------------------------------------------------------------

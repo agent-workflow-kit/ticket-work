@@ -56,6 +56,6 @@
     "new_pending",
     "warnings"
   ],
-  "description": "new_pending is set on exit 13 (stale plan or a hook escalated again).",
+  "description": "new_pending is set on exit 13 (stale plan or ticketctl escalation).",
   "title": "confirm --json"
 }

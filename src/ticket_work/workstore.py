@@ -270,6 +270,12 @@ def update_pending(conn: sqlite3.Connection, pending_id: str, **fields: Any) -> 
     conn.execute(f"UPDATE pending SET {assignments} WHERE id = ?", [*values.values(), pending_id])
 
 
+def load_pending(conn: sqlite3.Connection, pending_id: str) -> sqlite3.Row | None:
+    cursor = conn.execute("SELECT * FROM pending WHERE id = ?", (pending_id,))
+    cursor.row_factory = sqlite3.Row
+    return cursor.fetchone()
+
+
 def open_pending_ids(
     conn: sqlite3.Connection, work_id: str, action: str | None = None
 ) -> list[str]:
