@@ -272,7 +272,27 @@ def test_a_hook_that_floods_and_exits_13_vetoes_not_escalates(recorder: Recorder
     assert result.verdict == "veto"
     assert result.vetoed_by is not None
     assert result.vetoed_by.output_too_large
-    assert result.vetoed_by.exit_code == 13
+    # The status is its own 13 or -9 (the poll saw the flood before the exit): a race, so it is
+    # not asserted; see test_a_hook_that_floods_and_lingers_before_exit_13_is_killed_and_vetoes.
+    assert result.vetoed_by.exit_code in (13, -9)
+    assert not result.vetoed_by.escalated
+
+
+def test_a_hook_that_floods_and_lingers_before_exit_13_is_killed_and_vetoes(
+    recorder: Recorder,
+) -> None:
+    # Deterministic form of the race: the flood is over the cap while the leader is still alive,
+    # so the gateway kills the group and the status is -9, never the hook's own 13.
+    code = (
+        "import sys, time; sys.stdout.write('x' * 400000); sys.stdout.flush();"
+        " time.sleep(1.0); sys.exit(13)"
+    )
+    hooks = make_hooks(recorder, "pre-enqueue", [sh(code)])
+    result = hooks.run_pre("pre-enqueue", payload("pre-enqueue"))
+    assert result.verdict == "veto"
+    assert result.vetoed_by is not None
+    assert result.vetoed_by.output_too_large
+    assert result.vetoed_by.exit_code == -9
     assert not result.vetoed_by.escalated
 
 
