@@ -120,6 +120,7 @@ _DETAIL_CHECKS: dict[str, Callable[[Any], bool]] = {
     "plans": lambda v: isinstance(v, dict),
     "overrides": lambda v: isinstance(v, dict),
     "unattended": lambda v: isinstance(v, bool),
+    "restart": lambda v: isinstance(v, bool),
     "previous": _previous,
     "intent": _intent,
     "superseded_by": lambda v: _text(v, _PENDING_ID_RE),

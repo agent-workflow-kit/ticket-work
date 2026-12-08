@@ -1,7 +1,7 @@
 """Pending records: how one ends without being confirmed (``reject``, expiry), and the ``pending``
 command (docs/interface.md, Pending confirmations).
 
-``confirm`` is in ``pendingconfirm``. What every ending of a pending start has in common is
+``confirm`` is in ``pendingcmd``. What every ending of a pending start has in common is
 ``end_start``: the claim is released plainly (Claim release rules), the record becomes
 ``rejected`` or ``expired``, and the item ends in phase ``failed`` with ``restore_state: done``,
 all in one transaction after the release (the release is idempotent, so a crash between the two
@@ -25,7 +25,7 @@ from typing import Any
 
 from . import attention_store, durations, outbox, readside, workstore
 from .audit import Attempt
-from .claims import Claims, Outcome, decide, mark_released
+from .claims import ClaimError, Claims, Outcome, decide, mark_released
 from .hook_payloads import WorkRef, build_payload
 from .leases import Lease, Leases
 from .sanitize import sanitize_text
@@ -240,7 +240,13 @@ def expire_due(env: PendingEnv, leases: Leases) -> ExpireReport:
         with lease:
             try:
                 result = expire_record(env, lease, pending_id)
-            except (StateError, attention_store.AttentionError) as exc:
+            except (
+                StateError,
+                attention_store.AttentionError,
+                ClaimError,
+                sqlite3.Error,
+                OSError,
+            ) as exc:
                 report.errors.append((pending_id, str(getattr(exc, "reason", None) or "failed")))
                 continue
         if result == "expired":

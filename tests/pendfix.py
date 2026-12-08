@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,42 @@ def far_expiry(env: StartEnv, pid: str) -> None:
     env.store.conn.commit()
 
 
+_SPAWNED: list[subprocess.Popen[str]] = []
+
+
+def reap_spawned() -> None:
+    """Kill and reap the children a test started and did not wait for (an assertion failed while
+    they ran). Only the recorded handles are signaled."""
+    spawned = list(_SPAWNED)
+    _SPAWNED.clear()
+    for child in spawned:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=30)
+
+
+def _cpu_ticks(pid: int) -> int:
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    fields = stat.rpartition(")")[2].split()
+    return int(fields[11]) + int(fields[12])  # utime + stime
+
+
+def wait_blocked(*children: subprocess.Popen[str], timeout: float = 20.0) -> None:
+    """Wait until every child is alive and has stopped using the CPU (it is waiting on the lease
+    the test holds): its CPU time is above zero and does not grow over three samples."""
+    deadline = time.monotonic() + timeout
+    for child in children:
+        steady = 0
+        last = -1
+        while steady < 3:
+            assert child.poll() is None, "the child ended before it blocked on the lease"
+            assert time.monotonic() < deadline, "the child never blocked on the lease"
+            ticks = _cpu_ticks(child.pid)
+            steady = steady + 1 if ticks == last and ticks > 0 else 0
+            last = ticks
+            time.sleep(0.2)
+
+
 def popen(env: StartEnv, command: str, *args: str, actor: str = "human:t") -> subprocess.Popen[str]:
     """The real CLI in a child process, with the crash fault armed (``fakes.crash``). The caller
     waits for it (``finish``) and the handle's PID is the only one ever signaled."""
@@ -104,13 +141,15 @@ def popen(env: StartEnv, command: str, *args: str, actor: str = "human:t") -> su
         "TICKET_WORK_INSTANCE": INSTANCE,
         **env.fakes.child_env(),
     }
-    return subprocess.Popen(
+    child = subprocess.Popen(
         [sys.executable, "-m", "ticket_work", *env.args(command, *args, actor=actor)],
         env=child_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+    _SPAWNED.append(child)
+    return child
 
 
 def finish(child: subprocess.Popen[str], timeout: float = 120) -> tuple[int, str, str]:
@@ -160,6 +199,8 @@ __all__ = [
     "far_expiry",
     "finish",
     "popen",
+    "reap_spawned",
+    "wait_blocked",
     "confirm",
     "make_pending",
     "pending_golden",

@@ -383,7 +383,7 @@ class Start:
         self.decision_ids: list[str] = list(services.decision_ids)
         self._me: dict[str, str | None] = {}
         self._prompted = False
-        # set by ``confirm`` (pendingconfirm.py): the record this start continues, and the
+        # set by ``confirm`` (pendingcmd.py): the record this start continues, and the
         # ``pre-`` hooks it skips (the one that escalated is not asked again)
         self.origin: PendingOrigin | None = None
         self.skip_hooks: frozenset[str] = frozenset()
@@ -1588,6 +1588,8 @@ class Start:
             "previous": prep.previous,
             "intent": prep.intent,
         }
+        if cand.restart:
+            details["restart"] = True
         if self.origin is not None and self.origin.hint is not None and escalated_by == "ticketctl":
             details["hint"] = self.origin.hint
         summary = f"Start {prep.key} in {prep.repo} (board {prep.board_name}, mode {prep.mode})"
@@ -1964,6 +1966,9 @@ class Start:
             fresh = self.evaluate(cand, replan=True, queue_full=prep.queue_full)
         except Failure as exc:
             raise self._nothing_landed(prep, exc, pending_id) from exc
+        if pending_id is not None and self._differs_from_record(fresh, pending_id):
+            # a confirm never applies a plan the human did not see, not even with --yes
+            return self._back_to_pending(fresh, run, pending_id, escalated_by=None)
         if fresh.plan_hashes != prep.plan_hashes:
             blocking, gate = self.run_hooks_changed(fresh, prep)
         else:
@@ -1999,6 +2004,21 @@ class Start:
                 **{k: v for k, v in self._item_fields(fresh).items() if k != "title"},
             )
         return fresh
+
+    def _differs_from_record(self, fresh: Prepared, pending_id: str) -> bool:
+        """Whether a re-plan is not what the pending record stored (the same test as ``confirm``'s
+        stale check: an empty plan with the same launch summary is fine)."""
+        assert self.svc.store is not None
+        row = workstore.load_pending(self.svc.store.conn, pending_id)
+        assert row is not None
+        launch_same = fresh.launch_sha256 == row["launch_sha256"]
+        if fresh.empty and launch_same:
+            return False
+        try:
+            stored: Any = json.loads(row["plan_sha256"] or "{}")
+        except ValueError as exc:
+            raise StateError("state_corrupt", "the stored plan hashes are not valid") from exc
+        return fresh.plan_hashes != stored or not launch_same
 
     def _replan_later_write(
         self,

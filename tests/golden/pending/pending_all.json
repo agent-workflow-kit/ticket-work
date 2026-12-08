@@ -85,6 +85,7 @@
           "sprint_ids": [],
           "status": "To Do"
         },
+        "restart": true,
         "unattended": true
       },
       "escalated_by": null,

@@ -1554,6 +1554,10 @@
         "unattended": {
           "type": "boolean"
         },
+        "restart": {
+          "type": "boolean",
+          "description": "A start pending of a restart (a stopped or failed item) stores true."
+        },
         "previous": {
           "oneOf": [
             {

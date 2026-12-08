@@ -6,21 +6,33 @@ first one did."""
 from __future__ import annotations
 
 import json
-import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env
-from tests.pendfix import ask_env, far_expiry, finish, make_pending, popen
+from tests.pendfix import (
+    ask_env,
+    far_expiry,
+    finish,
+    make_pending,
+    popen,
+    reap_spawned,
+    wait_blocked,
+)
 from tests.startfix import KEY, WORK_ID, StartEnv
 from ticket_work import pending
 from ticket_work.claims import Claims
 from ticket_work.gateway import Gateway
 from ticket_work.leases import Lease, Leases
 
-SETTLE_SECONDS = 1.0
+
+@pytest.fixture(autouse=True)
+def _reap() -> Iterator[None]:
+    yield
+    reap_spawned()
 
 
 @pytest.fixture
@@ -72,7 +84,7 @@ def test_two_confirms_apply_the_start_once(
     with hold(env):
         first = popen(env, "confirm", "--yes", pid)
         second = popen(env, "confirm", "--yes", pid)
-        time.sleep(SETTLE_SECONDS)
+        wait_blocked(first, second)
     outcomes = [result(finish(first)), result(finish(second))]
     assert sorted(code for code, _ in outcomes) == [0, 20]
     loser = next(body for code, body in outcomes if code == 20)
@@ -90,7 +102,7 @@ def test_confirm_against_a_sweep_that_expired_the_record_first(
     penv = pending.PendingEnv(env.store, claims, env.state_dir, "auto:sync")
     with hold(env) as lease:
         child = popen(env, "confirm", "--yes", pid)
-        time.sleep(SETTLE_SECONDS)
+        wait_blocked(child)
         # the expiry the sweep makes while the confirm waits for the lease
         env.store.conn.execute(
             "UPDATE pending SET expires = '2000-01-01T00:00:00Z' WHERE id = ?", (pid,)
@@ -112,7 +124,7 @@ def test_confirm_finds_a_record_that_expired_while_it_waited(
     far_expiry(env, pid)
     with hold(env):
         child = popen(env, "confirm", "--yes", pid)
-        time.sleep(SETTLE_SECONDS)
+        wait_blocked(child)
         env.store.conn.execute(
             "UPDATE pending SET expires = '2000-01-01T00:00:00Z' WHERE id = ?", (pid,)
         )
@@ -134,7 +146,7 @@ def test_confirm_and_reject_race_ends_in_one_consistent_state(
     with hold(env):
         confirming = popen(env, "confirm", "--yes", pid)
         rejecting = popen(env, "reject", "--yes", pid)
-        time.sleep(SETTLE_SECONDS)
+        wait_blocked(confirming, rejecting)
     confirmed_code, confirmed = result(finish(confirming))
     rejected_code, rejected = result(finish(rejecting))
     assert sorted([confirmed_code, rejected_code]) == [0, 20]
@@ -159,7 +171,7 @@ def test_confirm_and_a_concurrent_start_of_the_same_ticket_apply_once(
     with hold(env):
         confirming = popen(env, "confirm", "--yes", pid)
         starting = popen(env, "start", "--yes", f"main:{KEY}")
-        time.sleep(SETTLE_SECONDS)
+        wait_blocked(confirming, starting)
     confirmed_code, _ = result(finish(confirming))
     start_code, started = result(finish(starting))
     assert confirmed_code == 0 and start_code == 20

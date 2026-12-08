@@ -52,6 +52,10 @@ LEASE_WAIT_SECONDS = 30.0
 SANDBOX_LEVELS = ("off", "preferred", "required")
 MODES = ("interactive", "headless")
 PRE_HOOKS = ("pre-enqueue", "pre-transition")
+# the live re-check refusals that end the record (docs/interface.md, confirm procedure, step 2)
+PERMANENT_REASONS = frozenset(
+    {"precondition_failed", "unmapped", "untrusted_reporter", "claim_lost"}
+)
 ESCALATION_HINT = (
     "ticketctl escalated the write; complete the ticket change with ticketctl "
     "(--override-escalation), then run confirm again"
@@ -167,7 +171,10 @@ class _Command:
             )
         if is_past(row["expires"], row["created"], workstore.now_ts()):
             if not self.args.dry_run:
-                expire_record(env_of(self.svc), self.lease, str(row["id"]))
+                result = expire_record(env_of(self.svc), self.lease, str(row["id"]))
+                if result == "skipped_launch":
+                    # TODO(#30): a launch record's expiry cancels the held job
+                    raise _not_implemented("expiring a launch confirmation", 30)
             raise _refusal(
                 "expired",
                 "the pending record has expired",
@@ -274,7 +281,7 @@ class Confirm(_Command):
     def _decision_ids(self, row: sqlite3.Row) -> list[str]:
         """The flags' ids and ``start-by:<starter>`` (the starter stays in the snapshot)."""
         start_by = f"start-by:{row['actor']}"
-        ids = [d for d in self.svc.decision_ids if d != start_by][:15]
+        ids = [d for d in self.svc.decision_ids if not d.startswith("start-by:")][:15]
         return [*ids, start_by]
 
     def _confirm_start(self, row: sqlite3.Row, item: sqlite3.Row) -> StartOutput:
@@ -287,9 +294,13 @@ class Confirm(_Command):
         start = Start(svc, self._request(row))
         self.start = start
         start._check_request()  # pyright: ignore[reportPrivateUsage]
+        unattended = details.get("unattended")
+        restart = details.get("restart", False)
+        if not isinstance(unattended, bool) or not isinstance(restart, bool):
+            raise StateError("state_corrupt", "a stored start record has a malformed detail")
         start.origin = PendingOrigin(
             actor=str(row["actor"]),
-            unattended=details.get("unattended") is True,
+            unattended=unattended,
             hint=ESCALATION_HINT,
         )
         escalated = row["escalated_by"]
@@ -302,7 +313,7 @@ class Confirm(_Command):
             claim=None,
             renewed=None,
             item=item,
-            restart=False,
+            restart=restart,
         )
         try:
             prep = start.evaluate(cand)
@@ -367,15 +378,12 @@ class Confirm(_Command):
             store_claim(conn, cand.work_id, result.claim)
 
     def _recheck_failed(self, row: sqlite3.Row, failure: Failure) -> None:
-        """A permanent refusal of a live re-check (exit 20) rejects the record and ends the item
-        (``failed``, claim released plainly); anything else leaves everything as it is."""
-        if self.args.dry_run or failure.exit_code != 20 or not failure.permanent:
+        """A permanent refusal of a live re-check (exit 20 with a reason of ``PERMANENT_REASONS``)
+        rejects the record and ends the item (``failed``, claim released plainly); any other
+        failure leaves everything as it is."""
+        if self.args.dry_run or failure.exit_code != 20 or failure.reason not in PERMANENT_REASONS:
             return
-        extra: dict[str, Any] = {"rejected_by": "confirm_recheck"}
-        if isinstance(failure.reason, str) and re.fullmatch(
-            r"[a-z][a-z0-9_]{0,63}", failure.reason
-        ):
-            extra["reason"] = failure.reason
+        extra: dict[str, Any] = {"rejected_by": "confirm_recheck", "reason": failure.reason}
         end_start(env_of(self.svc), self.lease, row, status="rejected", extra=extra)
 
     # --- compare, apply -------------------------------------------------------------------------
@@ -386,7 +394,10 @@ class Confirm(_Command):
         launch_same = prep.launch_sha256 == row["launch_sha256"]
         if prep.empty and launch_same:
             return False
-        stored: Any = json.loads(row["plan_sha256"] or "{}")
+        try:
+            stored: Any = json.loads(row["plan_sha256"] or "{}")
+        except ValueError as exc:
+            raise StateError("state_corrupt", "the stored plan hashes are not valid") from exc
         return prep.plan_hashes != stored or not launch_same
 
     def _superseded(self, row: sqlite3.Row, prep: Prepared, start: Start) -> StartOutput:
