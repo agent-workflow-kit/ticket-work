@@ -1,0 +1,13 @@
+ticket-work: start DEMO-2
+  title:        (none)
+  reporter:     (none)
+  reporter id:  (none)
+  reporter is:  trusted
+  repository:   host.example/org/repo
+  branch:       feat/demo-2-fix-the-login-page
+  base:         main
+  mode:         interactive
+  sandbox:      isolated
+  settings:     none
+  changes:      none
+Proceed? [y/N] 
