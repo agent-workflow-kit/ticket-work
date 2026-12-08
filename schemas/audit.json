@@ -40,7 +40,10 @@
         "teardown",
         "pending_confirm",
         "pending_reject",
-        "pending_expire"
+        "pending_expire",
+        "claim",
+        "claim_renew",
+        "claim_release"
       ]
     },
     "inputs": {

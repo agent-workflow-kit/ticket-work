@@ -35,6 +35,9 @@ ACTIONS = (
     "pending_confirm",
     "pending_reject",
     "pending_expire",
+    "claim",
+    "claim_renew",
+    "claim_release",
 )
 
 
