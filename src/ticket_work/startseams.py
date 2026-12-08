@@ -20,7 +20,8 @@ guesses a decision a later issue owns):
     item to ``failed`` and fires ``post-start-failed``. The default ``DeferredRestore`` does
     nothing: the item stays in phase ``applying`` with its claim held and complete write-ahead
     data (``previous``, ``intent``, ``started_status``), which the Repair step of ``sync`` (#31)
-    restores once the lease is dead and ``claim.orphan_after`` has passed.
+    restores once the lease is dead and ``claim.orphan_after`` has passed. ``new_services`` installs
+    ``restore.StoreRestorer`` instead; the default stays for a ``Services`` built by hand.
 
 ``ForegroundRunner`` (#29)
     The foreground path of a human start without jobsctl (Start order step 11): called after the
@@ -38,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .claims import ReleaseMode
+from .leases import Lease
 
 # --- confirmation (#25) -------------------------------------------------------------------------
 
@@ -129,7 +131,8 @@ class BasicConfirmation:
 class RestoreRequest:
     """Why and how to restore. ``cause`` is one of ``apply_failed`` (a write after a landed one
     failed in a way that is not a sprint failure), ``outcome_unknown``, ``partial``,
-    ``job_key_taken``, ``enqueue_failed``. ``error`` is the error envelope body of the failure
+    ``job_key_taken``, ``enqueue_failed``, or ``repair`` (the Repair step found a crashed start;
+    its ``error`` is ``{}``). ``error`` is the error envelope body of the failure
     that triggered it (it is re-raised to the caller afterwards). ``release`` is the mode the
     Claim release rules give for this failure (``--failed``, or plain when the lower error is
     transient or retryable)."""
@@ -140,14 +143,20 @@ class RestoreRequest:
     release: ReleaseMode
     actor: str
     decision_ids: Sequence[str]
+    # the ticket lease of ``work_id`` that the caller holds (the real restorer refuses without it)
+    lease: Lease | None = None
 
 
 @dataclass(frozen=True)
 class RestoreResult:
     """``state``: ``done`` (restored; the item is ``failed``), ``failed`` (could not undo a step;
-    ``restore_failed`` is set) or ``deferred`` (nothing was done; the Repair step will)."""
+    ``restore_failed`` is set) or ``deferred`` (nothing was released or finished; the Repair step
+    will). ``codes`` are the ``restore_failed`` codes of a ``failed`` result; ``claim_released``
+    is False when the claim release itself failed (the claim sweep retries it)."""
 
     state: str
+    codes: tuple[str, ...] = ()
+    claim_released: bool = True
 
 
 class Restorer(Protocol):
