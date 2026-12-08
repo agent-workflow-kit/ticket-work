@@ -991,3 +991,22 @@ def test_probe_creates_no_file_in_the_state_or_config_dirs(
     code, _ = run(capsys, write(tmp_path, BOARD))
     assert code == 0
     assert tree() == before
+
+
+def test_old_ticketctl_gets_no_project_resolution_calls(
+    tmp_path: Path,
+    fakes: FakeTools,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(MINIMUM_VERSIONS, "ticketctl", "99.0.0")
+    cfg = write(tmp_path, SPRINT_BOARD.replace("match: {}", "match: {project: PROJ}"))
+    code, envelope = run(capsys, cfg)
+    info = details(envelope)
+    assert code == 12 and [p["code"] for p in info["problems"]] == ["tool_too_old"]
+    assert "site_resolve_failed" not in codes(info["warnings"])
+    assert not [
+        c
+        for c in fakes.calls("ticketctl")
+        if c.command in {("sites", "resolve"), ("sprints", "resolve")}
+    ]

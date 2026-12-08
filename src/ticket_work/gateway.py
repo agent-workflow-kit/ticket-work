@@ -872,6 +872,8 @@ class Gateway:
                 inp.flush()
                 inp.seek(0)
                 stdin_arg = inp
+            # todo(#24): install a SIGTERM/SIGHUP handler that stops the sibling process groups
+            # (start_new_session below puts them out of reach of a signal sent to ticket-work).
             proc = subprocess.Popen(
                 list(argv),
                 stdin=stdin_arg,

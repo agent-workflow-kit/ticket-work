@@ -124,6 +124,7 @@ class _Probe:
         self.found: dict[str, bool] = {}
         self.dead: set[str] = set()  # tools with a call that failed to finish
         self.skipped: dict[str, int] = {}
+        self.too_old: set[str] = set()  # tools below their minimum: no calls that need it
 
     # --- calls ----------------------------------------------------------------------------------
 
@@ -227,6 +228,7 @@ class _Probe:
             return
         wanted = parse_version(minimum)
         if wanted is not None and (version < wanted or (version == wanted and prerelease)):
+            self.too_old.add(tool)
             self.out.problems.append(
                 note(
                     "tool_too_old",
@@ -292,6 +294,8 @@ class _Probe:
     def _project_sites(self, name: str, site: str, board: dict[str, Any]) -> None:
         """A rule's ``match.project`` resolves (offline in ticketctl) to the site of its board:
         ``sites resolve --project P`` (ticketctl 0.32.0)."""
+        if "ticketctl" in self.too_old:
+            return  # tool_too_old is already the problem; no extra site_resolve_failed noise
         projects, unsafe = self._projects(board)
         self._truncated(
             unsafe + max(0, len(projects) - MAX_PROJECTS_PER_BOARD),
@@ -517,7 +521,7 @@ class _Probe:
     def sprint_boards(self) -> None:
         """A board whose ``started`` rule picks a sprint by ``open`` or ``next`` needs
         ``sprint_board`` when ticketctl finds several boards for the site."""
-        if self._skipped("ticketctl"):
+        if self._skipped("ticketctl") or "ticketctl" in self.too_old:
             return
         boards: dict[str, Any] = self.config.data["boards"]
         for name in sorted(boards):
