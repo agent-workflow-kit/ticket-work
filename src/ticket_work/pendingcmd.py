@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import durations, workstore
+from . import durations, outbox, workstore
 from .audit import Attempt
 from .claims import ClaimError, store_claim
 from .pending import PendingEnv, drop_record, end_start, expire_record, is_past
@@ -114,11 +114,16 @@ class _Command:
         raise NotImplementedError
 
     def finish(self) -> None:
-        """After printing: what the start (if one ran) delivers, then the lease."""
+        """After printing: deliver the outbox rows this command wrote (a start delivers its own),
+        then release the lease."""
         if self.start is not None:
             self.start._finish()  # pyright: ignore[reportPrivateUsage]
-        self.lease = None  # the start released it
-        self._drop_lease()
+            self.lease = None  # the start released it
+        try:
+            if self.lease is not None and not self.args.dry_run and self.svc.store is not None:
+                outbox.deliver(self.svc.store, self.svc.hooks, self.lease)
+        finally:
+            self._drop_lease()
 
     def _drop_lease(self) -> None:
         lease, self.lease = self.lease, None
