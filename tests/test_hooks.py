@@ -282,10 +282,11 @@ def test_a_hook_that_floods_and_lingers_before_exit_13_is_killed_and_vetoes(
     recorder: Recorder,
 ) -> None:
     # Deterministic form of the race: the flood is over the cap while the leader is still alive,
-    # so the gateway kills the group and the status is -9, never the hook's own 13.
+    # so the gateway kills the group and the status is -9, never the hook's own 13. The sleep is
+    # far longer than any run: the group is SIGKILLed at once, so the test stays fast.
     code = (
         "import sys, time; sys.stdout.write('x' * 400000); sys.stdout.flush();"
-        " time.sleep(1.0); sys.exit(13)"
+        " time.sleep(60); sys.exit(13)"
     )
     hooks = make_hooks(recorder, "pre-enqueue", [sh(code)])
     result = hooks.run_pre("pre-enqueue", payload("pre-enqueue"))
