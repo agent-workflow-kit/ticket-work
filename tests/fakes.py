@@ -185,12 +185,18 @@ class FakeTools:
         *,
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
+        first: bool = False,
     ) -> None:
         """SIGKILL the caller of the matching call, ``"before"`` it has any effect or ``"after"``
         it answered. The caller must carry ``child_env()``."""
         assert when in ("before", "after")
         (self.control / "crash_token").write_text(self._token, encoding="utf-8")
-        self._add(tool, command, None, nth=nth, argv_has=argv_has, crash=when)
+        self._add(tool, command, None, nth=nth, argv_has=argv_has, crash=when, first=first)
+
+    def reset_rules(self) -> None:
+        """Forget every injected answer and fault (the call log stays)."""
+        self._rules.clear()
+        self._write_rules()
 
     def child_env(self) -> dict[str, str]:
         """The variable that arms a crash for the process that carries it (and its fakes)."""
