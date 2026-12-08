@@ -513,13 +513,33 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+def _reap(proc: subprocess.Popen[bytes], flags: int) -> bool:
+    """Reap the leader ``proc`` with ``os.waitpid(flags)`` and record its exit code; whether it is
+    reaped. This is ``Popen.wait`` without ``Popen._waitpid_lock``: a SIGTERM/SIGHUP handler that
+    raises can interrupt ``Popen.wait(timeout)`` or ``Popen.poll`` between taking that lock and
+    the ``try`` that releases it, and the lock then stays held for good, so the ``proc.wait()`` of
+    the cleanup would block forever (a hung unwind, found on CPython 3.13)."""
+    if proc.returncode is not None:
+        return True
+    try:
+        pid, status = os.waitpid(proc.pid, flags)
+    except ChildProcessError:  # reaped already (by an interrupted earlier call)
+        if proc.returncode is None:
+            proc.returncode = 0
+        return True
+    if pid == 0:
+        return False
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    return True
+
+
 def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
-    """Whether the hook leader ``proc`` has exited. Where ``waitid`` exists (Linux) the child is
-    not reaped, so its pid and group id stay reserved until ``wait``. Elsewhere (macOS has no
-    ``waitid``) this polls and reaps; a group signal after that could in theory reach a reused
-    group id, which needs the whole pid space to wrap within the call."""
+    """Whether the leader ``proc`` has exited. Where ``waitid`` exists (Linux) the child is not
+    reaped, so its pid and group id stay reserved until ``_reap``. Elsewhere (macOS has no
+    ``waitid``) this reaps; a group signal after that could in theory reach a reused group id,
+    which needs the whole pid space to wrap within the call."""
     if not hasattr(os, "waitid"):
-        return proc.poll() is not None
+        return _reap(proc, os.WNOHANG)
     try:
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
@@ -544,7 +564,7 @@ def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polit
         for _ in range(10):
             try:
                 _signal_group(pgid, signal.SIGKILL)
-                proc.wait()
+                _reap(proc, 0)
                 break
             except BaseException:  # a second interrupt: try again, the first one re-raises
                 continue
@@ -903,19 +923,19 @@ def _wait_capped(
 ) -> int:
     """Wait for ``proc``, failing early when an output file is over the cap or time runs out."""
     deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
+    while not _leader_exited(proc):
         step = _POLL_SECONDS
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, timeout or 0.0)
             step = min(step, remaining)
-        try:
-            return proc.wait(timeout=step)
-        except subprocess.TimeoutExpired:
-            pass
+        time.sleep(step)
         if any(os.fstat(handle.fileno()).st_size > MAX_OUTPUT_BYTES for handle in outputs):
             raise _TooMuchOutput
+    _reap(proc, 0)  # not Popen.wait: see _reap
+    assert proc.returncode is not None
+    return proc.returncode
 
 
 def _reject_constant(name: str) -> Any:

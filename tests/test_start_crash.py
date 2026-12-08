@@ -355,8 +355,8 @@ def alive(pid: int) -> bool:
 def test_a_signal_stops_the_sibling_call_that_is_running(
     env: StartEnv, tmp_path: Path, signum: int
 ) -> None:
+    env.fakes.hang("ticketctl", "get")  # first: a fake rule set earlier would answer instead
     env.prime()
-    env.fakes.hang("ticketctl", "get")
     child = subprocess.Popen(
         [sys.executable, "-m", "ticket_work", *env.args("start", f"main:{KEY}")],
         env={
@@ -370,8 +370,10 @@ def test_a_signal_stops_the_sibling_call_that_is_running(
     )
     try:
         assert wait_for(lambda: bool(env.calls("ticketctl", "get")))
-        fake_pid = env.calls("ticketctl", "get")[0].pid
-        assert alive(fake_pid)
+        running = env.calls("ticketctl", "get")[0]
+        fake_pid = running.pid
+        # the call is held by the hang rule, not answered: it has no end in the log
+        assert running.exit is None and alive(fake_pid)
         child.send_signal(signum)
         child.communicate(timeout=60)
     finally:

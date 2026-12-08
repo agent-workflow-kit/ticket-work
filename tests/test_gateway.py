@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -261,6 +262,37 @@ def test_a_timeout_stops_the_exact_child_and_fails_transient(fakes: FakeTools) -
     (entry,) = fakes.calls()
     assert entry.exit is None
     assert _wait_dead(entry.pid)
+
+
+def _with_leaked_wait_lock(argv: list[str]) -> subprocess.Popen[bytes]:
+    """A child whose ``Popen._waitpid_lock`` is held for good, as when a signal handler that
+    raises interrupted ``Popen.wait(timeout)`` between taking the lock and its ``try``."""
+    proc = subprocess.Popen(argv, start_new_session=True)
+    assert proc._waitpid_lock.acquire(False)  # pyright: ignore[reportAttributeAccessIssue]
+    return proc
+
+
+def _finishes(target: Any, seconds: float = 20) -> bool:
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return not thread.is_alive()
+
+
+def test_the_stop_of_a_group_does_not_wait_on_the_popen_lock() -> None:
+    proc = _with_leaked_wait_lock(["/bin/sleep", "120"])
+    assert _finishes(lambda: gateway._stop_group(proc, proc.pid, 5.0, polite=True))  # pyright: ignore[reportPrivateUsage]
+    assert proc.returncode == -signal.SIGTERM
+    assert _wait_dead(proc.pid)
+
+
+def test_waiting_for_a_call_does_not_wait_on_the_popen_lock() -> None:
+    proc = _with_leaked_wait_lock(["/bin/sh", "-c", "exit 3"])
+    codes: list[int] = []
+    assert _finishes(
+        lambda: codes.append(gateway._wait_capped(proc, 30.0, (), ["sh"]))  # pyright: ignore[reportPrivateUsage]
+    )
+    assert codes == [3]
 
 
 def test_a_timeout_kills_the_grandchildren_of_a_sibling_too(
@@ -761,25 +793,32 @@ def test_a_second_interrupt_while_stopping_still_kills_the_child(
     fakes: FakeTools, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fakes.hang("agent-spawn", "wait")
-    real_wait = subprocess.Popen.wait  # pyright: ignore[reportUnknownMemberType]
-    calls = {"n": 0}
+    real_exited = gateway._leader_exited  # pyright: ignore[reportPrivateUsage]
+    real_reap = gateway._reap  # pyright: ignore[reportPrivateUsage]
+    interrupts = {"wait": 0, "stop": 0}
 
-    def flaky_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
-        calls["n"] += 1
-        if calls["n"] == 1:  # an interrupt in the wait loop, once the fake is running
+    def flaky_exited(proc: subprocess.Popen[bytes]) -> bool:
+        interrupts["wait"] += 1
+        if interrupts["wait"] == 1:  # an interrupt in the wait loop, once the fake is running
             deadline = time.monotonic() + 10
             while not fakes.calls() and time.monotonic() < deadline:
                 time.sleep(0.02)
             raise KeyboardInterrupt
-        if calls["n"] == 2:  # and a second one while the child is asked to stop
+        return real_exited(proc)
+
+    def flaky_reap(proc: subprocess.Popen[bytes], flags: int) -> bool:
+        interrupts["stop"] += 1
+        if interrupts["stop"] == 1:  # and a second one while the child is asked to stop
             raise KeyboardInterrupt
-        return real_wait(self, timeout)
+        return real_reap(proc, flags)
 
     with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-        patch.setattr(subprocess.Popen, "wait", flaky_wait)
+        patch.setattr(gateway, "_leader_exited", flaky_exited)
+        patch.setattr(gateway, "_reap", flaky_reap)
         make_gateway(fakes, stop_grace=3.0).call(
             "agent-spawn", ["wait", "ag-abcdefgh", "--json"], timeout=None
         )
+    assert interrupts["stop"] >= 2  # the interrupted reap was tried again
     assert _wait_dead(fakes.calls()[0].pid)
 
 
