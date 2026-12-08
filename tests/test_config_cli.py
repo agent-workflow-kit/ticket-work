@@ -217,17 +217,18 @@ def test_prune_without_item_needs_no_human(good: str, capsys: pytest.CaptureFixt
 def test_confirm_and_reject_need_a_terminal_or_yes_with_a_human(
     command: str, good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    base = ("--config", good, command, "id1")
+    base = ("--config", good, command, "pd-aaaaaaaa")
     # No terminal, default actor: human_only.
     assert run(capsys, *base)[0] == 2
     # A human actor without a terminal and without --yes: human_only.
-    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", command, "id1")
+    code, envelope = run(capsys, *base[:2], "--actor", "human:sam", *base[2:])
     assert code == 2 and reason(envelope) == "human_only"
-    # A human actor with --yes passes (the dashboard route).
-    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "--yes", command, "id1")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    # A human actor with --yes passes (the dashboard route): #26 is implemented, and with no
+    # state directory there is no such record.
+    code, envelope = run(capsys, *base[:2], "--actor", "human:sam", "--yes", *base[2:])
+    assert code == 10 and envelope is not None and envelope["error"]["code"] == "not_found"
     # An auto actor never passes, terminal or not.
-    code, envelope = run(capsys, "--config", good, "--actor", "auto:cron", command, "id1")
+    code, envelope = run(capsys, *base[:2], "--actor", "auto:cron", *base[2:])
     assert code == 2 and reason(envelope) == "human_only"
 
 
@@ -235,16 +236,18 @@ def test_confirm_and_reject_need_a_terminal_or_yes_with_a_human(
 def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
     command: str, good: str, terminal: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, envelope = run(capsys, "--config", good, command, "id1")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, command, "pd-aaaaaaaa")
+    assert code == 10 and envelope is not None and envelope["error"]["code"] == "not_found"
 
 
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command in (["sync"], ["start", "--auto"], ["pending"]):
+    for command in (["sync"], ["start", "--auto"]):
         code, envelope = run(capsys, "--config", good, *command)
         assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, "pending")  # implemented (#26)
+    assert code == 0 and envelope == {"items": [], "count": 0}
     code, envelope = run(capsys, "--config", good, "start", "K-1")  # runs: no ticketctl on PATH
     assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
     assert run(capsys, "--config", good, "list")[0] == 0

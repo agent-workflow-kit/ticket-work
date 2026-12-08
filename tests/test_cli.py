@@ -140,13 +140,16 @@ def test_every_documented_form_parses(
     if argv[0] in ("list", "show", "export", "prune"):  # implemented (#21): see test_readside*
         assert parse_arguments(argv).command == argv[0]
         return
+    if argv[0] in ("pending", "confirm", "reject"):  # implemented (#26): see test_pending*
+        assert parse_arguments(argv).command == argv[0]
+        return
     code = main(["--json", *argv])
     out = capsys.readouterr().out
     assert code == 1
     assert _envelope(out)["reason"] == "not_implemented"
 
 
-@pytest.mark.parametrize("command", ["sync", "validate", "pending"])
+@pytest.mark.parametrize("command", ["sync", "validate"])
 def test_global_flags_accepted_after_the_command(
     command: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
