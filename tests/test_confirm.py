@@ -487,3 +487,12 @@ def test_an_interrupt_or_hangup_anywhere_in_the_dialog_is_a_no(
 
             monkeypatch.setattr(confirm, "termios", Proxy(termios, tcflush=second))
         assert ask(who.path, timeout=3) is answer
+
+
+def test_a_literal_quote_marker_in_a_value_is_shown_as_is() -> None:
+    title_line = next(
+        ln
+        for ln in confirm.render_dialog(request(title='say <U+0022>hi<U+0022> "x"')).split("\n")
+        if ln.startswith("  title:")
+    )
+    assert title_line.endswith('"say <U+0022>hi<U+0022> <U+0022>x<U+0022>"')
