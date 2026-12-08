@@ -201,6 +201,8 @@ def test_hook_decision_ids_reach_the_audit_of_the_write(
     code, _ = env.start(capsys, f"main:{KEY}")
     assert code == 0
     write = [r for r in env.audit() if r["action"] == "transition"][0]
+    row = env.row()
+    assert row is not None and json.loads(row["settings"])["decision_ids"] == ["d-77"]
     assert write["decision_id"] == ["d-77"]
     assert "--decision-id=d-77" in env.calls("ticketctl", "transition")[-1].argv
 

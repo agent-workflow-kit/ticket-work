@@ -719,8 +719,8 @@ class Gateway:
                     start_new_session=True,
                 )
                 pgid = proc.pid
-                # todo(#24): install a SIGTERM/SIGHUP handler that stops the running hook groups
-                # (see on_group), so a killed tool does not leave a hook group behind.
+                # A SIGTERM/SIGHUP handler (cli._stop_children_on_signal) unwinds the stack with
+                # SystemExit, so the handler below stops this group; a SIGKILL cannot be handled.
                 if on_group is not None:
                     on_group(pgid)
                 state = _wait_group(proc, timeout, (out, err), output_cap)
@@ -872,8 +872,9 @@ class Gateway:
                 inp.flush()
                 inp.seek(0)
                 stdin_arg = inp
-            # todo(#24): install a SIGTERM/SIGHUP handler that stops the sibling process groups
-            # (start_new_session below puts them out of reach of a signal sent to ticket-work).
+            # start_new_session puts the child out of reach of a signal sent to ticket-work; the
+            # SIGTERM/SIGHUP handler of the start command (cli._stop_children_on_signal) unwinds
+            # with SystemExit, so the handler below stops the group.
             proc = subprocess.Popen(
                 list(argv),
                 stdin=stdin_arg,

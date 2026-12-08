@@ -746,3 +746,20 @@ def test_a_dry_run_stores_nothing_and_calls_only_reads(
         if call.command in (("transition",), ("sprint", "add"), ("add",)):
             assert "--dry-run" in call.argv
     assert env.audit() == []
+
+
+def test_an_unusable_bundled_plugin_fails_the_start_before_any_write(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_work import bundle
+
+    def broken() -> str:
+        raise bundle.BundleError("marker_invalid")
+
+    monkeypatch.setattr(bundle, "read_marker", broken)
+    env.prime()
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 12 and error_of(out)["reason"] == "plugin_unusable"
+    assert error_of(out)["details"] == {"cause": "marker_invalid"}
+    assert env.row() is None and len(released(env)) == 1
+    assert [c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv] == []

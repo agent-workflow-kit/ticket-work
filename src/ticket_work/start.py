@@ -1609,6 +1609,7 @@ class Start:
         """Step 9: the write-ahead record, in one transaction."""
         assert self.svc.store is not None and self.lease is not None
         stamp = workstore.now_ts()
+        prep.settings["decision_ids"] = list(self.decision_ids)  # the flags and the hooks' ids
         with self.svc.store.transaction(self.lease) as conn:
             self._store_item(
                 conn,
