@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from tests.fakes import FakeTools
-from tests.pendfix import ask_env, far_expiry, finish, popen
+from tests.pendfix import ask_env, far_expiry, finish, popen, stale_plan
 from tests.startfix import KEY, StartEnv
 
 EXPIRED = "2000-01-01T00:00:00Z"
@@ -96,8 +96,8 @@ APPLIED = {"assign": "applied", "transition": "applied"}
 AFTER_RECORD: list[tuple[str, str, str, dict[str, Any], dict[str, str]]] = [
     ("before", "ticketctl", "transition", {"argv_has": ("--yes",)}, PLANNED),
     ("after", "ticketctl", "transition", {"argv_has": ("--yes",)}, PLANNED),
-    ("before", "jobsctl", "add", {"nth": 3}, APPLIED),  # the third call: the confirm's add
-    ("after", "jobsctl", "add", {"nth": 3}, APPLIED),
+    ("before", "jobsctl", "add", {"nth": 2}, APPLIED),  # the second add of the confirm
+    ("after", "jobsctl", "add", {"nth": 2}, APPLIED),
 ]
 
 
@@ -115,7 +115,8 @@ def test_a_crash_after_the_record_leaves_an_applying_item_and_a_confirmed_record
     expected: dict[str, str],
 ) -> None:
     pid = _pending(env)
-    env.fakes.crash(when, tool, command, first=True, **extra)
+    # a rule with ``nth`` counts the calls made after it was added (and must not be put first)
+    env.fakes.crash(when, tool, command, first="nth" not in extra, **extra)
     killed(finish(popen(env, "confirm", "--yes", pid)))
     row = env.row()
     assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
@@ -181,14 +182,15 @@ def test_a_crash_around_the_release_of_an_expiry_is_repaired_by_running_confirm_
     assert writes(env) == []
 
 
-def test_a_crash_while_a_stale_plan_is_superseded_leaves_one_open_record(env: StartEnv) -> None:
-    from tests.pendfix import stale_plan
-
+def test_a_crash_just_before_a_stale_plan_is_superseded_leaves_one_open_record(
+    env: StartEnv,
+) -> None:
     pid = _pending(env)
     stale_plan(env)
-    env.fakes.crash("after", "ticketctl", "transition", argv_has=("--dry-run",), nth=3)
+    env.extra_args += ["--hook", "pre-transition=kill -9 $PPID"]
     killed(finish(popen(env, "confirm", "--yes", pid)))
     assert [p["status"] for p in env.pending()] == ["open"]
+    env.extra_args.clear()
     reset(env)
     stale_plan(env)
     code, out, _ = finish(popen(env, "confirm", "--yes", pid))

@@ -1,0 +1,105 @@
+{
+  "count": 2,
+  "items": [
+    {
+      "action": "start",
+      "actor": "auto:cron",
+      "created": "2026-12-07T12:00:00Z",
+      "details": {
+        "changes": [
+          {
+            "field": "status",
+            "from": "To Do",
+            "step": "transition",
+            "to": "In Progress"
+          }
+        ],
+        "intent": {
+          "assign": true,
+          "sprint_id": null
+        },
+        "overrides": {},
+        "plans": {
+          "transition": {
+            "action": "transition",
+            "current_status": "To Do",
+            "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "steps": [
+              "assign",
+              "transition"
+            ],
+            "target_status": "In Progress"
+          }
+        },
+        "previous": {
+          "sprint_ids": [],
+          "status": "To Do"
+        },
+        "unattended": true
+      },
+      "escalated_by": null,
+      "event": "started",
+      "expires": "2026-12-08T12:00:00Z",
+      "id": "pd-XXXXXXXX",
+      "launch_sha256": "b05883c5a304bf7ffa7974a68a39a2349dc63b21b2e500a38f2cc2d825e21f62",
+      "plan_sha256": {
+        "transition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "rule": "started",
+      "status": "rejected",
+      "summary": "Start DEMO-2 in host.example/org/repo (board main, mode interactive)",
+      "target": "main:DEMO-2",
+      "tool": "ticket-work"
+    },
+    {
+      "action": "start",
+      "actor": "auto:cron",
+      "created": "2026-12-07T12:01:00Z",
+      "details": {
+        "changes": [
+          {
+            "field": "status",
+            "from": "To Do",
+            "step": "transition",
+            "to": "In Progress"
+          }
+        ],
+        "intent": {
+          "assign": true,
+          "sprint_id": null
+        },
+        "overrides": {},
+        "plans": {
+          "transition": {
+            "action": "transition",
+            "current_status": "To Do",
+            "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "steps": [
+              "assign",
+              "transition"
+            ],
+            "target_status": "In Progress"
+          }
+        },
+        "previous": {
+          "sprint_ids": [],
+          "status": "To Do"
+        },
+        "unattended": true
+      },
+      "escalated_by": null,
+      "event": "started",
+      "expires": "2026-12-08T12:01:00Z",
+      "id": "pd-XXXXXXXX",
+      "launch_sha256": "b05883c5a304bf7ffa7974a68a39a2349dc63b21b2e500a38f2cc2d825e21f62",
+      "plan_sha256": {
+        "transition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "rule": "started",
+      "status": "expired",
+      "summary": "Start DEMO-2 in host.example/org/repo (board main, mode interactive)",
+      "target": "main:DEMO-2",
+      "tool": "ticket-work"
+    }
+  ]
+}

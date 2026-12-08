@@ -138,7 +138,8 @@ Package `ticket_work` (`src/ticket_work/`). One gateway module for every subproc
 | `exits.py` | the lower-exit mapping table |
 | `sanitize.py` | the one output sanitizer |
 | `sync.py` | the sync order |
-| `pending.py` | pending records, confirm, reject, expiry |
+| `pending.py` | how a pending record ends without a confirmation (reject, expiry, the sweep `expire_due`), and the `pending` command |
+| `pendingcmd.py` | the `confirm` and `reject` commands (a pending start is confirmed through `start.Start.evaluate` and `Start.apply`) |
 | `restore.py` | the restore flow |
 | `teardown.py` | teardown after a merge |
 | `prompt.py` | fencing, run token and prompt file hygiene (0700 directories, 0600 `O_EXCL|O_NOFOLLOW` files) |
