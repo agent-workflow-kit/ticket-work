@@ -17,7 +17,7 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__, jobspec, prune, readside, start
+from . import __version__, jobspec, pending, pendingcmd, prune, readside, start
 from .config import ConfigError
 from .context import Context, ContextError, build_context
 from .hooks import Hooks
@@ -456,10 +456,12 @@ def _stop_children_on_signal() -> Iterator[None]:
             signal.signal(signum, old)
 
 
-def build_start_services(args: argparse.Namespace, context: Context) -> start.Services:
+def build_start_services(
+    args: argparse.Namespace, context: Context, *, create: bool = True
+) -> start.Services:
     assert context.config is not None and context.gateway is not None
     state_dir = state_dir_path()
-    store = context.open_store_if_exists() if args.dry_run else context.open_store()
+    store = context.open_store() if create and not args.dry_run else context.open_store_if_exists()
     hooks = Hooks(
         context.gateway, context.config.data, cli_hooks=args.hook or [], state_dir=state_dir
     )
@@ -508,11 +510,15 @@ def _start(args: argparse.Namespace) -> int:
 def _run_start(
     services: start.Services, request: start.StartRequest, args: argparse.Namespace
 ) -> int:
+    return _run_runner(lambda: start.Start(services, request).run(), args)
+
+
+def _run_runner(run: Callable[[], start.StartOutput], args: argparse.Namespace) -> int:
     # the handler stays active until the outbox is delivered: the hook groups of the delivery
     # run in their own sessions and are stopped only by the unwinding of this stack
     with _stop_children_on_signal():
         try:
-            output = start.Start(services, request).run()
+            output = run()
         except start.Failure as exc:
             code = _print_failure(exc, as_json=args.json)
             _after_print(exc.after_print)
@@ -549,6 +555,36 @@ def _print_start(output: start.StartOutput, args: argparse.Namespace) -> int:
 
 
 HANDLERS["start"] = _start
+
+
+def _pending_command(
+    command: type[pendingcmd.Reject] | type[pendingcmd.Confirm],
+) -> Callable[[argparse.Namespace], int]:
+    """``confirm`` and ``reject``: a command on an existing store (nothing is created)."""
+
+    def run(args: argparse.Namespace) -> int:
+        services = build_start_services(args, args.context, create=False)
+        try:
+            if services.store is None:
+                try:
+                    pendingcmd.check_id(args.id)
+                    raise pendingcmd.no_such_record()
+                except start.Failure as exc:
+                    return _print_failure(exc, as_json=args.json)
+            arguments = pendingcmd.CommandArgs(
+                id=args.id, yes=args.yes, dry_run=args.dry_run, config_path=args.config
+            )
+            return _run_runner(command(services, arguments).run, args)
+        finally:
+            if services.store is not None:
+                services.store.close()
+
+    return run
+
+
+HANDLERS["pending"] = _command(pending.list_pending)
+HANDLERS["confirm"] = _pending_command(pendingcmd.Confirm)
+HANDLERS["reject"] = _pending_command(pendingcmd.Reject)
 HANDLERS["list"] = _command(readside.list_items)
 HANDLERS["show"] = _command(readside.show_item)
 HANDLERS["export"] = _command(readside.export_audit)

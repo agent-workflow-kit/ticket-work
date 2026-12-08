@@ -312,37 +312,43 @@ def _details(row: sqlite3.Row) -> dict[str, Any]:
     return _keep_details(_json(row["details"], dict, "pending details"))
 
 
+def pending_record(row: sqlite3.Row, now_ts: str) -> dict[str, Any]:
+    """One stored pending row as the schema's pending record. An open record past its expiry
+    reads as ``expired``; a record with no stored expiry (which a writer never leaves) reads its
+    ``created`` time as the expiry. A resolved record keeps its stored status."""
+    expires = row["expires"] or row["created"]
+    status = row["status"]
+    if status == "open" and expires < now_ts:
+        status = "expired"
+    return {
+        "id": row["id"],
+        "tool": "ticket-work",
+        "action": row["action"],
+        "target": row["work_id"],
+        "created": row["created"],
+        "summary": (row["summary"] or "")[:TITLE_MAX],
+        "expires": expires,
+        "actor": row["actor"],
+        "plan_sha256": _json(row["plan_sha256"], dict, "plan_sha256") or {},
+        "launch_sha256": row["launch_sha256"],
+        "rule": row["rule"],
+        "event": row["event"],
+        "escalated_by": row["escalated_by"],
+        "status": status,
+        "details": _details(row),
+    }
+
+
 def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> list[dict[str, Any]]:
     """The unresolved pending records of an item (a record past its expiry reads as expired)."""
-    records: list[dict[str, Any]] = []
-    for row in _rows(
-        conn,
-        "SELECT * FROM pending WHERE work_id = ? AND status = 'open' ORDER BY created, id",
-        work_id,
-    ):
-        # todo(#25): writers must always set expires; a NULL falls back to created (so it reads
-        # as expired), as docs/interface.md says.
-        expires = row["expires"] or row["created"]
-        records.append(
-            {
-                "id": row["id"],
-                "tool": "ticket-work",
-                "action": row["action"],
-                "target": row["work_id"],
-                "created": row["created"],
-                "summary": (row["summary"] or "")[:TITLE_MAX],
-                "expires": expires,
-                "actor": row["actor"],
-                "plan_sha256": _json(row["plan_sha256"], dict, "plan_sha256") or {},
-                "launch_sha256": row["launch_sha256"],
-                "rule": row["rule"],
-                "event": row["event"],
-                "escalated_by": row["escalated_by"],
-                "status": "expired" if expires < now_ts else "open",
-                "details": _details(row),
-            }
+    return [
+        pending_record(row, now_ts)
+        for row in _rows(
+            conn,
+            "SELECT * FROM pending WHERE work_id = ? AND status = 'open' ORDER BY created, id",
+            work_id,
         )
-    return records
+    ]
 
 
 def _links(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:

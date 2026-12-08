@@ -1,0 +1,470 @@
+"""The ``confirm`` and ``reject`` commands (docs/interface.md, pending, confirm and reject;
+Pending confirmations: the ``confirm ID`` procedure).
+
+Both take the ticket lease of the record's work item (30 seconds, then exit 20 ``busy``) and read
+the record again under it, so a concurrent ``sync`` expiry, ``reject``, ``confirm`` or ``start``
+decides first or second, never in between. ``confirm`` of a ``start`` record re-runs the start
+order's read side (``Start.evaluate``) against live data, renews the claim, runs the other
+``pre-`` hooks, compares the plan hashes and the launch summary hash, asks (or takes ``--yes``) and
+hands over to ``Start.apply`` (steps 9 to 12), which marks the record ``confirmed`` in the step-9
+transaction. The starter's ``unattended`` flag and actor come from the record
+(``start.PendingOrigin``), the writes carry the confirmer's actor.
+
+What is not here: ``transition`` and ``comment`` records are created by ``sync`` (#32), so their
+``confirm`` (a status-map rule write) is TODO(#32); a ``launch`` record is the job's (#30).
+``reject`` of a ``transition`` or ``comment`` record only closes it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from . import durations, workstore
+from .audit import Attempt
+from .claims import ClaimError, store_claim
+from .pending import PendingEnv, drop_record, end_start, expire_record, is_past
+from .readside import pending_record
+from .sanitize import sanitize_text
+from .scope import ACTIVE
+from .start import (
+    Candidate,
+    Failure,
+    PendingOrigin,
+    Prepared,
+    Services,
+    Start,
+    StartOutput,
+    StartRequest,
+    _not_implemented,  # pyright: ignore[reportPrivateUsage]
+)
+from .startseams import Verdict
+from .statedir import StateError
+from .ticketops import step_entries
+
+PENDING_ID_RE = re.compile(r"pd-[a-z2-7]{8}")
+LEASE_WAIT_SECONDS = 30.0
+SANDBOX_LEVELS = ("off", "preferred", "required")
+MODES = ("interactive", "headless")
+PRE_HOOKS = ("pre-enqueue", "pre-transition")
+ESCALATION_HINT = (
+    "ticketctl escalated the write; complete the ticket change with ticketctl "
+    "(--override-escalation), then run confirm again"
+)
+
+
+@dataclass(frozen=True)
+class CommandArgs:
+    id: str
+    yes: bool = False
+    dry_run: bool = False
+    config_path: str | None = None
+
+
+def check_id(value: str) -> str:
+    if PENDING_ID_RE.fullmatch(value) is None:
+        raise Failure.own(
+            2, "invalid_argument", "ID is not a pending record id (pd-xxxxxxxx)", reason=None
+        )
+    return value
+
+
+def no_such_record() -> Failure:
+    return Failure.own(10, "not_found", "no such pending record")
+
+
+def _refusal(reason: str, message: str, details: Mapping[str, Any] | None = None) -> Failure:
+    return Failure.own(20, "refused", message, reason=reason, details=details)
+
+
+def env_of(svc: Services) -> PendingEnv:
+    assert svc.store is not None
+    return PendingEnv(svc.store, svc.claims, svc.state_dir, svc.actor, tuple(svc.decision_ids))
+
+
+class _Command:
+    """The part of ``confirm`` and ``reject`` they share: the record, the lease, the state."""
+
+    def __init__(self, svc: Services, args: CommandArgs) -> None:
+        self.svc = svc
+        self.args = args
+        self.lease: Any = None
+        self.start: Start | None = None
+
+    # --- driver ---------------------------------------------------------------------------------
+
+    def run(self) -> StartOutput:
+        try:
+            output = self._run()
+        except Failure as exc:
+            exc.after_print = self.finish
+            raise
+        except BaseException:
+            self._drop_lease()
+            raise
+        output.after_print = self.finish
+        return output
+
+    def _run(self) -> StartOutput:
+        raise NotImplementedError
+
+    def finish(self) -> None:
+        """After printing: what the start (if one ran) delivers, then the lease."""
+        if self.start is not None:
+            self.start._finish()  # pyright: ignore[reportPrivateUsage]
+        self.lease = None  # the start released it
+        self._drop_lease()
+
+    def _drop_lease(self) -> None:
+        lease, self.lease = self.lease, None
+        if lease is not None:
+            lease.release()
+        if self.start is not None:
+            self.start.lease = None
+
+    # --- the record -----------------------------------------------------------------------------
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        assert self.svc.store is not None
+        return self.svc.store.conn
+
+    def _record(self) -> sqlite3.Row:
+        row = workstore.load_pending(self.conn, check_id(self.args.id))
+        if row is None:
+            raise no_such_record()
+        return row
+
+    def open_record(self) -> tuple[sqlite3.Row, sqlite3.Row | None]:
+        """The record and its item, read under the ticket lease (none for ``--dry-run``)."""
+        row = self._record()
+        if not self.args.dry_run:
+            assert self.svc.leases is not None
+            self.lease = self.svc.leases.acquire(
+                "ticket", str(row["work_id"]), timeout=LEASE_WAIT_SECONDS
+            )
+            row = self._record()
+        return row, workstore.load_item(self.conn, str(row["work_id"]))
+
+    def check_state(self, row: sqlite3.Row) -> None:
+        """Step 1, the part every action shares: the record is open and not past its expiry (an
+        expired one is expired here when no ``sync`` did it, releasing its claim)."""
+        if row["status"] != "open":
+            raise _refusal(
+                "not_pending",
+                "the pending record is not open",
+                {"status": str(row["status"])},
+            )
+        if is_past(row["expires"], row["created"], workstore.now_ts()):
+            if not self.args.dry_run:
+                expire_record(env_of(self.svc), self.lease, str(row["id"]))
+            raise _refusal(
+                "expired",
+                "the pending record has expired",
+                {"expires": str(row["expires"] or row["created"])},
+            )
+
+    def record_object(self, pending_id: str) -> dict[str, Any]:
+        row = workstore.load_pending(self.conn, pending_id)
+        assert row is not None
+        return pending_record(row, durations.format_ts(durations.now()))
+
+
+# --- reject -------------------------------------------------------------------------------------
+
+
+class Reject(_Command):
+    """``reject ID``: a pending start ends with its claim released plainly and the item in phase
+    ``failed`` (``restore_state: done``; a later ``start KEY`` is a restart)."""
+
+    def _run(self) -> StartOutput:
+        row, item = self.open_record()
+        self.check_state(row)
+        action = str(row["action"])
+        released = False
+        if action == "start":
+            if item is None or item["phase"] != "pending":
+                raise _refusal(
+                    "not_pending",
+                    "the item is not in phase pending",
+                    {"phase": None if item is None else str(item["phase"])},
+                )
+            if not self.args.dry_run:
+                released = end_start(env_of(self.svc), self.lease, row, status="rejected")
+        elif action in ("transition", "comment"):
+            if not self.args.dry_run:
+                drop_record(env_of(self.svc), self.lease, row, status="rejected", extra=None)
+        else:
+            # TODO(#30): rejecting a launch record cancels the held job (jobsctl cancel) and runs
+            # the restore flow when the agent never ran
+            raise _not_implemented("rejecting a launch confirmation", 30)
+        record = self.record_object(str(row["id"]))
+        if self.args.dry_run:
+            record = {**record, "status": "open"}
+        data = {"pending": record, "work": str(row["work_id"]), "claim_released": released}
+        verb = "would reject" if self.args.dry_run else "rejected"
+        lines = [sanitize_text(f"{verb} {row['id']} for {row['work_id']}")]
+        return StartOutput(0, data, lines)
+
+
+# --- confirm ------------------------------------------------------------------------------------
+
+
+class Confirm(_Command):
+    def _run(self) -> StartOutput:
+        row, item = self.open_record()
+        self.check_state(row)
+        action = str(row["action"])
+        if action == "start":
+            if item is None or item["phase"] != "pending":
+                raise _refusal(
+                    "not_pending",
+                    "the item is not in phase pending",
+                    {"phase": None if item is None else str(item["phase"])},
+                )
+            return self._confirm_start(row, item)
+        if action in ("transition", "comment"):
+            phase = None if item is None else str(item["phase"])
+            if phase not in ACTIVE and not (row["event"] == "stopped" and phase == "stopped"):
+                raise _refusal("not_pending", "the item is not active", {"phase": phase})
+            # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
+            raise _not_implemented("confirming a transition or comment record", 32)
+        if item is None or item["phase"] != "starting":
+            raise _refusal(
+                "not_pending",
+                "the item is not in phase starting",
+                {"phase": None if item is None else str(item["phase"])},
+            )
+        # TODO(#30): re-run the other pre- hooks and continue the held job (jobsctl retry)
+        raise _not_implemented("confirming a launch record", 30)
+
+    # --- a pending start ------------------------------------------------------------------------
+
+    def _request(self, row: sqlite3.Row) -> StartRequest:
+        details = workstore.pending_details(self.conn, str(row["id"]))
+        raw = details.get("overrides")
+        overrides: dict[str, Any] = raw if isinstance(raw, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+        skill, mode, sandbox = (overrides.get(k) for k in ("skill", "mode", "sandbox"))
+        if (
+            (mode is not None and mode not in MODES)
+            or (sandbox is not None and sandbox not in SANDBOX_LEVELS)
+            or (skill is not None and not isinstance(skill, str))
+        ):
+            raise StateError("state_corrupt", "a stored start override is not valid")
+        return StartRequest(
+            key=str(row["work_id"]).partition(":")[2],
+            skill=skill,
+            mode=mode,
+            sandbox=sandbox,
+            dry_run=self.args.dry_run,
+            yes=self.args.yes,
+            config_path=self.args.config_path,
+        )
+
+    def _decision_ids(self, row: sqlite3.Row) -> list[str]:
+        """The flags' ids and ``start-by:<starter>`` (the starter stays in the snapshot)."""
+        start_by = f"start-by:{row['actor']}"
+        ids = [d for d in self.svc.decision_ids if d != start_by][:15]
+        return [*ids, start_by]
+
+    def _confirm_start(self, row: sqlite3.Row, item: sqlite3.Row) -> StartOutput:
+        svc = self.svc
+        details = workstore.pending_details(self.conn, str(row["id"]))
+        ids = self._decision_ids(row)
+        svc.decision_ids = ids
+        if svc.claims is not None:
+            svc.claims.decision_ids = list(ids)
+        start = Start(svc, self._request(row))
+        self.start = start
+        start._check_request()  # pyright: ignore[reportPrivateUsage]
+        start.origin = PendingOrigin(
+            actor=str(row["actor"]),
+            unattended=details.get("unattended") is True,
+            hint=ESCALATION_HINT,
+        )
+        escalated = row["escalated_by"]
+        start.skip_hooks = frozenset({escalated} if escalated in PRE_HOOKS else ())
+        start.lease = self.lease
+        cand = Candidate(
+            site=str(item["site"]),
+            key=str(item["key"]),
+            work_id=str(item["id"]),
+            claim=None,
+            renewed=None,
+            item=item,
+            restart=False,
+        )
+        try:
+            prep = start.evaluate(cand)
+            if not self.args.dry_run:
+                self._renew_claim(start, cand)
+        except Failure as exc:
+            self._recheck_failed(row, exc)
+            raise
+        if self.args.dry_run:
+            return self._dry_run(row, prep)
+        blocking, gate = start.run_hooks(prep)
+        if blocking is not None and blocking.verdict == "veto":
+            raise start._veto(blocking)  # pyright: ignore[reportPrivateUsage]
+        if blocking is not None:
+            # an escalation leaves the record, the item and the claim as they are
+            return self._output(row, None, [], None, 13, ["escalated again"])
+        if self._stale(row, prep):
+            return self._superseded(row, prep, start)
+        req = dataclasses.replace(
+            start._confirm_request(prep, gate),  # pyright: ignore[reportPrivateUsage]
+            rule_confirm="ask",
+            gate_allows=False,
+            empty_plan=False,
+        )
+        if not prep.empty:  # an empty re-plan with the same launch summary asks nothing
+            verdict = svc.confirmation.decide(req)
+            if verdict is Verdict.PENDING:
+                raise Failure.own(
+                    2,
+                    "invalid_argument",
+                    "confirm needs a terminal to ask on, or --yes with a human actor",
+                    reason="human_only",
+                )
+            if verdict is Verdict.DECLINED:
+                raise Failure.own(20, "refused", "the confirmation was declined", reason="declined")
+        return self._apply(row, prep, cand, start)
+
+    def _renew_claim(self, start: Start, cand: Candidate) -> None:
+        """Live re-check: the claim (a refused renewal tries a new ``claim``; a refusal of that is
+        ``claim_lost``)."""
+        claims = self.svc.claims
+        assert claims is not None
+        try:
+            result = claims.claim(cand.site, cand.key, renew=True, work_id=cand.work_id)
+            if not result.held:
+                if result.status != "refused":
+                    raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
+                result = claims.claim(cand.site, cand.key, work_id=cand.work_id)
+                if result.status == "refused":
+                    raise _refusal(
+                        "claim_lost",
+                        "the claim on the ticket cannot be taken again",
+                        {"lower_reason": result.reason or "refused"},
+                    )
+                if not result.held:
+                    raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
+        except ClaimError as exc:
+            raise Failure.own(2, "invalid_argument", str(exc), reason="invalid_argument") from exc
+        cand.claim = result.claim
+        assert self.svc.store is not None
+        with self.svc.store.transaction(self.lease) as conn:
+            store_claim(conn, cand.work_id, result.claim)
+
+    def _recheck_failed(self, row: sqlite3.Row, failure: Failure) -> None:
+        """A permanent refusal of a live re-check (exit 20) rejects the record and ends the item
+        (``failed``, claim released plainly); anything else leaves everything as it is."""
+        if self.args.dry_run or failure.exit_code != 20 or not failure.permanent:
+            return
+        extra: dict[str, Any] = {"rejected_by": "confirm_recheck"}
+        if isinstance(failure.reason, str) and re.fullmatch(
+            r"[a-z][a-z0-9_]{0,63}", failure.reason
+        ):
+            extra["reason"] = failure.reason
+        end_start(env_of(self.svc), self.lease, row, status="rejected", extra=extra)
+
+    # --- compare, apply -------------------------------------------------------------------------
+
+    def _stale(self, row: sqlite3.Row, prep: Prepared) -> bool:
+        """Steps 4 and 5: an empty re-plan with the same launch summary is fine (someone else
+        applied the changes); otherwise any other hash must equal the stored one."""
+        launch_same = prep.launch_sha256 == row["launch_sha256"]
+        if prep.empty and launch_same:
+            return False
+        stored: Any = json.loads(row["plan_sha256"] or "{}")
+        return prep.plan_hashes != stored or not launch_same
+
+    def _superseded(self, row: sqlite3.Row, prep: Prepared, start: Start) -> StartOutput:
+        new_id = start._store_pending(  # pyright: ignore[reportPrivateUsage]
+            prep, escalated_by=None, supersedes=str(row["id"])
+        )
+        return self._output(row, new_id, [], None, 13, ["stale_plan: a new pending record"])
+
+    def _apply(
+        self, row: sqlite3.Row, prep: Prepared, cand: Candidate, start: Start
+    ) -> StartOutput:
+        pending_id = str(row["id"])
+        attempt = Attempt.begin(
+            self.svc.state_dir,
+            actor=self.svc.actor,
+            decision_id=list(self.svc.decision_ids),
+            target=cand.work_id,
+            action="pending_confirm",
+            inputs={"work_id": cand.work_id, "pending_id": pending_id},
+        )
+        try:
+            out = start.apply(prep, cand, pending_id=pending_id)
+        except Failure as exc:
+            landed = "restore" in exc.body.get("details", {})
+            _finish(attempt, "failed", landed)
+            raise
+        data = out.data
+        if out.exit_code == 13 and data.get("pending") is not None:
+            _finish(attempt, "ok", False)
+            return self._output(
+                row, str(data["pending"]["id"]), [], None, 13, ["escalated by ticketctl"]
+            )
+        _finish(attempt, "ok", True)
+        return self._output(
+            row,
+            None,
+            list(data["applied"]),
+            data["job"],
+            out.exit_code,
+            [f"confirmed {pending_id} for {cand.work_id}"],
+            warnings=list(data["warnings"]),
+        )
+
+    def _dry_run(self, row: sqlite3.Row, prep: Prepared) -> StartOutput:
+        applied = [
+            {"step": e["step"], "status": "planned"}
+            for e in step_entries([w.plan for w in prep.writes])
+        ]
+        stale = self._stale(row, prep)
+        lines = [
+            sanitize_text(f"would confirm {row['id']} for {row['work_id']}"),
+            *(["  the plan changed: a new pending record would be created"] if stale else []),
+        ]
+        return self._output(row, None, applied, None, 0, lines, keep_open=True)
+
+    def _output(
+        self,
+        row: sqlite3.Row,
+        new_id: str | None,
+        applied: list[dict[str, Any]],
+        job: dict[str, Any] | None,
+        exit_code: int,
+        lines: list[str],
+        *,
+        warnings: list[dict[str, Any]] | None = None,
+        keep_open: bool = False,
+    ) -> StartOutput:
+        record = self.record_object(str(row["id"]))
+        if keep_open:
+            record = {**record, "status": "open"}
+        data = {
+            "pending": record,
+            "work": str(row["work_id"]),
+            "applied": applied,
+            "job": job,
+            "new_pending": self.record_object(new_id) if new_id is not None else None,
+            "warnings": warnings or [],
+        }
+        return StartOutput(exit_code, data, [sanitize_text(line) for line in lines])
+
+
+def _finish(attempt: Attempt, result: str, changed: bool) -> None:
+    try:
+        attempt.finish(result, changed=changed)
+    except StateError:
+        pass  # a failed finish is a warning: the change stands
