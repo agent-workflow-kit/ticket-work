@@ -1,0 +1,16 @@
+ticket-work: start K<U+001B>[1m-1
+  title:        "Fix the login page"
+  reporter:     "Ann Example"
+  reporter id:  acct-0001
+  reporter is:  trusted
+  repository:   host.example/org/repo
+  branch:       feat/demo-2-fix-the-login-page
+  base:         m<U+001B>[2Jain
+  mode:         inter active
+  sandbox:      iso<U+0007>lated
+  settings:     pro<U+001B>ject, u ser
+  changes:
+    transition: status: To Do -> In Progress
+    transition: assignee: none -> me
+    sprint_add: sprint: none -> Sprint 7
+Proceed? [y/N] 

@@ -124,3 +124,18 @@ def wait_until(check: Callable[[], bool], seconds: float = 10) -> bool:
             return True
         time.sleep(0.02)
     return check()
+
+
+class Proxy:
+    """A module stand-in that answers every name like ``module`` except the ``over`` ones, so a
+    test replaces one call inside the code under test without touching the real module (other
+    threads, such as the driving person, keep the real one)."""
+
+    def __init__(self, module: Any, **over: Any) -> None:
+        self._module = module
+        self._over = over
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._over:
+            return self._over[name]
+        return getattr(self._module, name)

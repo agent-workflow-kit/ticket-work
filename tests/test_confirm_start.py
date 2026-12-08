@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.confirmfix import Person, person
+from tests.confirmfix import Person, Proxy, person
 from tests.fakes import FakeTools
 from tests.startfix import KEY, install_outbox_spy, make_env, plan_doc, ticket_doc
 from tests.test_start_apply import (
@@ -138,6 +138,51 @@ def test_the_second_dialog_can_decline(
         at_terminal(monkeypatch, who)
         code, out = env.start(capsys, f"main:{KEY}")
     assert code == 20 and error_of(out)["reason"] == "declined" and who.prompts == 2
+
+
+def test_a_stale_replan_whose_second_dialog_finds_no_terminal_is_a_pending_start(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = ask_env(monkeypatch, fakes, tmp_path)
+    stale_first(fakes)
+    new_transition_plan(fakes)
+    monkeypatch.setattr(actor_module, "has_terminal", lambda: True)
+    asked: list[str] = []
+
+    def dialog(_text: str, _path: str, *, timeout: float) -> confirm.Answer:
+        asked.append("asked")
+        if len(asked) == 2:
+            raise confirm.NoTerminal("gone")
+        return confirm.Answer.YES
+
+    monkeypatch.setattr(confirm, "ask_on_terminal", dialog)
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 13 and out["pending"]["status"] == "open" and len(asked) == 2
+
+
+@pytest.mark.parametrize("raised", [SystemExit(129), KeyboardInterrupt()])
+def test_a_hangup_or_interrupt_in_the_dialog_declines_and_releases_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    raised: BaseException,
+) -> None:
+    env = ask_env(monkeypatch, fakes, tmp_path)
+
+    def hung_up(*_args: object, **_kwargs: object) -> object:
+        raise raised
+
+    with person([None]) as who:
+        at_terminal(monkeypatch, who)
+        monkeypatch.setattr(confirm, "select", Proxy(select, select=hung_up))
+        code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 20 and error_of(out)["reason"] == "declined"
+    assert env.row() is None and env.pending() == []
+    assert len(released(env)) == 1 and "--failed" not in released(env)[0]
 
 
 # --- the rows that never ask --------------------------------------------------------------------
@@ -291,11 +336,16 @@ sys.exit({Verdict.PROCEED: 0, Verdict.DECLINED: 1, Verdict.PENDING: 2}[verdict])
 """
 
 
-def run_child(mode: str, typed: bytes | None, *, wait: float = 30) -> tuple[int, bytes]:
+def run_child(mode: str, typed: bytes | None, home: Path, *, wait: float = 30) -> tuple[int, bytes]:
     """Run the dialog in a child whose stdin, stdout and stderr are a pseudo-terminal (its
     controlling terminal when ``mode`` is ``ctty``). Only this child is ever killed."""
     master, slave = pty.openpty()
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(Path(os.environ["HOME"]))}
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
     proc = subprocess.Popen(
         [sys.executable, "-c", CHILD, mode],
         stdin=slave,
@@ -342,15 +392,19 @@ def child_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.parametrize(
     ("typed", "code"), [(b"y\n", 0), (b"n\n", 1), (b"\x04", 1), (b"\x03", 1), (b"maybe\n", 1)]
 )
-def test_the_real_dev_tty_of_a_child(child_env: None, typed: bytes, code: int) -> None:
-    got, seen = run_child("ctty", typed)
+def test_the_real_dev_tty_of_a_child(
+    child_env: None, tmp_path: Path, typed: bytes, code: int
+) -> None:
+    got, seen = run_child("ctty", typed, tmp_path)
     assert got == code
     assert b"\x1b[2J" not in seen and "‮".encode() not in seen
     assert b"Proceed? [y/N] " in seen
 
 
-def test_a_child_without_a_controlling_terminal_never_blocks(child_env: None) -> None:
-    got, seen = run_child("none", None, wait=20)
+def test_a_child_without_a_controlling_terminal_never_blocks(
+    child_env: None, tmp_path: Path
+) -> None:
+    got, seen = run_child("none", None, tmp_path, wait=20)
     assert got == 2 and b"Proceed?" not in seen  # a pending start, nothing was asked
 
 

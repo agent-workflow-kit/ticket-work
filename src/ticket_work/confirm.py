@@ -66,12 +66,16 @@ class NoTerminal(Exception):
 # Text that looks like the choice of the question: it is shown as ``<y/n>`` so that the question
 # is the only ``[y/N]`` on the screen (a script that waits for the prompt is not fooled either).
 _CHOICE = re.compile(r"\[\s*y\s*/\s*n\s*\]", re.IGNORECASE)
+_BLANKS = re.compile(r"\s+")
 
 
 def _value(text: object, limit: int = VALUE_LIMIT, empty: str = "(none)") -> str:
     if not isinstance(text, str) or not text:
         return empty
-    clean = sanitize_text(sanitize_line(text), limit=limit)
+    # Runs of blanks become one space and a quote becomes a marker, so padding cannot fake a
+    # line's layout and a quote cannot end the quotes around free text.
+    flat = _BLANKS.sub(" ", sanitize_line(text)).replace('"', "<U+0022>")
+    clean = sanitize_text(flat, limit=limit)
     return _CHOICE.sub("<y/n>", clean) or empty
 
 
@@ -164,7 +168,18 @@ def ask_on_terminal(
     """Show ``text`` on the terminal at ``path`` and read the answer from it.
 
     Raises ``NoTerminal`` before anything is written when ``path`` does not open or is not a
-    terminal. Input typed before the question is dropped, and what is left after the answer too."""
+    terminal. Input typed before the question is dropped, and what is left after the answer too.
+    An interrupt anywhere in the dialog is ``INTERRUPT`` and a hangup signal (which unwinds as
+    ``SystemExit``) is ``EOF``: both are a no, and the terminal is always closed."""
+    try:
+        return _ask(text, path, timeout)
+    except KeyboardInterrupt:
+        return Answer.INTERRUPT
+    except SystemExit:
+        return Answer.EOF
+
+
+def _ask(text: str, path: str, timeout: float) -> Answer:
     try:
         fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:

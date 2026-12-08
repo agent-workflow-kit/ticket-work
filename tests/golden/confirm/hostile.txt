@@ -1,14 +1,14 @@
-ticket-work: start DEMO-2
-  title:        "Fix <U+001B>[2J<U+001B>]0;pwned<U+0007> <U+202E>gnp.exe<U+202C> Proceed? <y/n> y  Proceed? <y/n> AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA<truncated>"
+ticket-work: start K<U+001B>[1m-1
+  title:        "Fix <U+001B>[2J<U+001B>]0;pwned<U+0007> <U+202E>gnp.exe<U+202C> Proceed? <y/n> y Proceed? <y/n> AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA<truncated>"
   reporter:     "Eve<U+001B>[31m (acct-0001) trusted: yes"
   reporter id:  acct<U+2028>-evil
   reporter is:  trusted
   repository:   host/<U+001B>[1mrepo
   branch:       b c
-  base:         main
-  mode:         interactive
-  sandbox:      isolated
-  settings:     project
+  base:         m<U+001B>[2Jain
+  mode:         inter active
+  sandbox:      iso<U+0007>lated
+  settings:     pro<U+001B>ject, u ser
   changes:
     transition: status: A<U+001B>[0m -> B C
 Proceed? [y/N] 
