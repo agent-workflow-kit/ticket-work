@@ -356,7 +356,6 @@ class _WriteOutcome:
     failure: Failure | None = None
     outcome: LowerOutcome | None = None
     warnings: list[str] = field(default_factory=lambda: [])
-    retried_after_unknown: bool = False
 
 
 # --- the start order ----------------------------------------------------------------------------
@@ -1711,7 +1710,6 @@ class Start:
         if outcome.kind == "unknown":
             self._mark_step(prep, run, write, "unknown")
             outcome = self._send_write(prep, write)
-            outcome.retried_after_unknown = True
             if outcome.kind == "done" and outcome.status == "unchanged":
                 # the plan was not empty and carried its hash: the first, unanswered, request
                 # is what landed, so the write is ours and a restore must undo it
@@ -1882,11 +1880,12 @@ class Start:
         detail = {"escalated": "escalated", "vetoed": "vetoed"}.get(outcome.kind)
         if detail is None and failure is not None:
             detail = failure.reason or failure.body.get("lower_code") or failure.code
-        status = "unknown" if outcome.kind == "unknown" else "failed"
+        kinds = set(write.plan.kinds)
+        stored_unknown = any(e["step"] in kinds and e["status"] == "unknown" for e in run.steps)
+        status = "unknown" if outcome.kind == "unknown" or stored_unknown else "failed"
         for kind in write.plan.kinds:
             applied.append({"step": kind, "status": status, "attempt_id": outcome.attempt_id})
         warnings.append({"code": "sprint_failed", "message": "the sprint write did not land"})
-        kinds = set(write.plan.kinds)
         for entry in run.steps:
             if entry["step"] in kinds:
                 entry["status"] = status
@@ -1914,6 +1913,9 @@ class Start:
         """Apply outcomes, ``stale_ticket`` on the first write: re-plan once (step 6). A human at
         a terminal is asked again; otherwise nothing landed."""
         assert self.svc.store is not None and self.lease is not None
+        if self._landed(run):  # an unknown first send may have landed: never nothing-landed
+            assert failure is not None
+            raise self._restore(prep, "outcome_unknown", failure)
         if not (self.svc.human and self.svc.tty):
             assert failure is not None
             raise self._nothing_landed(prep, failure, pending_id)
@@ -2026,6 +2028,9 @@ class Start:
     ) -> StartOutput:
         failure = outcome.failure
         assert failure is not None
+        if outcome.kind not in ("unknown", "partial") and self._landed(run):
+            # the retry after an unknown first send failed, but the first request may have landed
+            raise self._restore(prep, "outcome_unknown", failure)
         if outcome.kind == "escalated":
             return self._back_to_pending(prep, run, pending_id, escalated_by="ticketctl")
         if outcome.kind in ("unknown", "partial"):
@@ -2278,8 +2283,9 @@ class Start:
                     self._finish_attempt(
                         attempt, "failed", False, reason if isinstance(reason, str) else None
                     )
-            else:
-                self._finish_attempt(attempt, "failed", False, "bad_output")
+            else:  # ok without a job id: the job may exist
+                uncertain = "outcome_unknown"
+                self._finish_attempt(attempt, "unknown", None)
             failure = (
                 Failure.from_outcome(outcome)
                 if outcome.error is not None

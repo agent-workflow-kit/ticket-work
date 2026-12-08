@@ -1008,3 +1008,108 @@ def test_a_renewed_claim_is_kept_when_the_item_it_belongs_to_says_released(env: 
     run._release_found(cand, failure)  # pyright: ignore[reportPrivateUsage]
     assert released(env) == []
     assert failure.decision is not None and failure.decision.mode.value == "none"
+
+
+# --- review round 2: a retry after an unknown first send, and a job id that is missing -----------
+
+
+def retry_error(env: StartEnv, kind: str) -> None:
+    """The second ``--yes`` transition (the retry after the unknown first send) answers ``kind``."""
+    if kind == "failed":
+        env.fakes.fail_error(
+            "ticketctl", 12, "rate_limited", "x", "transition",
+            argv_has=("--yes",), nth=2, first=True, retryable=True,
+        )  # fmt: skip
+    elif kind == "stale":
+        env.fakes.fail_error(
+            "ticketctl", 20, "stale_ticket", "moved", "transition",
+            argv_has=("--yes",), nth=2, first=True, reason="stale_ticket",
+        )  # fmt: skip
+    else:
+        env.fakes.fail_error(
+            "ticketctl", 20, "precondition_failed", "x", "transition",
+            argv_has=("--yes",), nth=2, first=True, reason="precondition_failed",
+        )  # fmt: skip
+
+
+def fail_second_begin(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    original = start_module.Attempt.begin
+    seen: list[str] = []
+
+    def begin(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("action") == action:
+            seen.append(action)
+            if len(seen) == 2:
+                raise StateError("state_io", "the audit log cannot be written")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(start_module.Attempt, "begin", staticmethod(begin))
+
+
+def assert_restored_as_unknown(env: StartEnv, restorer: Recorder) -> None:
+    assert [r.cause for r in restorer.requests] == ["outcome_unknown"]
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert released(env) == []
+    assert steps_of(env)["transition"] == "unknown"
+
+
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("kind", ["failed", "stale", "refused"])
+def test_a_retry_that_fails_after_an_unknown_first_send_runs_the_restore_flow(
+    env: StartEnv, kind: str, auto: bool
+) -> None:
+    env.prime()
+    if auto:
+        auto_env(env)
+    unknown_outcome(env.fakes, "transition", nth=1)
+    retry_error(env, kind)
+    restorer = Recorder("deferred")
+    request = auto_request() if auto else start_module.StartRequest(key=f"main:{KEY}")
+    result = env.run_api(request, actor="auto:cron" if auto else "human:t", restorer=restorer)
+    assert isinstance(result, start_module.Failure)
+    assert_restored_as_unknown(env, restorer)
+
+
+def test_an_unrecorded_retry_after_an_unknown_first_send_runs_the_restore_flow(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.prime()
+    unknown_outcome(env.fakes, "transition", nth=1)
+    fail_second_begin(monkeypatch, "transition")
+    restorer = Recorder("deferred")
+    result = env.run_api(start_module.StartRequest(key=f"main:{KEY}"), restorer=restorer)
+    assert isinstance(result, start_module.Failure)
+    assert len(transition_writes(env)) == 1
+    assert_restored_as_unknown(env, restorer)
+
+
+def test_a_sprint_write_unknown_then_unrecorded_stays_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = sprint_env(monkeypatch, fakes, tmp_path)
+    unknown_outcome(fakes, "sprint add", nth=1)
+    fail_second_begin(monkeypatch, "sprint_add")
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 0 and [w["code"] for w in out["warnings"]] == ["sprint_failed"]
+    assert steps_of(env)["sprint_add"] == "unknown"
+    assert [a["status"] for a in out["applied"] if a["step"] == "sprint_add"] == ["unknown"]
+
+
+def test_an_add_that_answers_ok_without_a_job_id_is_an_unknown_outcome(env: StartEnv) -> None:
+    env.prime()
+    env.fakes.respond(
+        "jobsctl", "add", payload={"created": True}, validate=False, nth=2, first=True
+    )
+    restorer = Recorder("deferred")
+    outcome = env.run_api(start_module.StartRequest(key=f"main:{KEY}"), restorer=restorer)
+    assert isinstance(outcome, start_module.Failure)
+    assert [r.cause for r in restorer.requests] == ["outcome_unknown"]
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert released(env) == []
+    audit = [r["result"] for r in env.audit() if r["action"] == "enqueue"]
+    assert audit == ["attempted", "unknown"]
