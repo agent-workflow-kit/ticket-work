@@ -97,6 +97,8 @@ def far_expiry(env: StartEnv, pid: str) -> None:
 
 
 _SPAWNED: list[subprocess.Popen[str]] = []
+_STARTED: dict[int, float] = {}
+_MIN_AGE = 1.5
 
 
 def reap_spawned() -> None:
@@ -118,12 +120,14 @@ def _cpu_ticks(pid: int) -> int:
 
 def wait_blocked(*children: subprocess.Popen[str], timeout: float = 20.0) -> None:
     """Wait until every child is alive and has stopped using the CPU (it is waiting on the lease
-    the test holds): its CPU time is above zero and does not grow over three samples."""
+    the test holds): it has lived at least ``_MIN_AGE`` seconds (a slow or descheduled child has
+    not reached the wait yet, whatever its CPU time), its CPU time is above zero and does not
+    grow over three samples."""
     deadline = time.monotonic() + timeout
     for child in children:
         steady = 0
         last = -1
-        while steady < 3:
+        while steady < 3 or time.monotonic() - _STARTED[child.pid] < _MIN_AGE:
             assert child.poll() is None, "the child ended before it blocked on the lease"
             assert time.monotonic() < deadline, "the child never blocked on the lease"
             ticks = _cpu_ticks(child.pid)
@@ -149,6 +153,7 @@ def popen(env: StartEnv, command: str, *args: str, actor: str = "human:t") -> su
         text=True,
     )
     _SPAWNED.append(child)
+    _STARTED[child.pid] = time.monotonic()
     return child
 
 
