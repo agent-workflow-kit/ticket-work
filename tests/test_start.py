@@ -549,7 +549,7 @@ def test_a_ticket_whose_prompt_would_exceed_one_mib_is_refused(
         (10, "not_found", {}),
         (12, "clone_failed", {}),
         (20, "refused", {"reason": "dirty"}),
-        (21, "ambiguous", {"candidates": []}),
+        (21, "ambiguous", {"candidates": ["a"], "validate": False}),
     ],
 )
 def test_a_repository_wtctl_cannot_resolve_is_exit_12_before_anything_changes(
