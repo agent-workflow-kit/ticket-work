@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ticket_work.config import ConfigError
+from ticket_work.config import ConfigError, load_config, started_confirm_problem
 from ticket_work.events import PR_EVENT_ORDER, Event
 from ticket_work.statusmap import (
     Rule,
@@ -485,3 +486,58 @@ def test_property_guard_matches_forward_reachability() -> None:
         assert guard_passes(rule, caught, live) is bool(
             reachable(caught, live) & set(rule.from_ or ())
         )
+
+
+OWN_NEVER = "must be ask or auto for started"
+INHERITED_NEVER = "must be ask or auto for started (it is unset and defaults.confirm is never)"
+
+
+@pytest.mark.parametrize(
+    ("rule", "default", "want"),
+    [
+        ({"confirm": "never"}, "ask", OWN_NEVER),
+        ({"confirm": "never"}, "never", OWN_NEVER),
+        ({}, "never", INHERITED_NEVER),
+        ({"confirm": "auto"}, "never", None),
+        ({}, "ask", None),
+    ],
+)
+def test_started_confirm_problem_texts(
+    rule: dict[str, Any], default: str, want: str | None
+) -> None:
+    assert started_confirm_problem(rule, default) == want
+
+
+def test_inherited_never_has_the_same_text_in_the_config_and_statusmap_loaders(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "defaults: {confirm: never}\nboards:\n  main:\n    site: s1\n    repos:\n"
+        "      - {match: {}, repo: r, base: b}\n"
+        "    status_map:\n      started: {to: A, from: [B]}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as from_config:
+        load_config(path)
+    with pytest.raises(ConfigError) as from_map:
+        load({"started": {"to": "A", "from": ["B"]}}, "never")
+    key = "boards.main.status_map.started.confirm"
+    assert from_config.value.errors == [{"key": key, "message": INHERITED_NEVER}]
+    assert from_map.value.errors == [{"key": key, "message": INHERITED_NEVER}]
+
+
+def test_explicit_never_is_refused_by_both_loaders(tmp_path: Path) -> None:
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "boards:\n  main:\n    site: s1\n    repos:\n      - {match: {}, repo: r, base: b}\n"
+        "    status_map:\n      started: {to: A, from: [B], confirm: never}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as from_config:
+        load_config(path)  # the schema refuses it first, with its own wording
+    with pytest.raises(ConfigError) as from_map:
+        load({"started": {"to": "A", "from": ["B"], "confirm": "never"}})
+    key = "boards.main.status_map.started.confirm"
+    assert from_config.value.key == key
+    assert from_map.value.errors == [{"key": key, "message": OWN_NEVER}]

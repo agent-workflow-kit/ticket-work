@@ -22,6 +22,8 @@ EVERY_COMMAND = [
     ("ticketctl", ["get", "K-1", "--json"]),
     ("ticketctl", ["whoami", "--json"]),
     ("ticketctl", ["--site", "s", "sites", "resolve", "K-1", "--json"]),
+    ("ticketctl", ["sites", "resolve", "--project", "PROJ", "--json"]),
+    ("ticketctl", ["sprints", "resolve", "open", "--site", "s", "--project", "PROJ", "--json"]),
     ("ticketctl", ["transition", "K-1", "--to", "x", "--json"]),
     ("ticketctl", ["transition", "K-1", "--to", "x", "--dry-run", "--json"]),
     ("ticketctl", ["transitions", "K-1", "--json"]),

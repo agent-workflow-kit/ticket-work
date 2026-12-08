@@ -1,0 +1,31 @@
+{
+  "error": {
+    "code": "lower_failed",
+    "message": "validate found 1 problem(s); first: wtctl cannot resolve host.example/org/other (lower_failed, sibling exit 12, ticket-work exit 12, code clone_failed)",
+    "reason": null,
+    "details": {
+      "problems": [
+        {
+          "code": "repo_unresolved",
+          "message": "wtctl cannot resolve host.example/org/other (lower_failed, sibling exit 12, ticket-work exit 12, code clone_failed)",
+          "board": "main",
+          "tool": "wtctl"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "pass_env_missing_tmux",
+          "message": "agent.mode is interactive and jobs.pass_env does not list TMUX: an interactive launch from a job may need it",
+          "board": null,
+          "tool": null
+        }
+      ]
+    },
+    "tool": null,
+    "lower_code": null,
+    "lower_error": null,
+    "hook": null,
+    "hook_stderr": null,
+    "decision_ids": []
+  }
+}

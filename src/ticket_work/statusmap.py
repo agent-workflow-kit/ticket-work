@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from .config import ConfigError
+from .config import ConfigError, started_confirm_problem
 from .events import EVENT_NAMES, PR_EVENT_ORDER, Event
 
 CONFIRM_VALUES: Final = ("ask", "auto", "never")
@@ -120,9 +120,10 @@ def _load_rule(event: str, raw: object, where: str, default_confirm: str) -> Rul
     confirm = raw.get("confirm", default_confirm)
     if confirm not in CONFIRM_VALUES or not isinstance(confirm, str):
         raise _fail(f"{where}.confirm", "must be ask, auto or never")
-    if event == "started" and confirm == "never":
-        why = "" if "confirm" in raw else " (it is unset and defaults.confirm is never)"
-        raise _fail(f"{where}.confirm", f"must be ask or auto for started{why}")
+    if event == "started":
+        problem = started_confirm_problem(raw, default_confirm)
+        if problem is not None:
+            raise _fail(f"{where}.confirm", problem)
     comment = raw.get("comment", False)
     if not isinstance(comment, bool):
         raise _fail(f"{where}.comment", "must be true or false")

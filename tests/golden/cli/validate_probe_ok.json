@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "probe": true,
+  "tools": [
+    {
+      "name": "ticketctl",
+      "found": true,
+      "version": "0.42.2",
+      "minimum": "0.32.0"
+    },
+    {
+      "name": "ticket-queue",
+      "found": true,
+      "version": "0.37.7",
+      "minimum": null
+    },
+    {
+      "name": "forgectl",
+      "found": true,
+      "version": "0.57.0",
+      "minimum": "0.52.0"
+    },
+    {
+      "name": "agent-spawn",
+      "found": true,
+      "version": "0.38.3",
+      "minimum": null
+    },
+    {
+      "name": "jobsctl",
+      "found": true,
+      "version": "0.36.2",
+      "minimum": null
+    },
+    {
+      "name": "wtctl",
+      "found": true,
+      "version": "1.2.2",
+      "minimum": null
+    }
+  ],
+  "boards": [
+    {
+      "name": "main",
+      "site": "alpha",
+      "repos_resolved": 1
+    }
+  ],
+  "problems": [],
+  "warnings": [
+    {
+      "code": "pass_env_missing_tmux",
+      "message": "agent.mode is interactive and jobs.pass_env does not list TMUX: an interactive launch from a job may need it",
+      "board": null,
+      "tool": null
+    }
+  ]
+}

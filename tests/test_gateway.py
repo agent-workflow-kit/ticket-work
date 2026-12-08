@@ -263,6 +263,25 @@ def test_a_timeout_stops_the_exact_child_and_fails_transient(fakes: FakeTools) -
     assert _wait_dead(entry.pid)
 
 
+def test_a_timeout_kills_the_grandchildren_of_a_sibling_too(
+    fakes: FakeTools, tmp_path: Path
+) -> None:
+    pidfile = tmp_path / "grandchild.pid"
+    path = tmp_path / "forgectl"
+    path.write_text(f"#!/bin/sh\n/bin/sleep 300 &\necho $! > {pidfile}\nwait\n", encoding="utf-8")
+    path.chmod(0o755)
+    gw = Gateway(
+        tools={"forgectl": str(path)},
+        env={**isolated_env(tmp_path), "PATH": "/bin:/usr/bin"},
+        call_timeout=1.0,
+        stop_grace=1.0,
+    )
+    with pytest.raises(LowerFailure):
+        gw.call("forgectl", ["prs", "--json"])
+    pid = int(pidfile.read_text())
+    assert _wait_dead(pid)
+
+
 def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(fakes: FakeTools) -> None:
     fakes.hang("wtctl", ignore_sigterm=True)
     started = time.monotonic()

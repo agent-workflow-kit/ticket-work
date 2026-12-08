@@ -333,7 +333,9 @@ def _not_implemented(args: argparse.Namespace) -> int:
 
 def _validate(args: argparse.Namespace) -> int:
     context = args.context
-    result = validate_offline(context.config, context.config_error, probe=args.probe)
+    result = validate_offline(
+        context.config, context.config_error, probe=args.probe, gateway=context.gateway
+    )
     if result.problems:
         first = result.problems[0]["message"]
         code = _fail(

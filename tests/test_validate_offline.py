@@ -190,28 +190,6 @@ def test_headless_with_empty_global_setting_sources_has_no_notice(
     assert warning_codes(payload) == []
 
 
-def test_probe_is_reported_as_not_implemented(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg = write(tmp_path, BOARD)
-    code, payload, _ = run(capsys, "--config", cfg, "validate", "--probe")
-    assert code == 0
-    validate_against("cli/validate.json", payload)
-    assert payload["probe"] is False
-    (warning,) = [w for w in payload["warnings"] if w["code"] == "probe_not_implemented"]
-    assert "TODO" not in warning["message"] and "#22" not in warning["message"]
-
-
-def test_probe_on_invalid_config_still_fails_and_carries_the_warning(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg = write(tmp_path, "nonsense: 1\n")
-    code, envelope, _ = run(capsys, "--config", cfg, "validate", "--probe")
-    assert code == 12
-    codes = [w["code"] for w in envelope["error"]["details"]["warnings"]]
-    assert codes == ["probe_not_implemented"]
-
-
 def test_problem_message_is_capped() -> None:
     problems = config_problems(ConfigError("x" * 5000))
     assert len(problems[0]["message"]) == MAX_MESSAGE
@@ -607,8 +585,8 @@ def test_validate_creates_no_file_and_starts_no_process(
     cfg = write(tmp_path, BOARD)
     make_state(tmp_path)
     before = snapshot(tmp_path)
-    code, _, _ = run(capsys, "--config", cfg, "validate", "--probe")
-    assert code == 0
+    code, payload, _ = run(capsys, "--config", cfg, "validate")
+    assert code == 0 and payload["probe"] is False and payload["tools"] == []
     assert snapshot(tmp_path) == before
     assert not (state_dir(tmp_path) / "jobs").exists()
 
