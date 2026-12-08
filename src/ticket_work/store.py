@@ -220,8 +220,9 @@ def _io(exc: BaseException) -> StateError:
     return StateError("state_io", f"the state database failed: {type(exc).__name__}")
 
 
-def _open_db_file(dir_fd: int, directory: Path) -> Path:
-    """Create or check ``state.db`` (never through a symbolic link) and its sidecar files."""
+def _open_db_file(dir_fd: int, directory: Path, *, create: bool = True) -> Path:
+    """Create (only with ``create``) or check ``state.db`` (never through a symbolic link) and its
+    sidecar files."""
     for suffix in ("", "-wal", "-shm", "-journal"):
         name = DB_FILE + suffix
         try:
@@ -233,10 +234,15 @@ def _open_db_file(dir_fd: int, directory: Path) -> Path:
     try:
         fd = os.open(
             DB_FILE,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
             dir_fd=dir_fd,
         )
+    except FileNotFoundError as exc:
+        if create:
+            raise StateError("unsafe_state_dir", f"{DB_FILE} cannot be opened safely") from exc
+        # a read-only caller found the file gone since it looked: do not create it
+        raise StateError("state_io", f"{DB_FILE} does not exist") from exc
     except OSError as exc:
         raise StateError("unsafe_state_dir", f"{DB_FILE} cannot be opened safely") from exc
     try:
@@ -313,7 +319,7 @@ class Store:
         directory = state_dir if state_dir is not None else state_dir_path()
         dir_fd = open_state_dir(directory, create=create)
         try:
-            path = _open_db_file(dir_fd, directory)
+            path = _open_db_file(dir_fd, directory, create=create)
         finally:
             os.close(dir_fd)
         try:

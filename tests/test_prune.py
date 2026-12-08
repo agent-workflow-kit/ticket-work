@@ -552,7 +552,8 @@ def test_text_output_and_quiet(capsys: pytest.CaptureFixture[str]) -> None:
     )
     assert err == "warning: agent_left: agent ag-left of s:P-2 was not torn down\n"
     code, text, err = run(capsys, "--quiet", "prune", json_mode=False)
-    assert (code, text) == (0, "") and err == ""
+    assert (code, text) == (0, "")
+    assert err == "warning: agent_left: agent ag-left of s:P-2 was not torn down\n"
 
 
 def test_warning_text_is_sanitized(capsys: pytest.CaptureFixture[str]) -> None:
@@ -563,3 +564,138 @@ def test_warning_text_is_sanitized(capsys: pytest.CaptureFixture[str]) -> None:
         )
     _, _, err = run(capsys, "prune", json_mode=False)
     assert chr(0x1B) not in err and chr(0x202E) not in err and "<U+001B>" in err
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+
+
+def test_item_with_an_invalid_key_and_no_store_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, _ = run(capsys, *HUMAN, "prune", "--item", "not a key")
+    assert code == 2 and out["error"]["code"] == "invalid_argument"
+    assert not state_path().exists()
+
+
+def test_dry_run_counts_a_live_lease_like_a_real_run(capsys: pytest.CaptureFixture[str]) -> None:
+    seed()
+    with open_store() as store:
+        lease = Leases(store).acquire("ticket", "s:P-2", timeout=0)
+        dry = run(capsys, "prune", "--dry-run")[1]
+        real = run(capsys, "prune")[1]
+        lease.release()
+    assert dry["dry_run"] is True and real["dry_run"] is False
+    assert dry["removed"] == real["removed"] and dry["skipped"] == real["skipped"]
+    assert real["removed"]["work_items"] == 2 and real["skipped"] == 5
+
+
+def test_item_dry_run_reports_a_live_lease_as_busy_like_a_real_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed()
+    monkeypatch.setattr(prune_module, "ITEM_LEASE_WAIT", 0.0)
+    with open_store() as store:
+        lease = Leases(store).acquire("ticket", "s:P-1", timeout=0)
+        dry = run(capsys, *HUMAN, "prune", "--item", "P-1", "--dry-run")
+        real = run(capsys, *HUMAN, "prune", "--item", "P-1")
+        lease.release()
+    assert dry[0] == real[0] == 20
+    assert dry[1]["error"]["reason"] == real[1]["error"]["reason"] == "busy"
+
+
+def test_an_item_updated_after_the_selection_is_kept(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The transaction checks the age again: a row bumped after the selection is not deleted."""
+    seed()
+    original = Leases.acquire
+
+    def acquire(self: Leases, kind: str, key: str, **kwargs: Any) -> Any:
+        lease = original(self, kind, key, **kwargs)
+        if key == "s:P-1":
+            self.store.conn.execute(
+                "UPDATE work_items SET updated = ? WHERE id = 's:P-1'", (RECENT,)
+            )
+        return lease
+
+    monkeypatch.setattr(Leases, "acquire", acquire)
+    out = run(capsys, "prune")[1]
+    assert out["removed"]["work_items"] == 2
+    with open_store() as store:
+        assert "s:P-1" in ids(store)
+
+
+def test_quiet_suppresses_only_the_summary_line(capsys: pytest.CaptureFixture[str]) -> None:
+    seed()
+    code, text, err = run(capsys, "--quiet", "prune", "--dry-run", json_mode=False)
+    assert (code, text) == (0, "")
+    assert err == "warning: agent_left: agent ag-left of s:P-2 was not torn down\n"
+
+
+def test_quiet_with_json_prints_the_warnings_in_the_document_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seed()
+    code, out, err = run(capsys, "--quiet", "prune", "--dry-run")
+    assert code == 0 and err == "" and out["warnings"][0]["code"] == "agent_left"
+
+
+@pytest.mark.parametrize("bad", ["999999w", "999999d"])
+def test_older_than_overflow_is_a_usage_error(bad: str, capsys: pytest.CaptureFixture[str]) -> None:
+    seed()
+    code, out, _ = run(capsys, "prune", "--older-than", bad)
+    assert code == 2 and out["error"]["code"] == "invalid_argument"
+
+
+@pytest.mark.parametrize("key", ["work", "pending"])
+def test_a_retention_that_overflows_keeps_everything(
+    key: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed()
+    config = tmp_path / "c.yaml"
+    config.write_text(f"retention: {{{key}: 999999w}}\n", encoding="utf-8")
+    code, out, _ = run(capsys, "--config", str(config), "prune", "--dry-run")
+    assert code == 0
+    validate_against("cli/prune.json", out)
+    if key == "work":
+        assert out["removed"]["work_items"] == 0
+    else:
+        assert out["removed"]["pending_expired"] == 1  # only the child of a deleted item
+
+
+def test_more_than_the_cap_of_warnings_are_truncated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with open_store() as store:
+        for n in range(prune_module.MAX_WARNINGS + 10):
+            add_finished(
+                store, f"s:W-{n}", "merged", cleanup_teardown="not_needed", agent=agent("live")
+            )
+    code, out, _ = run(capsys, "prune", "--dry-run")
+    assert code == 0
+    validate_against("cli/prune.json", out)
+    assert len(out["warnings"]) == 256
+    assert out["warnings"][-1]["code"] == "warnings_truncated"
+    assert out["warnings"][-1]["message"] == "11 more warnings not shown"
+
+
+def test_a_hostile_board_is_not_copied_into_a_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    with open_store() as store:
+        add_finished(
+            store,
+            "s:P-1",
+            "merged",
+            cleanup_teardown="not_needed",
+            board="Bad\nboard" + chr(0x1B),
+            agent=agent("live"),
+        )
+    code, out, _ = run(capsys, "prune", "--dry-run")
+    assert code == 0
+    validate_against("cli/prune.json", out)
+    assert out["warnings"][0]["board"] is None
+
+
+def test_item_refusal_names_the_open_pending_record(capsys: pytest.CaptureFixture[str]) -> None:
+    seed()
+    out = run(capsys, *HUMAN, "prune", "--item", "P-7")[1]
+    assert "pd-dddddddd" in out["error"]["message"]

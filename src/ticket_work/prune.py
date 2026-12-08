@@ -25,20 +25,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from . import durations
 from .audit import append_log
 from .leases import Lease, Leases
 from .prompt import sweep_prompt_files
-from .readside import CommandError, Output, resolve_one, usage
+from .readside import CommandError, Output, parse_typed_key, resolve_one, usage
 from .sanitize import sanitize_text
 from .scope import FINISHED
 from .statedir import StateError, state_dir_path
 from .store import Store
 
+_BOARD_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # board_name in schemas/defs.json
 ITEM_LEASE_WAIT = 30.0
 MAX_WARNINGS = 256
 _COMPLETE_TEARDOWN = ("done", "not_needed")
@@ -96,7 +98,7 @@ def _agent_warning(row: sqlite3.Row) -> dict[str, Any] | None:
         "message": sanitize_text(
             f"agent {agent['id']} of {row['id']} was not torn down", limit=1024
         ),
-        "board": row["board"],
+        "board": row["board"] if _BOARD_RE.fullmatch(str(row["board"])) else None,
         "tool": "agent-spawn",
     }
 
@@ -133,6 +135,7 @@ class _Plan:
 def _apply(
     conn: sqlite3.Connection,
     ids: list[str],
+    cutoff: str | None,
     pending_cutoff: str | None,
     plan: _Plan,
     *,
@@ -140,7 +143,8 @@ def _apply(
     attention: bool,
 ) -> None:
     """Count (and with ``delete``, delete) the items ``ids`` and the expired pending records. Each
-    item is read again first: one that stopped being eligible since the selection is skipped."""
+    item is read again first: one that stopped being eligible since the selection (no longer
+    finished, a blocker, or, with a ``cutoff``, no longer older than it) is skipped."""
     gone: set[str] = set()
     for work_id in ids:
         found = _rows(conn, f"{_ITEM_SQL} WHERE id = ?", work_id)
@@ -148,6 +152,9 @@ def _apply(
             plan.skipped += 1
             continue
         row = found[0]
+        if cutoff is not None and not (durations.is_ts(row["updated"]) and row["updated"] < cutoff):
+            plan.skipped += 1
+            continue
         if _blocker(conn, row, attention=attention) is not None:
             plan.skipped += 1
             continue
@@ -212,7 +219,9 @@ def _release(leases: list[Lease]) -> None:
             pass  # the lease was taken over or the store failed; the delete result stands
 
 
-def _bulk(store: Store, args: argparse.Namespace, plan: _Plan, cutoff: str, pending: str) -> None:
+def _bulk(
+    store: Store, args: argparse.Namespace, plan: _Plan, cutoff: str | None, pending: str | None
+) -> None:
     conn = store.conn
     selected: list[str] = []
     for row in _rows(
@@ -221,13 +230,20 @@ def _bulk(store: Store, args: argparse.Namespace, plan: _Plan, cutoff: str, pend
     ):
         if not durations.is_ts(row["updated"]):
             plan.skipped += 1  # the age cannot be known: keep it
-        elif row["updated"] < cutoff:
+        elif cutoff is not None and row["updated"] < cutoff:
             selected.append(row["id"])
+    leasing = Leases(store)
     if args.dry_run:
-        _apply(conn, selected, pending, plan, delete=False, attention=True)
+        # No lease is taken, but a live holder is counted as the real run counts it.
+        free = []
+        for work_id in selected:
+            if _live_holder(leasing, work_id):
+                plan.skipped += 1
+            else:
+                free.append(work_id)
+        _apply(conn, free, cutoff, pending, plan, delete=False, attention=True)
         return
     leases: list[Lease] = []
-    leasing = Leases(store)
     try:
         held: list[str] = []
         for work_id in selected:
@@ -239,9 +255,15 @@ def _bulk(store: Store, args: argparse.Namespace, plan: _Plan, cutoff: str, pend
                     raise
                 plan.skipped += 1
         with store.transaction(*leases) as tx:
-            _apply(tx, held, pending, plan, delete=True, attention=True)
+            _apply(tx, held, cutoff, pending, plan, delete=True, attention=True)
     finally:
         _release(leases)
+
+
+def _live_holder(leasing: Leases, work_id: str) -> bool:
+    """Whether a live process holds the item's ticket lease (read only)."""
+    info = leasing.info("ticket", work_id)
+    return info is not None and info.alive
 
 
 def _one(store: Store, args: argparse.Namespace, plan: _Plan) -> None:
@@ -263,22 +285,35 @@ def _one(store: Store, args: argparse.Namespace, plan: _Plan) -> None:
             )
         why = _blocker(connection, row, attention=False)
         if why is not None:
-            message = (
-                "an open pending record remains; confirm or reject it first"
-                if why == "pending"
-                else "cleanup is not complete (teardown done or not_needed, claim released)"
-            )
+            if why == "pending":
+                open_ids = ", ".join(
+                    r["id"]
+                    for r in _rows(
+                        connection,
+                        "SELECT id FROM pending WHERE work_id = ? AND status = 'open' "
+                        "ORDER BY id LIMIT 5",
+                        work_id,
+                    )
+                )
+                message = sanitize_text(
+                    f"an open pending record remains ({open_ids}); confirm or reject it first",
+                    limit=1024,
+                )
+            else:
+                message = "cleanup is not complete (teardown done or not_needed, claim released)"
             raise CommandError(20, "refused", message, reason="not_active", details=_details(row))
 
     if args.dry_run:
+        if _live_holder(Leases(store), work_id):  # the real run waits for it, then reports busy
+            raise StateError("busy", "the ticket lease is held by another process")
         check(conn)
-        _apply(conn, [work_id], None, plan, delete=False, attention=False)
+        _apply(conn, [work_id], None, None, plan, delete=False, attention=False)
         return
     lease = Leases(store).acquire("ticket", work_id, timeout=ITEM_LEASE_WAIT, timeout_reason="busy")
     try:
         with store.transaction(lease) as tx:
             check(tx)
-            _apply(tx, [work_id], None, plan, delete=True, attention=False)
+            _apply(tx, [work_id], None, None, plan, delete=True, attention=False)
     finally:
         _release([lease])
 
@@ -290,6 +325,12 @@ def _duration(text: str, name: str) -> timedelta:
     return value
 
 
+def _cutoff(moment: datetime, age: timedelta) -> str | None:
+    """The timestamp ``age`` before ``moment``; ``None`` when nothing can be that old."""
+    found = durations.back_from(moment, age)
+    return None if found is None else durations.format_ts(found)
+
+
 def prune_items(args: argparse.Namespace) -> Output:
     context = args.context
     data = context.config.data
@@ -298,7 +339,14 @@ def prune_items(args: argparse.Namespace) -> Output:
     )
     pending_age = _duration(data["retention"]["pending"], "retention.pending")
     moment = durations.now()
+    cutoff = _cutoff(moment, older)
+    if cutoff is None and args.older_than is not None:
+        raise usage("--older-than is too long ago to be a date")
+    # A retention too long for any date means nothing is old enough: keep everything.
+    pending_cutoff = _cutoff(moment, pending_age)
     plan = _Plan()
+    if args.item is not None:
+        parse_typed_key(args.item)  # a value that is not a key is exit 2, also without a store
     store = context.open_store_if_exists()
     if store is None and args.item is not None:
         raise CommandError(10, "not_found", "no such work item")
@@ -308,13 +356,7 @@ def prune_items(args: argparse.Namespace) -> Output:
                 if args.item is not None:
                     _one(store, args, plan)
                 else:
-                    _bulk(
-                        store,
-                        args,
-                        plan,
-                        durations.format_ts(moment - older),
-                        durations.format_ts(moment - pending_age),
-                    )
+                    _bulk(store, args, plan, cutoff, pending_cutoff)
         except sqlite3.Error as exc:  # the transaction was rolled back; nothing is half deleted
             raise StateError(
                 "state_io", f"the state database failed: {type(exc).__name__}"
@@ -356,7 +398,7 @@ def _sweep_prompts(plan: _Plan, now: float) -> None:
 
 
 def _output(args: argparse.Namespace, result: dict[str, Any]) -> Output:
-    if args.json or args.quiet:
+    if args.json:
         return Output(result)
     removed = result["removed"]
     verb = "would remove" if result["dry_run"] else "removed"
@@ -366,4 +408,5 @@ def _output(args: argparse.Namespace, result: dict[str, Any]) -> Output:
         f"pending records; skipped {result['skipped']}"
     )
     warnings = [sanitize_text(f"warning: {w['code']}: {w['message']}") for w in result["warnings"]]
-    return Output(result, [summary], warnings)
+    # --quiet suppresses the summary line only; a warning is never quiet.
+    return Output(result, [] if args.quiet else [summary], warnings)

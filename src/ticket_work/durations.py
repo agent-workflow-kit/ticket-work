@@ -16,7 +16,7 @@ _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})"
 )
-_SINCE_DURATION = re.compile(r"([0-9]{1,6})([mhdw])")
+_SINCE_DURATION = re.compile(r"([0-9]{1,4})([mhdw])")
 
 
 def now() -> datetime:
@@ -45,13 +45,22 @@ def parse_since(text: str, *, at: datetime) -> datetime | None:
     date ``YYYY-MM-DD`` (00:00 UTC) or a duration ``<n>m|h|d|w`` counted back from ``at``.
     ``None`` when ``text`` fits none of them."""
     match = _SINCE_DURATION.fullmatch(text)
-    if match is not None:
-        return at - timedelta(seconds=int(match.group(1)) * _SECONDS[match.group(2)])
     try:
+        if match is not None:
+            return at - timedelta(seconds=int(match.group(1)) * _SECONDS[match.group(2)])
         if _DATE.fullmatch(text):
             return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
         if _RFC3339.fullmatch(text):
-            return datetime.fromisoformat(text)
-    except ValueError:
+            # the UTC conversion is where an extreme date with an offset overflows
+            return datetime.fromisoformat(text).astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
     return None
+
+
+def back_from(moment: datetime, age: timedelta) -> datetime | None:
+    """``moment`` minus ``age``, or ``None`` when that is before the first representable date."""
+    try:
+        return moment - age
+    except OverflowError:
+        return None

@@ -36,6 +36,16 @@ RETAIN_AFTER = timedelta(hours=24)
 SHOW_EVENTS = 20
 _SITE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _LABEL_RE = re.compile(r"[^=\s][^=]*=.+", re.DOTALL)
+# The keys of the closed objects in schemas/defs.json (link_facts, pending_details).
+_FACT_KEYS = (
+    "state", "draft", "head_sha", "head_ref", "base_ref", "is_fork", "merged_head_sha",
+    "updated_at", "activity_at",
+)  # fmt: skip
+_DETAIL_KEYS = (
+    "changes", "plans", "overrides", "unattended", "previous", "intent", "superseded_by",
+    "superseded_by_event", "rejected_by", "reason", "hint", "apply_error", "job_id", "attempt",
+)  # fmt: skip
+TITLE_MAX = 1024  # maxLength of a title in schemas/defs.json
 _PR_URL = re.compile(
     r"https?://([^/\s]+)/(.+?)/(?:-/)?(?:pull|merge_requests)/([0-9]+)(?:[/?#].*)?", re.IGNORECASE
 )
@@ -158,6 +168,12 @@ def _rows(conn: sqlite3.Connection, sql: str, *args: object) -> list[sqlite3.Row
     return cursor.fetchall()
 
 
+def _keep(value: dict[str, Any] | None, names: tuple[str, ...]) -> dict[str, Any] | None:
+    """The stored keys of ``value`` that the closed schema names (an unknown stored key is not
+    printed); ``None`` stays ``None``."""
+    return None if value is None else {name: value[name] for name in names if name in value}
+
+
 def _pick(value: Any, names: tuple[str, ...]) -> dict[str, Any] | None:
     return None if value is None else {name: value.get(name) for name in names}
 
@@ -181,7 +197,15 @@ def _agent(row: sqlite3.Row) -> dict[str, Any] | None:
 def _labels(row: sqlite3.Row) -> list[str]:
     work_id: str = row["id"]
     key = work_id[len(row["site"]) + 1 :] if work_id.startswith(f"{row['site']}:") else row["key"]
-    return [f"ticket={key}", "owner=ticket-work", f"repo={row['repo']}", f"board={row['board']}"]
+    labels = [f"ticket={key}", "owner=ticket-work"]
+    # todo(#24): start must always set board and repo; the schema (work_labels, minItems 4, and
+    # the required repo/board strings) has no form for a NULL, so such a row is not schema-valid.
+    labels += [f"{name}={row[name]}" for name in ("repo", "board") if row[name] is not None]
+    return labels
+
+
+def _details(row: sqlite3.Row) -> dict[str, Any]:
+    return _keep(_json(row["details"], dict, "pending details"), _DETAIL_KEYS) or {}
 
 
 def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> list[dict[str, Any]]:
@@ -192,6 +216,8 @@ def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> lis
         "SELECT * FROM pending WHERE work_id = ? AND status = 'open' ORDER BY created, id",
         work_id,
     ):
+        # todo(#25): writers must always set expires; a NULL falls back to created (so it reads
+        # as expired), as docs/interface.md says.
         expires = row["expires"] or row["created"]
         records.append(
             {
@@ -200,7 +226,7 @@ def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> lis
                 "action": row["action"],
                 "target": row["work_id"],
                 "created": row["created"],
-                "summary": row["summary"] or "",
+                "summary": (row["summary"] or "")[:TITLE_MAX],
                 "expires": expires,
                 "actor": row["actor"],
                 "plan_sha256": _json(row["plan_sha256"], dict, "plan_sha256") or {},
@@ -209,7 +235,7 @@ def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> lis
                 "event": row["event"],
                 "escalated_by": row["escalated_by"],
                 "status": "expired" if expires < now_ts else "open",
-                "details": _json(row["details"], dict, "pending details") or {},
+                "details": _details(row),
             }
         )
     return records
@@ -230,7 +256,7 @@ def _links(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
                 "state": row["state"],
                 "counts": bool(row["counts"]),
                 "label_synced": bool(row["label_synced"]),
-                "facts": _json(row["facts"], dict, "link facts"),
+                "facts": _keep(_json(row["facts"], dict, "link facts"), _FACT_KEYS),
                 "linked_at": row["created"],
             }
         )
@@ -298,7 +324,7 @@ def work_item(
         "key": row["key"],
         "requested_keys": _json(row["requested_keys"], list, "requested_keys"),
         "board": row["board"],
-        "title": row["title"] or "",
+        "title": (row["title"] or "")[:TITLE_MAX],
         "phase": row["phase"],
         "needs_attention": bool(attention),
         "attention": attention,
@@ -360,7 +386,7 @@ def work_summary(
         "site": row["site"],
         "key": row["key"],
         "board": row["board"],
-        "title": row["title"] or "",
+        "title": (row["title"] or "")[:TITLE_MAX],
         "phase": row["phase"],
         "needs_attention": bool(attention),
         "repo": row["repo"],
@@ -598,27 +624,35 @@ def _open_audit() -> int | None:
 
 
 def _audit_lines(fd: int) -> Iterator[bytes]:
-    """The complete lines of the file, each at most one record long; a longer line is skipped to
-    its end (bounded memory)."""
+    """The complete lines of the file, each at most ``MAX_RECORD_BYTES`` long counting its newline
+    (the writer's cap); a longer line is skipped to its end (bounded memory)."""
     with os.fdopen(fd, "rb") as handle:
-        while piece := handle.readline(MAX_RECORD_BYTES + 2):
-            if not piece.endswith(b"\n") and len(piece) == MAX_RECORD_BYTES + 2:
-                while (rest := handle.readline(MAX_RECORD_BYTES + 2)) and not rest.endswith(b"\n"):
-                    pass
+        while piece := handle.readline(MAX_RECORD_BYTES + 1):
+            if len(piece) > MAX_RECORD_BYTES:
+                while not piece.endswith(b"\n"):
+                    piece = handle.readline(MAX_RECORD_BYTES + 1)
+                    if not piece:
+                        break
                 continue
             yield piece
 
 
-def audit_records(*, since: str | None, after_seq: int | None) -> Iterator[dict[str, Any]]:
-    """The audit records that pass the filters, in file order. A line that does not parse as a JSON
-    object with an integer ``seq`` and a timestamp ``ts`` (a torn line, which may sit mid-file
-    after a repaired crash) is skipped."""
-    fd = _open_audit()
-    if fd is None:
-        return
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError("a number out of range")
+    return value
+
+
+def _records(fd: int, *, since: str | None, after_seq: int | None) -> Iterator[dict[str, Any]]:
+    """Filter the records of the open audit file ``fd`` (which this generator closes)."""
     for line in _audit_lines(fd):
         try:
-            record = json.loads(line)
+            record = json.loads(line, parse_constant=_reject_constant, parse_float=_finite)
         except (ValueError, RecursionError):
             continue
         if not isinstance(record, dict):
@@ -635,15 +669,59 @@ def audit_records(*, since: str | None, after_seq: int | None) -> Iterator[dict[
         yield record
 
 
-def _open_target(path: str) -> TextIO:
+def _encode_record(record: dict[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+@dataclass
+class _Target:
+    """A new ``--to`` file and the verified parent directory it was created in."""
+
+    handle: TextIO
+    dir_fd: int
+    name: str
+    ident: tuple[int, int]
+
+    def discard(self) -> None:
+        """Remove the file this export created (by name inside the verified parent directory, and
+        only when that name still is the same file); never raises."""
+        try:
+            self.handle.close()
+        except OSError:
+            pass
+        try:
+            now = os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) == self.ident:
+                os.unlink(self.name, dir_fd=self.dir_fd)
+        except OSError:
+            pass
+
+
+def _open_target(path: str) -> _Target:
     """A new file for ``--to`` (mode 0600, never an existing file or a symbolic link)."""
+    directory, name = os.path.split(path)
+    if not name:
+        raise usage("--to must name a file")
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError as exc:
-        raise usage("--to names a file that exists; export writes a new file") from exc
+        dir_fd = os.open(directory or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
         raise usage(f"--to cannot be written: {type(exc).__name__}") from exc
-    return os.fdopen(fd, "w", encoding="ascii", newline="\n")
+    try:
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except FileExistsError as exc:
+        os.close(dir_fd)
+        raise usage("--to names a file that exists; export writes a new file") from exc
+    except OSError as exc:
+        os.close(dir_fd)
+        raise usage(f"--to cannot be written: {type(exc).__name__}") from exc
+    info = os.fstat(fd)
+    handle = os.fdopen(fd, "w", encoding="ascii", newline="\n")
+    return _Target(handle, dir_fd, name, (info.st_dev, info.st_ino))
 
 
 def export_audit(args: argparse.Namespace) -> Output:
@@ -658,14 +736,28 @@ def export_audit(args: argparse.Namespace) -> Output:
                 "duration such as 12h or 7d"
             )
         since = durations.format_ts(moment)
-    records = audit_records(since=since, after_seq=args.after_seq)
-    lines = (json.dumps(r, ensure_ascii=True, separators=(",", ":")) for r in records)
+    # The audit file is opened and checked before any target file is created.
+    fd = _open_audit()
+    records = iter(()) if fd is None else _records(fd, since=since, after_seq=args.after_seq)
+    lines = (_encode_record(r) for r in records)
     if args.to is None:
         return Output(None, lines)
-    target = _open_target(args.to)
+    try:
+        target = _open_target(args.to)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
     try:
         for line in lines:
-            target.write(line + "\n")
+            target.handle.write(line + "\n")
+        target.handle.close()
+    except BaseException:
+        target.discard()
+        raise
     finally:
-        target.close()
+        close = getattr(records, "close", None)
+        if close is not None:
+            close()
+        os.close(target.dir_fd)
     return Output()

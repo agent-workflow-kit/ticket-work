@@ -638,3 +638,169 @@ def test_export_does_not_create_or_change_the_audit_file(
     before = path.read_bytes()
     run(capsys, "export", "--after-seq", "1")
     assert path.read_bytes() == before
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+
+
+def test_export_to_leaves_no_file_when_the_audit_file_is_unsafe(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    os.chmod(write_audit(1), 0o664)
+    target = tmp_path / "out.jsonl"
+    code, out, _ = run(capsys, "export", "--to", str(target))
+    assert code == 12 and out["error"]["reason"] == "unsafe_state_dir"
+    assert not target.exists()
+
+
+def test_export_to_removes_the_partial_file_when_a_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ticket_work import readside
+
+    write_audit(3)
+    original = readside._encode_record
+    calls = []
+
+    def failing(record: dict[str, Any]) -> str:
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("injected")
+        return original(record)
+
+    monkeypatch.setattr(readside, "_encode_record", failing)
+    target = tmp_path / "out.jsonl"
+    code = run(capsys, "export", "--to", str(target), json_mode=False)[0]
+    assert code != 0
+    assert not target.exists()
+    monkeypatch.setattr(readside, "_encode_record", original)
+    assert run(capsys, "export", "--to", str(target), json_mode=False)[0] == 0
+    assert seqs(target.read_text()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "999999w",
+        "0001-01-01T00:00:00+23:59",
+        "9999-12-31T23:59:59-23:59",
+        "12345m",
+    ],
+)
+def test_export_since_out_of_range_is_a_usage_error(
+    bad: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_audit(1)
+    code, out, _ = run(capsys, "export", "--since", bad)
+    assert code == 2 and out["error"]["code"] == "invalid_argument"
+
+
+def test_export_skips_non_json_numbers(capsys: pytest.CaptureFixture[str]) -> None:
+    path = write_audit(2)
+    lines = path.read_bytes().splitlines()
+    bad = [
+        b'{"seq":50,"ts":"2026-12-07T00:00:00Z","x":NaN}',
+        b'{"seq":51,"ts":"2026-12-07T00:00:00Z","x":Infinity}',
+        b'{"seq":52,"ts":"2026-12-07T00:00:00Z","x":-Infinity}',
+        b'{"seq":53,"ts":"2026-12-07T00:00:00Z","x":1e999}',
+    ]
+    path.write_bytes(b"\n".join([lines[0], *bad, lines[1]]) + b"\n")
+    out = run(capsys, "export", json_mode=False)[1]
+    assert seqs(out) == [1, 2]
+    assert "NaN" not in out and "Infinity" not in out
+
+
+def _line_of_size(seq: int, size: int) -> bytes:
+    """One audit line of exactly ``size`` bytes including its newline."""
+    head = b'{"seq":%d,"ts":"2026-12-07T00:00:00Z","x":"' % seq
+    tail = b'"}\n'
+    return head + b"a" * (size - len(head) - len(tail)) + tail
+
+
+def test_export_line_cap_counts_the_newline(capsys: pytest.CaptureFixture[str]) -> None:
+    from ticket_work.audit import MAX_RECORD_BYTES as cap
+
+    path = write_audit(1)
+    first = path.read_bytes()
+    path.write_bytes(
+        first
+        + _line_of_size(20, cap)
+        + _line_of_size(21, cap + 1)
+        + _line_of_size(22, cap + 2)
+        + _line_of_size(23, 3 * cap)
+        + _line_of_size(24, cap - 1)
+    )
+    assert seqs(run(capsys, "export", json_mode=False)[1]) == [1, 20, 24]
+
+
+def seed_null_columns() -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1", board=None, repo=None, branch=None, base=None)
+
+
+def test_a_null_column_gives_no_label_with_a_none_value(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seed_null_columns()
+    labels = run(capsys, "list")[1]["items"][0]["labels"]
+    assert labels == ["ticket=K-1", "owner=ticket-work"]
+    shown = run(capsys, "show", "K-1")[1]
+    assert shown["labels"] == labels and "None" not in json.dumps(shown["labels"])
+    assert run(capsys, "list", "--label", "repo=None")[1]["count"] == 0
+
+
+def test_hostile_stored_values_stay_inside_the_closed_schemas(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1", title="t" * 3000)
+        add_link(
+            store,
+            "s:K-1",
+            facts=json.dumps(
+                {
+                    "state": "open",
+                    "draft": False,
+                    "head_sha": None,
+                    "head_ref": None,
+                    "base_ref": None,
+                    "is_fork": False,
+                    "merged_head_sha": None,
+                    "updated_at": None,
+                    "activity_at": None,
+                    "extra": "x",
+                }
+            ),
+        )
+        add_pending(store, "s:K-1", details=json.dumps({"unattended": True, "extra": {"a": 1}}))
+    listed = run(capsys, "list")[1]
+    validate_against("cli/list.json", listed)
+    assert len(listed["items"][0]["title"]) == 1024
+    shown = run(capsys, "show", "K-1")[1]
+    validate_against("cli/show.json", shown)
+    assert "extra" not in shown["links"][0]["facts"]
+    assert shown["pending_records"][0]["details"] == {"unattended": True}
+
+
+def test_a_pending_record_without_an_expiry_reads_as_expired(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1")
+        add_pending(store, "s:K-1", expires=None)
+    record = run(capsys, "show", "K-1")[1]["pending_records"][0]
+    assert record["status"] == "expired" and record["expires"] == RECENT
+
+
+def test_store_open_without_create_never_creates_the_database() -> None:
+    from ticket_work.statedir import StateError
+    from ticket_work.store import Store
+
+    with open_store():
+        pass
+    (state_path() / "state.db").unlink()
+    for suffix in ("-wal", "-shm"):
+        (state_path() / ("state.db" + suffix)).unlink(missing_ok=True)
+    with pytest.raises(StateError):
+        Store.open("t", create=False)
+    assert not (state_path() / "state.db").exists()
