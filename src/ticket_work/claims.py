@@ -535,7 +535,9 @@ class Claims:
             args += ["--query", query]
         if self.ttl is not None:
             args += ["--ttl", self.ttl]
-        started = durations.now()
+        # ticket-queue truncates claimed_at to the second: floor the baseline the same way, or a
+        # claim landed in the call's own second would look older than the call
+        started = durations.now().replace(microsecond=0)
         call = self._send(
             [*args, *self._common()],
             action="claim",
@@ -552,16 +554,18 @@ class Claims:
         except LowerFailure:
             return ClaimResult("failed", call)
         known = {w.upper() for w in owned}
-        fresh = tuple(
+        unowned = tuple(
             e
             for e in listing.entries
-            if not e.hidden
-            and e.claimed_at is not None
-            and e.claimed_at >= started
-            and not any(f"{e.site}:{k}".upper() in known for k in e.keys())
+            if not e.hidden and not any(f"{e.site}:{k}".upper() in known for k in e.keys())
         )
+        fresh = tuple(e for e in unowned if e.claimed_at is not None and e.claimed_at >= started)
+        undated = tuple(e for e in unowned if e.claimed_at is None)
         if not listing.complete:
             return ClaimResult("failed", call)
+        if undated:
+            # an entry whose age cannot be told might be this call's claim: never drop it silently
+            return ClaimResult("failed", call, ambiguous=(*fresh, *undated))
         if len(fresh) == 1:
             return ClaimResult("held", call, _entry_claim(fresh[0]), None, recovered=True)
         if not fresh:

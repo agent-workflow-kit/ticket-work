@@ -980,6 +980,39 @@ def test_next_claim_does_not_adopt_an_entry_without_a_claim_time(env: Env) -> No
     assert env.claims.next_claim().status == "failed"
 
 
+def test_next_claim_adopts_a_claim_landed_in_the_second_the_call_started(env: Env) -> None:
+    """claimed_at is truncated to the second, the call start is not: 12:00:00Z >= 12:00:00.400."""
+    env.clock.advance(0.4)
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    _listing(env, entry("NEW-2", holder=env.holder, claimed_ago=0, now=NOW))
+    result = env.claims.next_claim()
+    assert result.held and result.recovered
+    assert result.claim is not None and result.claim["key"] == "NEW-2"
+
+
+@pytest.mark.parametrize("bad", ["missing", "garbage"])
+def test_next_claim_treats_an_undated_unowned_entry_as_ambiguous(env: Env, bad: str) -> None:
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    undated = entry("ZZ-1", holder=env.holder)
+    if bad == "missing":
+        del undated["claimed_at"]
+    else:
+        undated["claimed_at"] = "not a time"
+    env.fakes.respond("ticket-queue", "claims", payload=listing(undated), validate=False)
+    result = env.claims.next_claim()
+    assert result.status == "failed" and not result.held
+    assert [e.key for e in result.ambiguous] == ["ZZ-1"]
+
+
+def test_next_claim_ignores_an_undated_entry_it_already_owns(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    undated = entry("ZZ-1", holder=env.holder)
+    del undated["claimed_at"]
+    env.fakes.respond("ticket-queue", "claims", payload=listing(undated), validate=False)
+    result = env.claims.next_claim(owned={f"{SITE}:ZZ-1"})
+    assert (result.status, result.ambiguous) == ("failed", ())
+
+
 @pytest.mark.parametrize("second", ["renewed", "gone"])
 def test_the_sweep_rereads_the_claim_under_the_lease(env: Env, second: str) -> None:
     old = entry("ZZ-9", holder=env.holder, renewed_ago=3600)
