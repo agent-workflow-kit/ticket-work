@@ -53,6 +53,6 @@
     "skipped",
     "warnings"
   ],
-  "description": "Counts of what was (or with --dry-run would be) removed; skipped counts finished items kept because their cleanup is unfinished; warnings carry agent_left.",
+  "description": "Counts of what was (or with --dry-run would be) removed; skipped counts items kept: finished items whose cleanup is unfinished, with an open pending record or (bulk) an attention reason, whose ticket lease a live process holds or is busy, or whose updated is not a valid timestamp; warnings carry agent_left, prompt_sweep_failed and warnings_truncated.",
   "title": "prune --json"
 }

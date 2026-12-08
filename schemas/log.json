@@ -584,6 +584,57 @@
       "type": "object",
       "properties": {
         "event": {
+          "const": "prune"
+        },
+        "v": {
+          "const": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {
+          "$ref": "defs.json#/$defs/ts"
+        },
+        "level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "actor": {
+          "$ref": "defs.json#/$defs/actor"
+        },
+        "decision_ids": {
+          "$ref": "defs.json#/$defs/decision_ids"
+        },
+        "work_id": {
+          "$ref": "defs.json#/$defs/work_id"
+        },
+        "outcome": {
+          "enum": [
+            "deleted"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "event",
+        "v",
+        "seq",
+        "ts",
+        "actor",
+        "decision_ids",
+        "work_id",
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "event": {
           "const": "attention"
         },
         "v": {

@@ -584,13 +584,21 @@ PROMPTS = "prompts"
 _NAME_RE = re.compile(r"[0-9a-f]{32}\.md")
 
 
-def _open_prompts_dir(state_dir: Path) -> int:
-    root = open_state_dir(state_dir)
-    try:
+def _open_prompts_dir(state_dir: Path, *, create: bool = True) -> int:
+    """The verified descriptor of ``prompts/``. With ``create=False`` a missing state or prompts
+    directory is a ``FileNotFoundError`` and nothing is created."""
+    if not create:
         try:
-            os.mkdir(PROMPTS, 0o700, dir_fd=root)
-        except FileExistsError:
-            pass
+            os.lstat(state_dir / PROMPTS)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise FileNotFoundError(PROMPTS) from exc
+    root = open_state_dir(state_dir, create=create)
+    try:
+        if create:
+            try:
+                os.mkdir(PROMPTS, 0o700, dir_fd=root)
+            except FileExistsError:
+                pass
         try:
             fd = os.open(
                 PROMPTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root
@@ -641,6 +649,38 @@ def write_prompt_file(state_dir: Path, text: str, *, max_bytes: int = MAX_PROMPT
         return state_dir / PROMPTS / name
     finally:
         os.close(dir_fd)
+
+
+PROMPT_MAX_AGE_SECONDS = 86400
+
+
+def sweep_prompt_files(
+    state_dir: Path, *, now: float, max_age_seconds: float = PROMPT_MAX_AGE_SECONDS
+) -> int:
+    """Delete the prompt files of ``prompts/`` older than ``max_age_seconds`` (default one day)
+    and return how many were deleted. Only regular files with the random names of
+    ``write_prompt_file`` are touched, never through a symbolic link; nothing is created, so a
+    state directory without ``prompts/`` gives 0. Shared by ``sync`` and ``prune``."""
+    try:
+        dir_fd = _open_prompts_dir(state_dir, create=False)
+    except FileNotFoundError:
+        return 0
+    removed = 0
+    try:
+        for name in sorted(os.listdir(dir_fd)):
+            if _NAME_RE.fullmatch(name) is None:
+                continue
+            try:
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or now - info.st_mtime <= max_age_seconds:
+                    continue
+                os.unlink(name, dir_fd=dir_fd)
+                removed += 1
+            except FileNotFoundError:
+                continue
+    finally:
+        os.close(dir_fd)
+    return removed
 
 
 def remove_prompt_file(state_dir: Path, path: Path) -> None:

@@ -1,0 +1,342 @@
+{
+ "id": "s:K-1",
+ "site": "s",
+ "key": "K-1",
+ "requested_keys": [
+  "OLD-9"
+ ],
+ "board": "main",
+ "title": "the title",
+ "phase": "working",
+ "needs_attention": true,
+ "attention": [
+  {
+   "reason": "pr_idle",
+   "detail": null,
+   "since": "2026-12-07T08:00:00Z"
+  },
+  {
+   "reason": "agent_blocked",
+   "detail": null,
+   "since": "2026-12-07T09:00:00Z"
+  }
+ ],
+ "repo": "host/o/r",
+ "branch": "feat/k-1",
+ "base": "main",
+ "holder": "ticket-work:t:qqqqqqqqqqqqqqqqqqqqqqqqqq",
+ "claim": {
+  "expires_at": "2026-12-07T13:00:00Z",
+  "renewed_at": "2026-12-07T10:00:00Z",
+  "state": "ok"
+ },
+ "previous": {
+  "status": "To Do",
+  "sprint_ids": [
+   4
+  ]
+ },
+ "started_status": "In Progress",
+ "steps": [
+  {
+   "step": "transition",
+   "status": "applied"
+  }
+ ],
+ "job": {
+  "id": null,
+  "status": "running",
+  "foreground": true
+ },
+ "agent": {
+  "id": "ag-1",
+  "status": "live",
+  "needs_attention": "blocked"
+ },
+ "links": [
+  {
+   "pr_id": "p1",
+   "repo_id": "host/o/r",
+   "pr": "https://host/o/r/pull/1",
+   "repo": "host/o/r",
+   "tier": "claimed",
+   "state": "linked",
+   "counts": true,
+   "label_synced": false,
+   "facts": {
+    "state": "open",
+    "draft": true,
+    "head_sha": "abcdef1",
+    "head_ref": "feat/k-2",
+    "base_ref": "main",
+    "is_fork": false,
+    "merged_head_sha": null,
+    "updated_at": "2026-12-07T10:00:00Z",
+    "activity_at": "2026-12-07T10:00:00Z"
+   },
+   "linked_at": "2026-12-07T10:00:00Z"
+  }
+ ],
+ "pending": [
+  "pd-aaaaaaaa",
+  "pd-bbbbbbbb"
+ ],
+ "cleanup": {
+  "teardown": "not_needed",
+  "claim": "held"
+ },
+ "restore_state": "none",
+ "last_report": {
+  "status": "blocked",
+  "summary": "need input\nline two"
+ },
+ "last_artifact": {
+  "prs": [
+   {
+    "url": "https://host/o/r/pull/1",
+    "pr_id": "p1",
+    "verdict": "linked"
+   }
+  ],
+  "branch": "feat/k-1",
+  "summary_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "rejected_claims": [
+  {
+   "url": "https://host/o/r/pull/9",
+   "why": "fork"
+  }
+ ],
+ "merge_wait": "others_open",
+ "labels": [
+  "ticket=K-1",
+  "owner=ticket-work",
+  "repo=host/o/r",
+  "board=main"
+ ],
+ "created": "2026-12-07T10:00:00Z",
+ "updated": "2026-12-07T10:00:00Z",
+ "pending_records": [
+  {
+   "id": "pd-aaaaaaaa",
+   "tool": "ticket-work",
+   "action": "transition",
+   "target": "s:K-1",
+   "created": "2026-12-07T10:00:00Z",
+   "summary": "move to review",
+   "expires": "2026-12-14T10:00:00Z",
+   "actor": "auto:cron",
+   "plan_sha256": {
+    "transition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "launch_sha256": null,
+   "rule": "pr_opened",
+   "event": "pr_opened",
+   "escalated_by": null,
+   "status": "open",
+   "details": {}
+  },
+  {
+   "id": "pd-bbbbbbbb",
+   "tool": "ticket-work",
+   "action": "transition",
+   "target": "s:K-1",
+   "created": "2026-12-07T10:00:00Z",
+   "summary": "move to review",
+   "expires": "2026-12-01T00:00:00Z",
+   "actor": "auto:cron",
+   "plan_sha256": {
+    "transition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "launch_sha256": null,
+   "rule": "pr_opened",
+   "event": "pr_opened",
+   "escalated_by": null,
+   "status": "expired",
+   "details": {}
+  }
+ ],
+ "events": [
+  {
+   "event": "pr_opened",
+   "event_key": "k24",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:24:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k23",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:23:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k22",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:22:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k21",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:21:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k20",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:20:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k19",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:19:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k18",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:18:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k17",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:17:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k16",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:16:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k15",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:15:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k14",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:14:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k13",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:13:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k12",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:12:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k11",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:11:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k10",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:10:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k09",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:09:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k08",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:08:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k07",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:07:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k06",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:06:00Z",
+   "rule": null,
+   "pending_id": null
+  },
+  {
+   "event": "pr_opened",
+   "event_key": "k05",
+   "outcome": "applied",
+   "reason": null,
+   "ts": "2026-12-07T10:05:00Z",
+   "rule": null,
+   "pending_id": null
+  }
+ ],
+ "lease_age_s": null
+}

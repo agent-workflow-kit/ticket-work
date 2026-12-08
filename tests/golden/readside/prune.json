@@ -1,0 +1,18 @@
+{
+ "dry_run": false,
+ "removed": {
+  "work_items": 3,
+  "links": 2,
+  "pending_resolved": 2,
+  "pending_expired": 2
+ },
+ "skipped": 4,
+ "warnings": [
+  {
+   "code": "agent_left",
+   "message": "agent ag-left of s:P-2 was not torn down",
+   "board": "main",
+   "tool": "agent-spawn"
+  }
+ ]
+}

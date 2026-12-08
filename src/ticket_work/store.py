@@ -141,6 +141,19 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )""",
         "INSERT INTO meta(key, value) VALUES ('sync_rerun', '0')",
     ),
+    # Version 2: the fields the read side prints that version 1 had no column for (link state,
+    # whether the link counts, the label sync flag and the display repository; the actor, rule
+    # and escalating hook of a pending record; the rule of an event).
+    (
+        "ALTER TABLE links ADD COLUMN state TEXT NOT NULL DEFAULT 'linked'",
+        "ALTER TABLE links ADD COLUMN counts INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE links ADD COLUMN label_synced INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE links ADD COLUMN repo_display TEXT",
+        "ALTER TABLE pending ADD COLUMN actor TEXT NOT NULL DEFAULT 'auto:unknown'",
+        "ALTER TABLE pending ADD COLUMN rule TEXT",
+        "ALTER TABLE pending ADD COLUMN escalated_by TEXT",
+        "ALTER TABLE events ADD COLUMN rule TEXT",
+    ),
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -207,8 +220,9 @@ def _io(exc: BaseException) -> StateError:
     return StateError("state_io", f"the state database failed: {type(exc).__name__}")
 
 
-def _open_db_file(dir_fd: int, directory: Path) -> Path:
-    """Create or check ``state.db`` (never through a symbolic link) and its sidecar files."""
+def _open_db_file(dir_fd: int, directory: Path, *, create: bool = True) -> Path:
+    """Create (only with ``create``) or check ``state.db`` (never through a symbolic link) and its
+    sidecar files."""
     for suffix in ("", "-wal", "-shm", "-journal"):
         name = DB_FILE + suffix
         try:
@@ -220,10 +234,15 @@ def _open_db_file(dir_fd: int, directory: Path) -> Path:
     try:
         fd = os.open(
             DB_FILE,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
             dir_fd=dir_fd,
         )
+    except FileNotFoundError as exc:
+        if create:
+            raise StateError("unsafe_state_dir", f"{DB_FILE} cannot be opened safely") from exc
+        # a read-only caller found the file gone since it looked: do not create it
+        raise StateError("state_io", f"{DB_FILE} does not exist") from exc
     except OSError as exc:
         raise StateError("unsafe_state_dir", f"{DB_FILE} cannot be opened safely") from exc
     try:
@@ -300,7 +319,7 @@ class Store:
         directory = state_dir if state_dir is not None else state_dir_path()
         dir_fd = open_state_dir(directory, create=create)
         try:
-            path = _open_db_file(dir_fd, directory)
+            path = _open_db_file(dir_fd, directory, create=create)
         finally:
             os.close(dir_fd)
         try:

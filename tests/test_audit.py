@@ -506,6 +506,13 @@ LOG_RECORDS: list[dict[str, Any]] = [
         "exit": 0,
         "timed_out": False,
     },
+    {
+        "event": "prune",
+        "actor": "human:me",
+        "decision_ids": [],
+        "work_id": "s:K-1",
+        "outcome": "deleted",
+    },
 ]
 
 

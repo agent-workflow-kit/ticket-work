@@ -131,13 +131,16 @@ def test_every_documented_form_parses(
         assert main(["--json", "--config", str(valid), *argv]) == 0
         assert json.loads(capsys.readouterr().out)["ok"] is True
         return
+    if argv[0] in ("list", "show", "export", "prune"):  # implemented (#21): see test_readside*
+        assert parse_arguments(argv).command == argv[0]
+        return
     code = main(["--json", *argv])
     out = capsys.readouterr().out
     assert code == 1
     assert _envelope(out)["reason"] == "not_implemented"
 
 
-@pytest.mark.parametrize("command", ["sync", "list", "validate", "pending", "export"])
+@pytest.mark.parametrize("command", ["sync", "validate", "pending"])
 def test_global_flags_accepted_after_the_command(
     command: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -239,15 +242,15 @@ def test_not_implemented_envelope_matches_golden_and_schema(
 def test_not_implemented_without_json_names_the_command(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(["show", "PROJ-1"]) == 1
+    assert main(["stop", "PROJ-1"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "not_implemented" in captured.err and "show" in captured.err
+    assert "not_implemented" in captured.err and "stop" in captured.err
 
 
 @pytest.mark.parametrize("hostile", ["\x00", "é☃", "A" * 100_000, "$(true)", "; true"])
 def test_hostile_arguments_never_crash(hostile: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["--json", "show", hostile]) == 1
+    assert main(["--json", "stop", hostile]) == 1
     assert _envelope(capsys.readouterr().out)["reason"] == "not_implemented"
 
 
@@ -255,7 +258,7 @@ def test_dash_dash_json_is_a_positional_after_the_separator(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # `--json` after `--` is the KEY, not the flag: text mode, no JSON on stdout.
-    assert main(["show", "--", "--json"]) == 1
+    assert main(["stop", "--", "--json"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "not_implemented" in captured.err
@@ -267,7 +270,7 @@ def test_process_exit_codes_with_empty_path() -> None:
     bad = run_cli("--json", "bogus")
     assert bad.returncode == 2
     assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
-    todo = run_cli("--json", "list")
+    todo = run_cli("--json", "sync")
     assert todo.returncode == 1
 
 

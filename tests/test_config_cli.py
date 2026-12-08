@@ -159,7 +159,7 @@ def test_list_board_without_queue_board_is_allowed(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, envelope = run(capsys, "--config", good, "list", "--board", "no-queue")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    assert code == 0 and envelope == {"items": [], "count": 0}
 
 
 # ---------------------------------------------------------------- human_only
@@ -201,12 +201,15 @@ def test_human_only_commands_refuse_an_auto_actor(
     code, envelope = run(capsys, "--config", good, *command)
     assert code == 2 and reason(envelope) == "human_only"
     code, envelope = run(capsys, "--config", good, "--actor", "human:sam", *command)
-    assert code == 1 and reason(envelope) == "not_implemented"
+    # prune --item (#21) is implemented: no state directory means no such work item.
+    expected = 10 if command[0] == "prune" else 1
+    assert code == expected
+    assert reason(envelope) == (None if command[0] == "prune" else "not_implemented")
 
 
 def test_prune_without_item_needs_no_human(good: str, capsys: pytest.CaptureFixture[str]) -> None:
     code, envelope = run(capsys, "--config", good, "prune")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    assert code == 0 and envelope is not None and envelope["dry_run"] is False
 
 
 @pytest.mark.parametrize("command", ["confirm", "reject"])
@@ -238,9 +241,10 @@ def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command in (["sync"], ["start", "--auto"], ["start", "K-1"], ["pending"], ["list"]):
+    for command in (["sync"], ["start", "--auto"], ["start", "K-1"], ["pending"]):
         code, envelope = run(capsys, "--config", good, *command)
         assert code == 1 and reason(envelope) == "not_implemented"
+    assert run(capsys, "--config", good, "list")[0] == 0
 
 
 # ---------------------------------------------------------------- actor
