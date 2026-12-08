@@ -1,0 +1,31 @@
+{
+  "error": {
+    "code": "lower_failed",
+    "message": "validate found 1 problem(s); first: ticketctl whoami --site alpha failed (lower_failed, exit 12, code auth_required)",
+    "reason": null,
+    "details": {
+      "problems": [
+        {
+          "code": "site_unusable",
+          "message": "ticketctl whoami --site alpha failed (lower_failed, exit 12, code auth_required)",
+          "board": "main",
+          "tool": "ticketctl"
+        }
+      ],
+      "warnings": [
+        {
+          "code": "pass_env_missing_tmux",
+          "message": "agent.mode is interactive and jobs.pass_env does not list TMUX: an interactive launch from a job may need it",
+          "board": null,
+          "tool": null
+        }
+      ]
+    },
+    "tool": null,
+    "lower_code": null,
+    "lower_error": null,
+    "hook": null,
+    "hook_stderr": null,
+    "decision_ids": []
+  }
+}

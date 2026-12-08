@@ -529,8 +529,12 @@ def test_a_valid_argv_is_accepted(fakes: FakeTools, tool: str, argv: list[str]) 
 
 
 def test_the_grammar_and_the_default_answers_cover_the_same_commands() -> None:
+    # ``ticketctl sprints resolve`` has grammar only: no pinned schema, so no default answer
+    # (a test must give it one, as the ambiguous-board tests of validate do).
+    no_default = {("ticketctl", ("sprints", "resolve"))}
     for tool, commands in fakecore.COMMANDS.items():
-        assert set(tables.GRAMMAR[tool]) == set(commands), tool
+        grammar = {c for c in tables.GRAMMAR[tool] if (tool, c) not in no_default}
+        assert grammar == set(commands), tool
 
 
 # --- arguments that select what the sample shows ---------------------------------------------

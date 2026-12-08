@@ -489,6 +489,8 @@ def is_write(tool: str, args: Sequence[str]) -> bool:
     a ``--`` separator)."""
     command = command_of(tool, args)
     flags = _own_flags(args)
+    if command == () and flags == {"--version"}:
+        return False  # ``<tool> --version`` prints the version and nothing else
     if tool == "ticket-queue" and command == ("next",):
         return "--claim" in flags and "--dry-run" not in flags
     if command in _READ_COMMANDS.get(tool, frozenset()):
@@ -779,17 +781,24 @@ class Gateway:
         check: bool = True,
         ok_exits: Collection[int] = (0,),
         cwd: str | None = None,
+        unaudited_locate: bool = False,
     ) -> LowerResult:
         """Call a sibling tool with ``args`` (never ticket text: that goes in ``stdin`` or files).
 
         A write (``is_write``) needs ``attempt``, begun and not finished; the caller finishes it.
+        ``unaudited_locate`` lets exactly ``wtctl locate`` run without an attempt: it changes no
+        ticket and no pull request (it may clone a repository when wtctl's own ``auto_clone`` is
+        on), so a read-only check such as ``validate --probe`` may make it; any other command
+        with the flag is a bug (``GatewayError``).
         With ``check`` a result whose exit is not in ``ok_exits`` raises its ``failure()``;
         without it every exit comes back for the caller's own mapping. A missing tool, a timeout,
         a spawn error and oversized output always raise ``LowerFailure``.
         """
         if tool not in TOOLS:
             raise GatewayError(f"unknown tool {tool!r}")
-        if is_write(tool, args) and (attempt is None or attempt.finished):
+        if unaudited_locate and (tool, command_of(tool, args)) != ("wtctl", ("locate",)):
+            raise GatewayError("unaudited_locate is only for wtctl locate")
+        if is_write(tool, args) and not unaudited_locate and (attempt is None or attempt.finished):
             raise GatewayError(
                 f"{tool} {' '.join(command_of(tool, args))} writes: begin an Attempt first"
             )

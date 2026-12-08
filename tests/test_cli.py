@@ -122,6 +122,9 @@ def test_every_documented_form_parses(
 ) -> None:
     # A parsed command reaches the dispatcher; commands are not implemented yet, so the
     # outcome is the not_implemented error (exit 1), never a usage error (exit 2).
+    if argv == ["validate", "--probe"]:  # implemented (#22): see test_validate_probe
+        assert parse_arguments(argv).probe is True
+        return
     if argv[0] == "validate":  # implemented (#10): an explicit valid config passes, exit 0
         valid = tmp_path / "valid.yaml"
         valid.write_text(

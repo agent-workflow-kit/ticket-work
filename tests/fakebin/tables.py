@@ -85,6 +85,8 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
         ("get",): C((1, 50), "--fields --comments", "--include-adf"),
         ("whoami",): C(switch="--refresh"),
         ("sites", "resolve"): C((1, 50)),
+        # ``sprints resolve open|next``: ticket-work only asks for the board ambiguity.
+        ("sprints", "resolve"): C((1, 1)),
         ("transition",): C(
             (1, 1),
             "--to --transition-id --resolution --assign --field --if-status",

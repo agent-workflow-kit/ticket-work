@@ -649,6 +649,17 @@ class Config:
         return rule.get("confirm") or self.data["defaults"]["confirm"]
 
 
+def started_confirm_problem(rule: Mapping[str, Any], default_confirm: str) -> str | None:
+    """Why a ``started`` rule's ``confirm`` is refused (``never``, its own or inherited from
+    ``defaults.confirm``), or ``None``. The one place of this rule: the loader and the status map
+    loader both call it."""
+    if rule.get("confirm", default_confirm) != "never":
+        return None
+    if "confirm" in rule:
+        return "must be ask or auto for started"
+    return "must be ask or auto for started (it is unset and defaults.confirm is never)"
+
+
 def _check_boards(data: dict[str, Any], source: str | None = None) -> None:
     """Rules JSON Schema cannot express: one board per site, no ``never`` for ``started``."""
     boards: dict[str, Any] = data.get("boards", {})
@@ -666,21 +677,17 @@ def _check_boards(data: dict[str, Any], source: str | None = None) -> None:
             )
         owner[site] = name
     default_confirm = data.get("defaults", {}).get("confirm", "ask")
-    if default_confirm == "never":
-        for name in sorted(boards):
-            started = boards[name].get("status_map", {}).get("started")
-            if started is not None and "confirm" not in started:
-                key = f"boards.{name}.status_map.started.confirm"
-                message = (
-                    "must be ask or auto: it is unset and defaults.confirm is never, "
-                    "which is not allowed for started"
-                )
-                raise ConfigError(
-                    f"invalid config: {key}: {message}",
-                    key=key,
-                    source=source,
-                    errors=[{"key": key, "message": message}],
-                )
+    for name in sorted(boards):
+        started = boards[name].get("status_map", {}).get("started")
+        message = started_confirm_problem(started, default_confirm) if started is not None else None
+        if message is not None:
+            key = f"boards.{name}.status_map.started.confirm"
+            raise ConfigError(
+                f"invalid config: {key}: {message}",
+                key=key,
+                source=source,
+                errors=[{"key": key, "message": message}],
+            )
 
 
 def _with_defaults(

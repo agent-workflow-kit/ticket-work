@@ -4,7 +4,7 @@ docs/interface.md, export, prune and validate. This module builds the result obj
 (schemas/cli/validate.json) from the configuration and the local file system. It runs no
 subprocess and never creates a file or directory. The checks that call a sibling tool (installed
 and minimum versions, sites, ``wtctl locate``, ``ticket-queue validate``, ``--probe``) belong to
-the full validate, TODO(#22).
+``probe_checks`` (``validate --probe``).
 """
 
 from __future__ import annotations
@@ -15,13 +15,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import bundle
 from .config import Config, ConfigError
+from .gateway import Gateway
+from .preconditions import preconditions_from_config, validate_trusted_authors
+from .probe_checks import run_probe
 from .sanitize import sanitize_text
 from .statedir import state_dir_path
+from .statusmap import status_map_from_config
 
 MAX_MESSAGE = 1024
-# TODO(#22): --probe runs the sibling tools; until then it only adds this warning.
-PROBE_NOT_IMPLEMENTED = "--probe checks run no sibling tool yet; only the offline checks were made"
 
 
 @dataclass(frozen=True)
@@ -131,19 +134,68 @@ def _check_creatable(jobs: Path, *, missing_state: bool) -> dict[str, Any] | Non
     return _unusable("the jobs directory does not exist and cannot be created")
 
 
-def _board_problems(name: str, board: dict[str, Any]) -> list[dict[str, Any]]:
-    # The schema makes `to` and `from` required inside a `started` rule, so the rule's absence
-    # is the only way to lack them.
-    if "started" in board.get("status_map", {}):
-        return []
-    return [
-        _note(
-            "board_started_missing",
-            f"boards.{name}.status_map.started is required: a board without started.to and "
-            "started.from cannot start a ticket",
-            board=name,
+def _board_problems(name: str, board: dict[str, Any], default_confirm: str) -> list[dict[str, Any]]:
+    """The per-board config checks. The rule checks themselves (a ``started`` rule's ``from``
+    and ``confirm``) are those of ``statusmap`` and ``config``; only the missing rule, which the
+    status map does not treat as an error, is reported here."""
+    found: list[dict[str, Any]] = []
+    try:
+        smap = status_map_from_config(name, board.get("status_map"), default_confirm)
+        preconditions_from_config(name, board.get("preconditions"))
+        validate_trusted_authors(name, board.get("trusted_authors", []))
+    except ConfigError as error:
+        return config_problems(error)
+    if "started" not in smap.rules:
+        found.append(
+            _note(
+                "board_started_missing",
+                f"boards.{name}.status_map.started is required: a board without started.to and "
+                "started.from cannot start a ticket",
+                board=name,
+            )
         )
-    ]
+    return found
+
+
+def _bundle_problems(config: Config) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The bundled plugin (its skill marker) and the permission profile, and the skill name."""
+    problems: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    try:
+        plugin = bundle.plugin_dir()
+        bundle.read_marker(plugin)
+    except bundle.BundleError as error:
+        problems.append(_note("plugin_unusable", f"the bundled plugin is unusable: {error.reason}"))
+        plugin = None
+    custom = config.get("agent.permission_profile")
+    profile = Path(custom) if isinstance(custom, str) else None
+    if profile is None and plugin is not None:
+        profile = bundle.profile_path(plugin)
+    if profile is not None:
+        try:
+            info = os.stat(profile)
+            usable = stat.S_ISREG(info.st_mode) and os.access(profile, os.R_OK)
+        except (OSError, ValueError):
+            usable = False
+        if not usable:
+            what = "agent.permission_profile" if custom is not None else "the bundled profile"
+            problems.append(_note("profile_unusable", f"{what} is not a readable regular file"))
+    expected = f"{bundle.PLUGIN_NAME}:{bundle.SKILL_NAME}"
+    skills = {config.get("agent.skill", expected)}
+    for repo in (config.get("repos", {}) or {}).values():
+        skill = (repo.get("agent") or {}).get("skill")
+        if skill is not None:
+            skills.add(skill)
+    for skill in sorted(s for s in skills if s != expected):
+        warnings.append(
+            _note(
+                "skill_name_mismatch",
+                f"agent.skill {skill!r} is not the bundled {expected}: the run's skill marker is "
+                "read from the bundled skill, so a run that loads another skill reports no valid "
+                "artifact",
+            )
+        )
+    return problems, warnings
 
 
 def _warnings(config: Config) -> list[dict[str, Any]]:
@@ -186,12 +238,17 @@ def validate_offline(
     *,
     probe: bool = False,
     state_dir: Path | None = None,
+    gateway: Gateway | None = None,
 ) -> ValidateResult:
     """Run the offline checks. With an invalid configuration (``config`` is ``None``) the result
-    carries one problem per violation and nothing else is checked."""
+    carries one problem per violation and nothing else is checked. Without ``probe`` no process is
+    started; with it (and a valid configuration) ``probe_checks`` calls the sibling tools through
+    ``gateway`` (default: one built from the configuration)."""
     problems: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     boards: list[dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
+    resolved: dict[str, int] = {}
     if config is None:
         assert config_error is not None
         problems.extend(config_problems(config_error))
@@ -199,18 +256,26 @@ def validate_offline(
         for name in sorted(config.data["boards"]):
             board = config.data["boards"][name]
             boards.append({"name": name, "site": board["site"], "repos_resolved": 0})
-            problems.extend(_board_problems(name, board))
+            problems.extend(_board_problems(name, board, config.data["defaults"]["confirm"]))
         found = check_jobs_dir(state_dir if state_dir is not None else state_dir_path())
         if found is not None:
             problems.append(found)
+        bundle_problems, bundle_warnings = _bundle_problems(config)
+        problems.extend(bundle_problems)
+        warnings.extend(bundle_warnings)
         warnings.extend(_warnings(config))
-    if probe:
-        warnings.append(_note("probe_not_implemented", PROBE_NOT_IMPLEMENTED))
+        if probe:
+            outcome = run_probe(config, gateway or Gateway.from_config(config.data))
+            tools = outcome.tools
+            resolved = outcome.repos_resolved
+            problems.extend(outcome.problems)
+            warnings.extend(outcome.warnings)
+        for entry in boards:
+            entry["repos_resolved"] = resolved.get(entry["name"], 0)
     payload: dict[str, Any] = {
         "ok": not problems,
-        # `probe` reports whether the probe checks ran; they run in the full validate.
-        "probe": False,
-        "tools": [],
+        "probe": probe and config is not None,
+        "tools": tools,
         "boards": boards,
         "problems": problems,
         "warnings": warnings,
