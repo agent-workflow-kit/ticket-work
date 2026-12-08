@@ -19,7 +19,9 @@ from tests.startfix import (
     TRANSITION_STEPS,
     WORK_ID,
     StartEnv,
+    golden,
     make_env,
+    normalized,
     plan_doc,
     result_doc,
     ticket_doc,
@@ -34,14 +36,6 @@ SPRINT_STARTED = "{to: In Progress, from: [To Do], assign: me, sprint: 7, confir
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path) -> StartEnv:
     return make_env(monkeypatch, fakes, tmp_path)
-
-
-def normalized(out: dict[str, Any]) -> str:
-    text = json.dumps(out, indent=2, sort_keys=True)
-    text = re.sub(r"at-[a-z2-7]{16}", "at-XXXXXXXXXXXXXXXX", text)
-    text = re.sub(r"ticket-work:t:[a-z2-7]{26}", "ticket-work:t:STOREID", text)
-    text = re.sub(r"pd-[a-z2-7]{8}", "pd-XXXXXXXX", text)
-    return text + "\n"
 
 
 def error_of(out: dict[str, Any]) -> dict[str, Any]:
@@ -250,6 +244,7 @@ def test_a_key_in_two_sites_is_ambiguous(env: StartEnv, capsys: pytest.CaptureFi
     seed(env, "working")
     add_item(env.store, f"other:{KEY}", site="other", key=KEY, phase="working")
     code, out = env.start(capsys, KEY)
+    golden("ambiguous_key", out)
     assert code == 21 and error_of(out)["code"] == "ambiguous_key"
     assert sorted(error_of(out)["details"]["candidates"]) == [f"main:{KEY}", f"other:{KEY}"]
     assert env.fakes.calls() == []
@@ -290,6 +285,7 @@ def test_a_site_without_a_board_is_unmapped(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, out = env.start(capsys, f"nosite:{KEY}")
+    golden("unmapped_no_board", out)
     assert code == 20 and error_of(out)["reason"] == "unmapped"
     assert error_of(out)["details"] == {"why": "no_board"}
     assert env.fakes.calls() == []
@@ -341,6 +337,7 @@ def test_a_claim_held_by_another_holder_is_passed_through(
         details={"key": KEY},
     )
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("claim_refused", out)
     assert code == 20 and error_of(out)["tool"] == "ticket-queue"
     assert error_of(out)["reason"] == "claimed" and error_of(out)["lower_error"] is not None
     assert env.calls("ticketctl", "get") == [] and released(env) == []
@@ -353,6 +350,7 @@ def test_a_ticket_that_does_not_exist_is_not_found_and_the_claim_is_released(
     env.prime()
     env.fakes.fail_error("ticketctl", 10, "not_found", "no such ticket", "get", first=True)
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("not_found", out)
     assert code == 10 and error_of(out)["code"] == "not_found"
     assert len(released(env)) == 1 and "--failed" not in released(env)[0]
     assert env.row() is None
@@ -403,6 +401,7 @@ def test_a_keyless_start_with_nothing_to_start_is_exit_22(
 ) -> None:
     env.fakes.respond("ticket-queue", "next", sample="next/claim-empty", code=22)
     code, out = env.start(capsys)
+    golden("nothing_to_start", out)
     assert code == 22 and out == {"nothing_to_start": True, "reason": "empty"}
 
 
@@ -494,6 +493,7 @@ def test_a_precondition_failure_releases_plainly_for_a_human(
     )
     env.prime(ticket=ticket_doc(estimate=None, incomplete=[]))
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("precondition_failed", out)
     assert code == 20 and error_of(out)["reason"] == "precondition_failed"
     assert error_of(out)["details"] == {
         "rules": ["sized"],
@@ -519,6 +519,7 @@ def test_an_unmapped_ticket_is_refused_before_wtctl(
     )
     env.prime()
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("unmapped", out)
     assert code == 20 and error_of(out)["reason"] == "unmapped"
     assert error_of(out)["details"] == {"why": "no_rule"}
     assert env.calls("wtctl", "locate") == [] and len(released(env)) == 1
@@ -529,6 +530,7 @@ def test_the_status_must_be_in_started_from(
 ) -> None:
     env.prime(ticket=ticket_doc(status="Blocked"))
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("started_from", out)
     assert code == 20 and error_of(out)["reason"] == "precondition_failed"
     assert error_of(out)["details"]["rules"] == ["started.from"]
     assert error_of(out)["details"]["current_status"] == "Blocked"
@@ -539,6 +541,7 @@ def test_a_ticket_whose_prompt_would_exceed_one_mib_is_refused(
 ) -> None:
     env.prime(ticket=ticket_doc(description="x" * 700_000, acceptance_criteria="y" * 700_000))
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("prompt_too_large", out)
     assert code == 20 and error_of(out)["details"]["rules"] == ["prompt_too_large"]
     assert len(released(env)) == 1
 
@@ -608,6 +611,7 @@ def test_an_unattended_start_refuses_an_untrusted_reporter_before_wtctl(
 ) -> None:
     env.prime(ticket=stranger())
     code, out = env.start(capsys, f"main:{KEY}", actor="auto:cron")
+    golden("untrusted_reporter", out)
     assert code == 20 and error_of(out)["reason"] == "untrusted_reporter"
     assert error_of(out)["details"] == {"reporter": "acct-evil"}
     assert env.calls("wtctl", "locate") == [] and len(released(env)) == 1
@@ -732,6 +736,7 @@ def test_a_dry_run_stores_nothing_and_calls_only_reads(
     monkeypatch.setenv("XDG_STATE_HOME", str(fresh))
     env.extra_args.append("--dry-run")
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("dry_run", out)
     assert code == 0 and out["dry_run"] is True and out["work"] is None and out["job"] is None
     assert out["applied"] == [] and out["plans"]["transition"] is not None
     assert not fresh.exists() and state_dir_path() != env.state_dir

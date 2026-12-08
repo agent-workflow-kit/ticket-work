@@ -1,0 +1,16 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "why": "no_rule"
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "no repository rule matches the ticket",
+    "reason": "unmapped",
+    "tool": null
+  }
+}

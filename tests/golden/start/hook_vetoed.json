@@ -1,0 +1,16 @@
+{
+  "error": {
+    "code": "hook_vetoed",
+    "decision_ids": [],
+    "details": {
+      "hook": "pre-enqueue"
+    },
+    "hook": "pre-enqueue",
+    "hook_stderr": "not on fridays ",
+    "lower_code": null,
+    "lower_error": null,
+    "message": "the pre-enqueue hook vetoed the start",
+    "reason": null,
+    "tool": null
+  }
+}

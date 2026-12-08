@@ -1,0 +1,16 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "why": "no_board"
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "no board is configured for the site of this key",
+    "reason": "unmapped",
+    "tool": null
+  }
+}

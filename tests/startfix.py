@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -348,3 +349,18 @@ def add_answer(
         "warnings": [],
         "job": job,
     }
+
+
+def normalized(out: dict[str, Any]) -> str:
+    """A printed result with the random parts (attempt ids, the store id, pending ids) fixed."""
+    text = json.dumps(out, indent=2, sort_keys=True)
+    text = re.sub(r"at-[a-z2-7]{16}", "at-XXXXXXXXXXXXXXXX", text)
+    text = re.sub(r"ticket-work:t:[a-z2-7]{26}", "ticket-work:t:STOREID", text)
+    text = re.sub(r"pd-[a-z2-7]{8}", "pd-XXXXXXXX", text)
+    return text + "\n"
+
+
+def golden(name: str, out: dict[str, Any]) -> None:
+    from tests.helpers import assert_golden
+
+    assert_golden(f"start/{name}.json", normalized(out))

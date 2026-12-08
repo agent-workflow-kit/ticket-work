@@ -1,0 +1,16 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "job_id": "jb-existing"
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "another job holds the unique key of this ticket",
+    "reason": "job_key_taken",
+    "tool": null
+  }
+}

@@ -19,8 +19,10 @@ from tests.startfix import (
     WORK_ID,
     StartEnv,
     add_answer,
+    golden,
     job_for,
     make_env,
+    normalized,
     plan_doc,
     result_doc,
 )
@@ -89,6 +91,7 @@ def test_a_pre_enqueue_veto_exits_11_and_releases_plainly(
     env.prime()
     hook(env, "pre-enqueue", script(tmp_path, "veto.sh", "echo 'not on fridays' >&2; exit 1"))
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("hook_vetoed", out)
     assert code == 11 and error_of(out)["code"] == "hook_vetoed"
     assert error_of(out)["hook"] == "pre-enqueue" and "fridays" in error_of(out)["hook_stderr"]
     assert len(released(env)) == 1 and "--failed" not in released(env)[0]
@@ -156,12 +159,6 @@ def test_a_hook_escalation_records_a_pending_start(
 
 def key_free(summary: str) -> bool:
     return "login" not in summary  # the title never reaches a pending summary
-
-
-def normalized(out: dict[str, Any]) -> str:
-    from tests.test_start import normalized as norm
-
-    return norm(out)
 
 
 def test_hook_payloads_fit_their_schemas_and_hold_no_ticket_text(
@@ -554,6 +551,7 @@ def test_a_stale_ticket_without_a_terminal_leaves_nothing_landed(
     env.prime()
     first_write_error(env, 20, "stale_ticket", reason="stale_ticket")
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("stale_ticket", out)
     assert code == 20 and error_of(out)["reason"] == "stale_ticket"
     nothing_landed(env)
     events = [r["result"] for r in env.audit() if r["action"] == "transition"]
@@ -778,6 +776,7 @@ def test_an_unknown_outcome_twice_runs_the_restore_flow_and_exits_12(
     env.customize(monkeypatch, restorer=restorer)
     unknown_outcome(env.fakes, "transition")
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("restore_done", out)
     assert code == 12 and error_of(out)["details"]["restore"] == "done"
     request = restorer.requests[0]
     assert request.cause == "outcome_unknown" and request.work_id == WORK_ID
@@ -795,6 +794,7 @@ def test_the_default_restorer_leaves_the_item_for_the_repair_step(
     env.prime()
     unknown_outcome(env.fakes, "transition")
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("restore_deferred", out)
     assert code == 12 and error_of(out)["details"]["restore"] == "deferred"
     row = env.row()
     assert row is not None and row["phase"] == "applying" and row["run_token"]
@@ -926,6 +926,9 @@ def test_a_stale_sprint_write_is_planned_again_once(
     sprint_writes = [c for c in env.calls("ticketctl", "sprint", "add") if "--yes" in c.argv]
     assert [f"--expect-plan={'e' * 64}" in sprint_writes[1].argv] == [True]
     assert len([c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv]) == 1
+    row = env.row()
+    assert row is not None and row["started_status"] == "In Progress"
+    assert json.loads(row["intent"]) == {"assign": True, "sprint_id": 7}  # the re-plan keeps it
 
 
 def test_an_unknown_sprint_write_is_rerun_then_a_sprint_failure(
@@ -1027,6 +1030,7 @@ def test_a_job_under_the_key_that_is_not_ours_is_job_key_taken(
         first=True,
     )
     code, out = env.start(capsys, f"main:{KEY}")
+    golden("job_key_taken", out)
     assert code == 20 and error_of(out)["reason"] == "job_key_taken"
     assert error_of(out)["details"] == {"job_id": "jb-existing"}
     assert env.row() is None and len(released(env)) == 1

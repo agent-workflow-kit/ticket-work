@@ -134,6 +134,9 @@ def test_every_documented_form_parses(
         assert main(["--json", "--config", str(valid), *argv]) == 0
         assert json.loads(capsys.readouterr().out)["ok"] is True
         return
+    if argv[0] == "start":  # implemented (#24): see test_start*
+        assert parse_arguments(argv).command == "start"
+        return
     if argv[0] in ("list", "show", "export", "prune"):  # implemented (#21): see test_readside*
         assert parse_arguments(argv).command == argv[0]
         return
@@ -161,7 +164,7 @@ def test_global_flags_accepted_after_the_command(
 def test_global_flags_accepted_before_the_command(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    assert main([*_global_flags(tmp_path), "start", "PROJ-1"]) == 1
+    assert main([*_global_flags(tmp_path), "stop", "PROJ-1"]) == 1
     capsys.readouterr()
 
 

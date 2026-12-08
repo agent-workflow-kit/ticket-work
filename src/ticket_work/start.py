@@ -1651,14 +1651,30 @@ class Start:
                 continue
             if outcome.kind == "stale" and not retried_plan:
                 retried_plan = True
-                replanned = self._replan_after_stale(prep, cand, run, first, pending_id)
+                replanned = self._replan_after_stale(
+                    prep, cand, run, first, pending_id, outcome.failure
+                )
                 if isinstance(replanned, StartOutput):
                     return replanned
-                prep = replanned
                 if first:
+                    prep = replanned
                     order = [w.name for w in prep.writes]
                     pos = 0
                     applied.clear()
+                else:
+                    # only this write is planned again: what the transition recorded stays
+                    if all(n.name != write.name for n in replanned.writes):
+                        self._mark_step(prep, run, write, "unchanged")  # nothing left to write
+                    prep.writes = [
+                        w
+                        for w in (
+                            next((n for n in replanned.writes if n.name == o.name), None)
+                            if o.name == write.name
+                            else o
+                            for o in prep.writes
+                        )
+                        if w is not None
+                    ]
                 continue
             if not first:
                 self._sprint_failed(prep, run, write, outcome, applied, warnings)
@@ -1853,23 +1869,20 @@ class Start:
     # --- stale_ticket: re-plan once -------------------------------------------------------------
 
     def _replan_after_stale(
-        self, prep: Prepared, cand: Candidate, run: _Run, first: bool, pending_id: str | None
+        self,
+        prep: Prepared,
+        cand: Candidate,
+        run: _Run,
+        first: bool,
+        pending_id: str | None,
+        failure: Failure | None,
     ) -> Prepared | StartOutput:
         """Apply outcomes, ``stale_ticket``: re-plan once (step 6). For the first write a human
         at a terminal is asked again; otherwise nothing landed."""
         assert self.svc.store is not None and self.lease is not None
         if first and not (self.svc.human and self.svc.tty):
-            raise self._nothing_landed(
-                prep,
-                Failure.own(
-                    20,
-                    "refused",
-                    "the ticket changed between the plan and the write",
-                    reason="stale_ticket",
-                    tool="ticketctl",
-                ),
-                pending_id,
-            )
+            assert failure is not None
+            raise self._nothing_landed(prep, failure, pending_id)
         try:
             fresh = self.evaluate(cand, replan=True)
         except Failure as exc:
@@ -1877,7 +1890,6 @@ class Start:
                 raise self._nothing_landed(prep, exc, pending_id) from exc
             return prep  # a later write: the second attempt fails and is a sprint failure
         if not first:
-            run.steps[:] = step_entries([w.plan for w in fresh.writes])
             return fresh
         if fresh.plan_hashes != prep.plan_hashes:
             blocking, gate = self.run_hooks_changed(fresh, prep)
