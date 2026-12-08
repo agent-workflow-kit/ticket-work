@@ -56,6 +56,7 @@ from .claims import (
     store_claim,
 )
 from .config import Config, ConfigError
+from .confirm import TtyConfirmation
 from .exits import CallContext, LowerOutcome, Subject, map_lower
 from .gateway import Gateway, LowerFailure, LowerResult
 from .hook_payloads import WorkRef, build_payload
@@ -2469,6 +2470,7 @@ def new_services(
         claims=claims,
         decision_ids=list(decision_ids),
         executable=executable,
+        confirmation=TtyConfirmation(),
     )
 
 

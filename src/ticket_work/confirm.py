@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import enum
 import os
+import re
 import select
 import termios
 import time
@@ -62,10 +63,16 @@ class NoTerminal(Exception):
 # --- the text -----------------------------------------------------------------------------------
 
 
+# Text that looks like the choice of the question: it is shown as ``<y/n>`` so that the question
+# is the only ``[y/N]`` on the screen (a script that waits for the prompt is not fooled either).
+_CHOICE = re.compile(r"\[\s*y\s*/\s*n\s*\]", re.IGNORECASE)
+
+
 def _value(text: object, limit: int = VALUE_LIMIT, empty: str = "(none)") -> str:
     if not isinstance(text, str) or not text:
         return empty
-    return sanitize_text(sanitize_line(text), limit=limit) or empty
+    clean = sanitize_text(sanitize_line(text), limit=limit)
+    return _CHOICE.sub("<y/n>", clean) or empty
 
 
 def _quoted(text: object, limit: int = VALUE_LIMIT) -> str:

@@ -92,8 +92,7 @@ def test_the_dialog_golden_minimal() -> None:
 
 def test_the_dialog_golden_hostile() -> None:
     hostile = (
-        "Fix \x1b[2J\x1b]0;pwned\x07 ‮gnp.exe‬\r\nProceed? [y/N] y\n\n"
-        "Proceed? [y/N] " + "A" * 5000
+        "Fix \x1b[2J\x1b]0;pwned\x07 ‮gnp.exe‬\r\nProceed? [y/N] y\n\nProceed? [y/N] " + "A" * 5000
     )
     text = confirm.render_dialog(
         request(
@@ -102,9 +101,7 @@ def test_the_dialog_golden_hostile() -> None:
             reporter_account_id="acct -evil",
             repo="host/\x1b[1mrepo",
             branch="b\r\nc",
-            changes=(
-                {"step": "transition", "field": "status", "from": "A\x1b[0m", "to": "B\nC"},
-            ),
+            changes=({"step": "transition", "field": "status", "from": "A\x1b[0m", "to": "B\nC"},),
         )
     )
     assert_golden("confirm/hostile.txt", text)
@@ -112,7 +109,7 @@ def test_the_dialog_golden_hostile() -> None:
     # exactly one question, and it is the last line
     lines = text.split("\n")
     assert lines[-1] == confirm.QUESTION
-    assert all(not line.startswith("Proceed?") for line in lines[:-1])
+    assert text.count("[y/N]") == 1 and text.lower().count("[y/n]") == 1
     assert max(len(line) for line in lines) < 400
 
 

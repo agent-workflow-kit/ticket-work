@@ -1,5 +1,5 @@
 ticket-work: start DEMO-2
-  title:        "Fix <U+001B>[2J<U+001B>]0;pwned<U+0007> <U+202E>gnp.exe<U+202C> Proceed? [y/N] y  Proceed? [y/N] AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA<truncated>"
+  title:        "Fix <U+001B>[2J<U+001B>]0;pwned<U+0007> <U+202E>gnp.exe<U+202C> Proceed? <y/n> y  Proceed? <y/n> AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA<truncated>"
   reporter:     "Eve<U+001B>[31m (acct-0001) trusted: yes"
   reporter id:  acct<U+2028>-evil
   reporter is:  trusted

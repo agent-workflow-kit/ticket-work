@@ -248,6 +248,8 @@ An ordered list; the first matching row decides, evaluated for each planned writ
 7. Human actor on a TTY without `--yes`: the dialog reads `/dev/tty`; it shows the key, the sanitized title, the reporter's display name together with the reporter account id and whether it is trusted, the repository, branch, base, mode, sandbox, setting sources, the queue warning when the queue is full, and the plans (status, assignee, sprint changes by name); one question; a no is `declined`. The dialog times out after 10 minutes (a no).
 8. Otherwise (no TTY, no `--yes`): a pending record is created (`action: start`, `details.changes`), `post-pending` fires, exit 13, the claim stays held.
 
+**The dialog's terminal and answer.** The dialog is written to and read from `/dev/tty` only, never stdin or stdout; input typed before it is shown is discarded. Only a whole line `y` or `yes` (any case, surrounding blanks ignored) is a yes; any other text, an empty line, end of input, an interrupt (ctrl-C), a hangup and the 10-minute timeout are a no (`declined`). When `/dev/tty` cannot be opened or is not a terminal nobody can be asked, which is row 8 (a pending record). Every value comes from the sanitizer and is cut (title 200, other values 120, each change 64 characters, at most 20 changes) and is printed after a fixed label on its own line; free text is shown between quotes, and the text `[y/N]` inside a value is shown as `<y/n>`, so the question, written by ticket-work as the last line, is the only one on the screen.
+
 `confirm`'s dialog is the same as row 7 and is built after the live re-checks (Pending confirmations). `sync` applies the rows per due rule; a human `sync` at a TTY shows all due plans together and asks once.
 
 ### Claim release rules
