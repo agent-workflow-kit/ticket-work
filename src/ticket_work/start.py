@@ -563,7 +563,9 @@ class Start:
     def capacity(self) -> int | None:
         """``effective_free`` of the jobs queue (``None``: unbounded)."""
         queue = self.data["jobs"]["queue"]
-        data = self._read("jobsctl", ["capacity", "--queue", queue, "--json"])
+        data = self._read(
+            "jobsctl", ["capacity", "--queue", queue, "--json"], subject=Subject.OTHER
+        )
         for entry in data.get("queues") or []:
             if isinstance(entry, dict) and entry.get("queue") == queue:  # pyright: ignore[reportUnknownMemberType]
                 free = entry.get("effective_free")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
