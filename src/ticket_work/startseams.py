@@ -9,8 +9,8 @@ guesses a decision a later issue owns):
     pending start). The default ``BasicConfirmation`` implements the rows that need no dialog
     (an empty plan, ``confirm: auto``, an enforced gate, an ``auto:`` actor, ``--yes``) and, when
     no dialog is installed, answers ``PENDING`` for a human at a terminal: a pending start can be
-    confirmed later, so nothing is applied unasked. #25 replaces it with the real matrix and the
-    dialog of row 7 (``ConfirmRequest`` carries every fact the dialog shows).
+    confirmed later, so nothing is applied unasked. ``confirm.TtyConfirmation`` is the real policy
+    with the dialog of row 7 (``ConfirmRequest`` carries every fact the dialog shows).
 
 ``Restorer`` (#27)
     The restore flow (Restore). ``start`` calls it when a failure happens after a ticket write
@@ -82,28 +82,44 @@ class ConfirmationPolicy(Protocol):
     def decide(self, request: ConfirmRequest) -> Verdict: ...
 
 
-class BasicConfirmation:
-    """Rows 1 and 3 to 6 and 8 of the Confirmation matrix; row 7 only through ``dialog``.
+def matrix_row(request: ConfirmRequest) -> int:
+    """The number of the first row of the Confirmation matrix that matches ``request``: 1 an empty
+    plan, 3 a rule that is ``auto``, 4 an enforced gate, 5 an ``auto:`` actor, 6 ``--yes``, 7 a
+    human at a terminal (the dialog), 8 anything else (a pending record). Row 2 (``never``) is not
+    a rule of ``started``: it is a config error at load, so it is refused here too."""
+    if request.rule_confirm == "never":
+        raise ValueError("rule confirm 'never' is not valid for a start")
+    if request.empty_plan:
+        return 1
+    if request.rule_confirm == "auto":
+        return 3
+    if request.gate_allows:
+        return 4
+    if not request.human:
+        return 5
+    if request.yes:
+        return 6
+    if request.tty:
+        return 7
+    return 8
 
-    ``dialog`` shows the dialog (``/dev/tty``) and returns True for a yes, False for a no; when it
-    is ``None`` a human at a terminal without ``--yes`` gets a pending start (the matrix's row 8
-    outcome) instead of a dialog."""
+
+class BasicConfirmation:
+    """The matrix with a caller-supplied dialog (``confirm.TtyConfirmation`` is the real policy).
+
+    ``dialog`` returns True for a yes, False for a no; when it is ``None`` a human at a terminal
+    without ``--yes`` gets a pending start (the matrix's row 8 outcome) instead of a dialog."""
 
     def __init__(self, dialog: Callable[[ConfirmRequest], bool] | None = None) -> None:
         self.dialog = dialog
 
     def decide(self, request: ConfirmRequest) -> Verdict:
-        if request.empty_plan:  # row 1
+        row = matrix_row(request)
+        if row in (1, 3, 4, 6):
             return Verdict.PROCEED
-        if request.rule_confirm == "auto" or request.gate_allows:  # rows 3 and 4
-            return Verdict.PROCEED
-        if not request.human:  # row 5
-            return Verdict.PENDING
-        if request.yes:  # row 6
-            return Verdict.PROCEED
-        if request.tty and self.dialog is not None:  # row 7
+        if row == 7 and self.dialog is not None:
             return Verdict.PROCEED if self.dialog(request) else Verdict.DECLINED
-        return Verdict.PENDING  # row 8
+        return Verdict.PENDING  # rows 5 and 8, and row 7 without a dialog
 
 
 # --- restore (#27) ------------------------------------------------------------------------------

@@ -1,0 +1,17 @@
+ticket-work: start DEMO-2
+  title:        "Fix the login page"
+  reporter:     "Ann Example"
+  reporter id:  acct-0001
+  reporter is:  NOT trusted
+  repository:   host.example/org/repo
+  branch:       feat/demo-2-fix-the-login-page
+  base:         main
+  mode:         interactive
+  sandbox:      isolated
+  settings:     project
+  queue:        full; the job will wait in the queue
+  changes:
+    transition: status: To Do -> In Progress
+    transition: assignee: none -> me
+    sprint_add: sprint: none -> Sprint 7
+Proceed? [y/N] 

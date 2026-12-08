@@ -49,3 +49,12 @@ def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeTools
     yield tools
     tools.stop_leftovers()
     assert tools.violations() == []
+
+
+@pytest.fixture(autouse=True)
+def no_real_terminal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No test opens the developer's controlling terminal: the confirmation dialog looks for its
+    terminal at a nonexistent path unless the test points it at a pseudo-terminal."""
+    from ticket_work import confirm
+
+    monkeypatch.setattr(confirm, "TTY_PATH", str(tmp_path / "no-such-tty"))
