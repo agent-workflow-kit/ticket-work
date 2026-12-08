@@ -1,13 +1,13 @@
 {
   "error": {
     "code": "lower_failed",
-    "message": "validate found 1 problem(s); first: ticketctl whoami --site alpha failed (lower_failed, exit 12, code auth_required)",
+    "message": "validate found 1 problem(s); first: ticketctl whoami --site alpha failed (lower_failed, sibling exit 12, ticket-work exit 12, code auth_required)",
     "reason": null,
     "details": {
       "problems": [
         {
           "code": "site_unusable",
-          "message": "ticketctl whoami --site alpha failed (lower_failed, exit 12, code auth_required)",
+          "message": "ticketctl whoami --site alpha failed (lower_failed, sibling exit 12, ticket-work exit 12, code auth_required)",
           "board": "main",
           "tool": "ticketctl"
         }

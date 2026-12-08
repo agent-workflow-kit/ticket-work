@@ -1,13 +1,19 @@
 """The checks of ``validate --probe``: they call the sibling tools (docs/interface.md, export, prune
 and validate).
 
-Only read-only calls are made: ``<tool> --version``, ``ticketctl whoami`` and ``sites resolve`` and
-``sprints resolve``, ``wtctl locate`` (it may clone when wtctl's own ``auto_clone`` is on, and it
-needs no audit attempt), ``forgectl whoami`` and ``ticket-queue validate`` (without its own
-``--probe``, which can cost money). Every call goes through the gateway and is mapped with
-``exits.map_lower``. Sibling output is untrusted: nothing of it is echoed except codes that match
-a closed grammar and sanitized, bounded text, and a shape that does not fit is a note, never a
-traceback. Nothing here can change an exit code beyond what ``map_lower`` says.
+Only read-only calls are made: ``<tool> --version``, ``ticketctl whoami``, ``sites resolve
+--project`` and ``sprints resolve``, ``wtctl locate`` (it may clone when wtctl's own
+``auto_clone`` is on, and it needs no audit attempt), ``forgectl whoami`` and ``ticket-queue
+validate`` (without its own ``--probe``, which can cost money). Every call goes through the
+gateway and is mapped with ``exits.map_lower``. Sibling output is untrusted: nothing of it is
+echoed except codes that match a closed grammar and sanitized, bounded text, and a shape that does
+not fit is a note, never a traceback. Nothing here can change an exit code beyond what
+``map_lower`` says.
+
+A config value is never sent as an option: a repository id that starts with ``-`` is not sent
+(wtctl documents no ``--`` separator) and is a warning. After a call to a tool fails to finish
+(timeout, spawn failure, oversized output) the tool's remaining calls are skipped, with one
+warning naming how many; what the size limits leave unchecked is reported as ``probe_truncated``.
 """
 
 from __future__ import annotations
@@ -25,7 +31,7 @@ MAX_MESSAGE = 1024
 # The minimum versions that the design pins. The other siblings' minimums are "pinned when
 # implementation starts" (docs/interface.md, Dependencies), so they are null until then.
 MINIMUM_VERSIONS: dict[str, str | None] = {
-    "ticketctl": None,
+    "ticketctl": "0.32.0",  # ``sites resolve --project``
     "ticket-queue": None,
     "forgectl": "0.52.0",
     "agent-spawn": None,
@@ -40,7 +46,8 @@ MAX_HOSTS = 16
 MAX_QUEUE_CHECKS = 16
 
 _VERSION_RE = re.compile(
-    r"(?:[A-Za-z][\w-]* )?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[-+][\w.+-]{0,32})?"
+    r"(?:[A-Za-z][\w-]* )?v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})([-+][\w.+-]{0,32})?",
+    re.ASCII,
 )
 _PROJECT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -71,11 +78,20 @@ def note(
     }
 
 
-def parse_version(text: str) -> tuple[int, int, int] | None:
-    """The ``(major, minor, patch)`` in the first line of a ``--version`` output, or ``None``."""
+def _parse(text: str) -> tuple[tuple[int, int, int], bool] | None:
+    """``((major, minor, patch), is_prerelease)`` of the first line of a ``--version`` output."""
     line = text.strip().splitlines()[0].strip() if text.strip() else ""
     match = _VERSION_RE.fullmatch(line) if len(line) <= 128 else None
-    return None if match is None else (int(match[1]), int(match[2]), int(match[3]))
+    if match is None:
+        return None
+    suffix = match[4] or ""
+    return (int(match[1]), int(match[2]), int(match[3])), suffix.startswith("-")
+
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    """The ``(major, minor, patch)`` in the first line of a ``--version`` output, or ``None``."""
+    parsed = _parse(text)
+    return None if parsed is None else parsed[0]
 
 
 def _text(version: tuple[int, int, int]) -> str:
@@ -92,8 +108,12 @@ def _lower_code(outcome: LowerOutcome) -> str:
     return "unknown"
 
 
-def _described(outcome: LowerOutcome) -> str:
-    return f"{outcome.kind}, exit {outcome.exit_code}, code {_lower_code(outcome)}"
+def _described(result: LowerResult, outcome: LowerOutcome) -> str:
+    """The mapped kind, the sibling's own exit code and its closed-grammar error code."""
+    return (
+        f"{outcome.kind}, sibling exit {result.exit_code}, ticket-work exit "
+        f"{outcome.exit_code}, code {_lower_code(outcome)}"
+    )
 
 
 class _Probe:
@@ -102,19 +122,45 @@ class _Probe:
         self.gateway = gateway
         self.out = ProbeOutcome()
         self.found: dict[str, bool] = {}
+        self.dead: set[str] = set()  # tools with a call that failed to finish
+        self.skipped: dict[str, int] = {}
 
     # --- calls ----------------------------------------------------------------------------------
 
     def _call(
         self, tool: str, args: list[str], *, locate: bool = False
-    ) -> tuple[LowerResult, LowerOutcome] | LowerFailure:
-        """One read-only call: the result and its mapping, or the failure the gateway raised
-        (a missing tool, a timeout, oversized output)."""
+    ) -> tuple[LowerResult, LowerOutcome] | LowerFailure | None:
+        """One read-only call: the result and its mapping, the failure the gateway raised (a
+        missing tool, a timeout, oversized output), or ``None`` when the call was not made because
+        an earlier call to the tool failed to finish (the budget: one failure per tool)."""
+        if tool in self.dead:
+            self.skipped[tool] = self.skipped.get(tool, 0) + 1
+            return None
         try:
             result = self.gateway.call(tool, args, check=False, unaudited_locate=locate)
         except LowerFailure as failure:
+            self.dead.add(tool)
             return failure
         return result, map_lower(result, CallContext())
+
+    def _truncated(self, count: int, what: str, *, board: str | None, tool: str | None) -> None:
+        if count > 0:
+            self.out.warnings.append(
+                note("probe_truncated", f"{count} {what} were not checked", board=board, tool=tool)
+            )
+
+    def finish(self) -> None:
+        for tool in TOOLS:
+            count = self.skipped.get(tool, 0)
+            if count:
+                self.out.warnings.append(
+                    note(
+                        "probe_calls_skipped",
+                        f"{count} further call(s) to {tool} were not made after a call to it "
+                        "failed to finish",
+                        tool=tool,
+                    )
+                )
 
     def _skipped(self, tool: str) -> bool:
         return not self.found.get(tool, False)
@@ -134,14 +180,16 @@ class _Probe:
                     self._missing(tool, jobs_required)
                 else:
                     self._unknown_version(tool, f"the call failed ({answer.details.get('cause')})")
-            else:
+            elif answer is not None:
                 result, _ = answer
-                parsed = parse_version(result.stdout) if result.exit_code == 0 else None
-                if parsed is None:
+                parsed = _parse(result.stdout) if result.exit_code == 0 else None
+                if result.exit_code != 0:
+                    self._unknown_version(tool, f"--version exited with {result.exit_code}")
+                elif parsed is None:
                     self._unknown_version(tool, "its --version output is not a version")
                 else:
-                    version = _text(parsed)
-                    self._check_minimum(tool, parsed, minimum)
+                    version = _text(parsed[0])
+                    self._check_minimum(tool, parsed[0], parsed[1], minimum)
             self.found[tool] = found
             self.out.tools.append(
                 {"name": tool, "found": found, "version": version, "minimum": minimum}
@@ -157,21 +205,28 @@ class _Probe:
         self.out.problems.append(note("tool_missing", message, tool=tool))
 
     def _unknown_version(self, tool: str, why: str) -> None:
-        if MINIMUM_VERSIONS.get(tool) is not None:
-            self.out.warnings.append(
-                note(
-                    "tool_version_unknown",
-                    f"the version of {tool} could not be read ({why}), so its minimum "
-                    f"{MINIMUM_VERSIONS[tool]} was not checked",
-                    tool=tool,
-                )
+        minimum = MINIMUM_VERSIONS.get(tool)
+        tail = (
+            f"so its minimum {minimum} was not checked"
+            if minimum is not None
+            else "(no minimum is pinned for it)"
+        )
+        self.out.warnings.append(
+            note(
+                "tool_version_unknown",
+                f"the version of {tool} could not be read ({why}), {tail}",
+                tool=tool,
             )
+        )
 
-    def _check_minimum(self, tool: str, version: tuple[int, int, int], minimum: str | None) -> None:
+    def _check_minimum(
+        self, tool: str, version: tuple[int, int, int], prerelease: bool, minimum: str | None
+    ) -> None:
+        """A pre-release of the minimum's own core version is older than the minimum (semver)."""
         if minimum is None:
             return
         wanted = parse_version(minimum)
-        if wanted is not None and version < wanted:
+        if wanted is not None and (version < wanted or (version == wanted and prerelease)):
             self.out.problems.append(
                 note(
                     "tool_too_old",
@@ -190,6 +245,8 @@ class _Probe:
         for name in sorted(boards):
             site = boards[name]["site"]
             answer = self._call("ticketctl", ["whoami", "--site", site, "--json"])
+            if answer is None:
+                continue
             if isinstance(answer, LowerFailure):
                 self._failed(answer, "site_check_failed", f"ticketctl whoami --site {site}", name)
                 continue
@@ -199,7 +256,7 @@ class _Probe:
                 self.out.problems.append(
                     note(
                         "site_unusable",
-                        f"ticketctl whoami --site {site} failed ({_described(outcome)})",
+                        f"ticketctl whoami --site {site} failed ({_described(result, outcome)})",
                         board=name,
                         tool="ticketctl",
                     )
@@ -216,19 +273,37 @@ class _Probe:
             else:
                 self._project_sites(name, site, boards[name])
 
-    def _project_sites(self, name: str, site: str, board: dict[str, Any]) -> None:
-        """A rule's ``match.project`` resolves (offline in ticketctl) to the site of its board."""
+    @staticmethod
+    def _projects(board: dict[str, Any]) -> tuple[list[str], int]:
+        """The distinct ``match.project`` values of a board's rules that are safe to send, and
+        how many distinct values are not (they are never sent: a value is not an option)."""
         projects: list[str] = []
+        unsafe: set[str] = set()
         for rule in board["repos"]:
             project = rule["match"].get("project")
-            if (
-                isinstance(project, str)
-                and _PROJECT_RE.fullmatch(project)
-                and project not in projects
-            ):
+            if not isinstance(project, str):
+                continue
+            if not _PROJECT_RE.fullmatch(project):
+                unsafe.add(project)
+            elif project not in projects:
                 projects.append(project)
+        return projects, len(unsafe)
+
+    def _project_sites(self, name: str, site: str, board: dict[str, Any]) -> None:
+        """A rule's ``match.project`` resolves (offline in ticketctl) to the site of its board:
+        ``sites resolve --project P`` (ticketctl 0.32.0)."""
+        projects, unsafe = self._projects(board)
+        self._truncated(
+            unsafe + max(0, len(projects) - MAX_PROJECTS_PER_BOARD),
+            "projects of the rules (not a project key, or beyond the limit of "
+            f"{MAX_PROJECTS_PER_BOARD})",
+            board=name,
+            tool="ticketctl",
+        )
         for project in projects[:MAX_PROJECTS_PER_BOARD]:
-            answer = self._call("ticketctl", ["sites", "resolve", f"{project}-1", "--json"])
+            answer = self._call("ticketctl", ["sites", "resolve", "--project", project, "--json"])
+            if answer is None:
+                continue
             if isinstance(answer, LowerFailure):
                 self._failed(
                     answer, "site_check_failed", f"ticketctl sites resolve {project}", name
@@ -242,7 +317,7 @@ class _Probe:
                     note(
                         "site_resolve_failed",
                         f"ticketctl could not resolve a site for project {project} "
-                        f"({_described(outcome)})",
+                        f"({_described(result, outcome)})",
                         board=name,
                         tool="ticketctl",
                     )
@@ -285,6 +360,12 @@ class _Probe:
                     repos.append(rule["repo"])
             if self._skipped("wtctl"):
                 continue
+            self._truncated(
+                len(repos) - MAX_REPOS_PER_BOARD,
+                f"repositories (beyond the limit of {MAX_REPOS_PER_BOARD})",
+                board=name,
+                tool="wtctl",
+            )
             for repo in repos[:MAX_REPOS_PER_BOARD]:
                 if self._locate(name, repo):
                     self.out.repos_resolved[name] += 1
@@ -294,14 +375,29 @@ class _Probe:
         return hosts
 
     def _locate(self, board: str, repo: str) -> bool:
+        if repo.startswith("-"):
+            # wtctl documents no ``--`` separator, so an id that looks like an option is not sent.
+            self.out.warnings.append(
+                note(
+                    "repo_check_failed",
+                    f"repository id {sanitize_text(repo, limit=64)} starts with '-' and was not "
+                    "sent to wtctl",
+                    board=board,
+                    tool="wtctl",
+                )
+            )
+            return False
         answer = self._call("wtctl", ["locate", repo, "--json"], locate=True)
+        if answer is None:
+            return False
         if isinstance(answer, LowerFailure):
             self._failed(answer, "repo_check_failed", f"wtctl locate {repo}", board)
             return False
         result, outcome = answer
         if outcome.ok:
             data = result.data
-            if isinstance(data, dict) and isinstance(data.get("clone_path"), str):
+            clone = data.get("clone_path") if isinstance(data, dict) else None
+            if isinstance(clone, str) and clone:
                 return True
             self.out.problems.append(
                 note(
@@ -316,7 +412,7 @@ class _Probe:
             self.out.problems.append(
                 note(
                     "repo_unresolved",
-                    f"wtctl cannot resolve {repo} ({_described(outcome)})",
+                    f"wtctl cannot resolve {repo} ({_described(result, outcome)})",
                     board=board,
                     tool="wtctl",
                 )
@@ -325,7 +421,7 @@ class _Probe:
             self.out.warnings.append(
                 note(
                     "repo_check_failed",
-                    f"wtctl locate {repo} did not answer ({_described(outcome)})",
+                    f"wtctl locate {repo} did not answer ({_described(result, outcome)})",
                     board=board,
                     tool="wtctl",
                 )
@@ -337,8 +433,16 @@ class _Probe:
     def hosts(self, hosts: list[str]) -> None:
         if self._skipped("forgectl"):
             return
+        self._truncated(
+            len(hosts) - MAX_HOSTS,
+            f"hosts (beyond the limit of {MAX_HOSTS})",
+            board=None,
+            tool="forgectl",
+        )
         for host in hosts[:MAX_HOSTS]:
             answer = self._call("forgectl", ["whoami", f"--host={host}", "--json"])
+            if answer is None:
+                continue
             if isinstance(answer, LowerFailure):
                 self._failed(answer, "host_login_unresolved", f"forgectl whoami {host}", None)
                 continue
@@ -350,7 +454,7 @@ class _Probe:
                         "host_login_unresolved",
                         f"forgectl could not resolve the login on {clean_host}: "
                         "pull requests of that host cannot be linked "
-                        f"({_described(outcome)})",
+                        f"({_described(result, outcome)})",
                         tool="forgectl",
                     )
                 )
@@ -361,6 +465,8 @@ class _Probe:
         if self._skipped("ticket-queue"):
             return
         answer = self._call("ticket-queue", ["validate", "--json"])
+        if answer is None:
+            return
         if isinstance(answer, LowerFailure):
             self._failed(answer, "ticket_queue_validate_failed", "ticket-queue validate", None)
             return
@@ -381,8 +487,14 @@ class _Probe:
         failed = [
             c
             for c in (checks if isinstance(checks, list) else [])
-            if isinstance(c, dict) and c.get("ok") is False
+            if isinstance(c, dict) and c.get("ok") is not True  # missing or odd counts as failed
         ]
+        self._truncated(
+            len(failed) - MAX_QUEUE_CHECKS,
+            f"failed ticket-queue checks (beyond the limit of {MAX_QUEUE_CHECKS})",
+            board=None,
+            tool="ticket-queue",
+        )
         for check in failed[:MAX_QUEUE_CHECKS]:
             name = check.get("name")
             message = check.get("message")
@@ -391,7 +503,7 @@ class _Probe:
             if isinstance(message, str):
                 text += f": {sanitize_text(message, limit=512)}"
             self.out.warnings.append(note("ticket_queue_check_failed", text, tool="ticket-queue"))
-        if data.get("ok") is False and not failed:
+        if not failed and (result.exit_code == 12 or data.get("ok") is False):
             self.out.warnings.append(
                 note(
                     "ticket_queue_check_failed",
@@ -414,14 +526,16 @@ class _Probe:
             if board.get("sprint_board") or started.get("sprint") not in ("open", "next"):
                 continue
             site = board["site"]
-            answer = self._call(
-                "ticketctl", ["sprints", "resolve", started["sprint"], "--site", site, "--json"]
-            )
-            if isinstance(answer, LowerFailure):
+            projects, _ = self._projects(board)
+            args = ["sprints", "resolve", started["sprint"], "--site", site]
+            if projects:
+                args += ["--project", projects[0]]
+            answer = self._call("ticketctl", [*args, "--json"])
+            if answer is None or isinstance(answer, LowerFailure):
                 continue
             result, outcome = answer
             lower = (result.error or {}).get("code")
-            if not outcome.ok and lower == "ambiguous_board":
+            if not outcome.ok and result.exit_code == 21 and lower == "ambiguous_board":
                 self.out.warnings.append(
                     note(
                         "sprint_board_missing",
@@ -451,4 +565,5 @@ def run_probe(config: Config, gateway: Gateway) -> ProbeOutcome:
     probe.hosts(probe.boards())
     probe.queue()
     probe.sprint_boards()
+    probe.finish()
     return probe.out

@@ -84,9 +84,10 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
     "ticketctl": {
         ("get",): C((1, 50), "--fields --comments", "--include-adf"),
         ("whoami",): C(switch="--refresh"),
-        ("sites", "resolve"): C((1, 50)),
-        # ``sprints resolve open|next``: ticket-work only asks for the board ambiguity.
-        ("sprints", "resolve"): C((1, 1)),
+        # ``sites resolve KEY_OR_URL...`` or ``sites resolve --project P`` (ticketctl >= 0.32.0)
+        ("sites", "resolve"): C((1, 50), "--project", alt=("--project", (0, 0), None)),
+        # ``sprints resolve open|next [--board B] [--project P]``
+        ("sprints", "resolve"): C((1, 1), "--board --project"),
         ("transition",): C(
             (1, 1),
             "--to --transition-id --resolution --assign --field --if-status",

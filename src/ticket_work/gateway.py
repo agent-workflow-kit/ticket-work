@@ -9,7 +9,11 @@ The sibling calls are ``Gateway.call``: a per-call timeout (``sync.call_timeout`
 stopped on expiry, a missing tool reported as ``tool_missing`` with its install command, and any
 lower failure wrapped as a ``LowerFailure`` (exit 12 with ``tool``, ``lower_code`` and
 ``lower_error``, docs/interface.md, Output by exit code and error envelope). A call that writes
-needs an ``Attempt`` begun first (``audit.Attempt.begin``), so no write is ever sent unaudited.
+needs an ``Attempt`` begun first (``audit.Attempt.begin``), so no write is ever sent unaudited;
+the one exception is ``unaudited_locate``, which lets exactly ``wtctl locate`` run without an
+attempt (it changes no ticket and no pull request, ``validate --probe`` makes it). Every sibling
+runs in its own session, and on a timeout, oversized output or interrupt the whole process group
+is stopped, so a grandchild is not left behind.
 """
 
 from __future__ import annotations
@@ -489,36 +493,13 @@ def is_write(tool: str, args: Sequence[str]) -> bool:
     a ``--`` separator)."""
     command = command_of(tool, args)
     flags = _own_flags(args)
-    if command == () and flags == {"--version"}:
-        return False  # ``<tool> --version`` prints the version and nothing else
+    if command == () and list(args) == ["--version"]:
+        return False  # ``<tool> --version`` alone prints the version and nothing else
     if tool == "ticket-queue" and command == ("next",):
         return "--claim" in flags and "--dry-run" not in flags
     if command in _READ_COMMANDS.get(tool, frozenset()):
         return False
     return not ("--dry-run" in flags and command in _DRY_RUN_COMMANDS.get(tool, frozenset()))
-
-
-def _stop(proc: subprocess.Popen[bytes], grace: float) -> None:
-    """Stop exactly the child ``proc`` started: SIGTERM, then SIGKILL after ``grace`` seconds.
-    ``Popen`` polls before it signals, so a reaped and reused PID is never signaled. A second
-    interrupt while stopping never leaves the child running: the kill and the reap are retried
-    until the child is gone, and the interrupt propagates afterwards."""
-    try:
-        if proc.poll() is not None:
-            return
-        proc.terminate()
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
-    finally:
-        for _ in range(10):
-            if proc.returncode is not None:
-                break
-            try:
-                proc.kill()
-                proc.wait()
-            except BaseException:  # a second interrupt: try again, the first one re-raises
-                continue
 
 
 def _signal_group(pgid: int, sig: int) -> None:
@@ -900,11 +881,13 @@ class Gateway:
                 env=dict(env) if env is not None else None,
                 shell=False,
                 close_fds=True,
+                start_new_session=True,  # its own group: the pid is the group id
             )
             try:
                 code = _wait_capped(proc, timeout, (out, err), list(argv))
             except BaseException:
-                _stop(proc, self.stop_grace)
+                # SIGTERM to the group, then SIGKILL to it after the grace: no grandchild stays.
+                _stop_group(proc, proc.pid, self.stop_grace, polite=True)
                 raise
             return code, _read_capped(out), _read_capped(err)
 

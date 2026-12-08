@@ -1,13 +1,13 @@
 {
   "error": {
     "code": "lower_failed",
-    "message": "validate found 1 problem(s); first: wtctl cannot resolve host.example/org/other (lower_failed, exit 12, code clone_failed)",
+    "message": "validate found 1 problem(s); first: wtctl cannot resolve host.example/org/other (lower_failed, sibling exit 12, ticket-work exit 12, code clone_failed)",
     "reason": null,
     "details": {
       "problems": [
         {
           "code": "repo_unresolved",
-          "message": "wtctl cannot resolve host.example/org/other (lower_failed, exit 12, code clone_failed)",
+          "message": "wtctl cannot resolve host.example/org/other (lower_failed, sibling exit 12, ticket-work exit 12, code clone_failed)",
           "board": "main",
           "tool": "wtctl"
         }

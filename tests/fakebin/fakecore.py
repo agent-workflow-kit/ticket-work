@@ -68,6 +68,7 @@ COMMANDS: dict[str, dict[tuple[str, ...], tuple[str, str]]] = {
         ("get",): ("get", "single"),
         ("whoami",): ("whoami", "provider"),
         ("sites", "resolve"): ("sites-resolve", "default"),
+        ("sprints", "resolve"): ("sprints-resolve", "open"),
         ("transition",): ("transition", "ok"),
         ("transitions",): ("transitions", "default"),
         ("sprint", "add"): ("sprint-add", "ok"),
@@ -298,6 +299,8 @@ def _select(tool: str, command: tuple[str, ...], argv: list[str], stem: str, sam
             data["tickets"] = [
                 {k: v for k, v in t.items() if k in keep} for t in data.get("tickets", [])
             ]
+    elif (tool, command) == ("ticketctl", ("sites", "resolve")) and "--project" in argv:
+        data["key"] = None  # no ticket is named
     elif (tool, command) == ("forgectl", ("snapshot",)) and "--no-bodies" in argv:
         for part in ("reviews", "threads"):
             if part in data:
