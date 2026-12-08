@@ -10,3 +10,4 @@
 {"event":"attention","v":1,"seq":10,"ts":"2026-12-04T10:30:15Z","actor":"auto:cron","decision_ids":[],"work_id":"s:K-1","reason":"pr_idle","state":"set"}
 {"event":"job","v":1,"seq":11,"ts":"2026-12-04T10:30:15Z","actor":"auto:ticket-work","decision_ids":["start-by:human:me"],"work_id":"s:K-1","outcome":"done","exit":0}
 {"event":"hook","v":1,"seq":12,"ts":"2026-12-04T10:30:15Z","actor":"auto:cron","decision_ids":[],"hook":"post-status","event_id":"ev-12345678","exit":0,"timed_out":false}
+{"event":"prune","v":1,"seq":13,"ts":"2026-12-04T10:30:15Z","actor":"human:me","decision_ids":[],"work_id":"s:K-1","outcome":"deleted"}

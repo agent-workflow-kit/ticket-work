@@ -1,0 +1,160 @@
+{
+ "items": [
+  {
+   "id": "s:K-2",
+   "site": "s",
+   "key": "K-2",
+   "board": "other",
+   "title": "in review",
+   "phase": "in_review",
+   "needs_attention": true,
+   "repo": "host/o/r",
+   "branch": "feat/k-2",
+   "job": {
+    "id": "job-1",
+    "status": "running",
+    "foreground": false
+   },
+   "agent": {
+    "id": "ag-1",
+    "status": "live",
+    "needs_attention": null
+   },
+   "pending": [
+    "pd-aaaaaaaa"
+   ],
+   "merge_wait": null,
+   "labels": [
+    "ticket=K-2",
+    "owner=ticket-work",
+    "repo=host/o/r",
+    "board=other"
+   ],
+   "created": "2026-12-07T10:00:00Z",
+   "updated": "2026-12-07T11:30:00Z",
+   "attention": [
+    "pr_idle"
+   ],
+   "prs": [
+    {
+     "pr": "https://host/o/r/pull/2",
+     "pr_state": "open",
+     "draft": true,
+     "link_state": "linked",
+     "counts": true
+    }
+   ]
+  },
+  {
+   "id": "s:K-1",
+   "site": "s",
+   "key": "K-1",
+   "board": "main",
+   "title": "working one",
+   "phase": "working",
+   "needs_attention": false,
+   "repo": "host/o/r",
+   "branch": "feat/k-1",
+   "job": null,
+   "agent": null,
+   "pending": [],
+   "merge_wait": null,
+   "labels": [
+    "ticket=K-1",
+    "owner=ticket-work",
+    "repo=host/o/r",
+    "board=main"
+   ],
+   "created": "2026-12-07T10:00:00Z",
+   "updated": "2026-12-07T11:00:00Z",
+   "attention": [],
+   "prs": [
+    {
+     "pr": "https://host/o/r/pull/1",
+     "pr_state": null,
+     "draft": null,
+     "link_state": "linked",
+     "counts": true
+    }
+   ]
+  },
+  {
+   "id": "s:K-6",
+   "site": "s",
+   "key": "K-6",
+   "board": "main",
+   "title": "merged today",
+   "phase": "merged",
+   "needs_attention": false,
+   "repo": "host/o/r",
+   "branch": "feat/k-6",
+   "job": null,
+   "agent": null,
+   "pending": [],
+   "merge_wait": null,
+   "labels": [
+    "ticket=K-6",
+    "owner=ticket-work",
+    "repo=host/o/r",
+    "board=main"
+   ],
+   "created": "2026-12-07T10:00:00Z",
+   "updated": "2026-12-07T09:00:00Z",
+   "attention": [],
+   "prs": []
+  },
+  {
+   "id": "s:K-4",
+   "site": "s",
+   "key": "K-4",
+   "board": "main",
+   "title": "A title",
+   "phase": "stopped",
+   "needs_attention": true,
+   "repo": "host/o/r",
+   "branch": "feat/k-4",
+   "job": null,
+   "agent": null,
+   "pending": [],
+   "merge_wait": null,
+   "labels": [
+    "ticket=K-4",
+    "owner=ticket-work",
+    "repo=host/o/r",
+    "board=main"
+   ],
+   "created": "2026-12-07T10:00:00Z",
+   "updated": "2026-06-01T00:00:00Z",
+   "attention": [
+    "restore_failed"
+   ],
+   "prs": []
+  },
+  {
+   "id": "s:K-5",
+   "site": "s",
+   "key": "K-5",
+   "board": "main",
+   "title": "A title",
+   "phase": "failed",
+   "needs_attention": false,
+   "repo": "host/o/r",
+   "branch": "feat/k-5",
+   "job": null,
+   "agent": null,
+   "pending": [],
+   "merge_wait": null,
+   "labels": [
+    "ticket=K-5",
+    "owner=ticket-work",
+    "repo=host/o/r",
+    "board=main"
+   ],
+   "created": "2026-12-07T10:00:00Z",
+   "updated": "2026-06-01T00:00:00Z",
+   "attention": [],
+   "prs": []
+  }
+ ],
+ "count": 5
+}

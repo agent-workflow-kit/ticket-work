@@ -1,0 +1,19 @@
+s:K-1  working
+title: tx<U+001B>[31m<U+202E><U+0000>y
+board: main  repo: host/o/r  branch: feat/k-1  base: main
+created: 2026-12-07T10:00:00Z  updated: 2026-12-07T10:00:00Z
+attention:
+  agent_failed since 2026-12-07T10:00:00Z {"why": "x\u001b[31m\u202e\u0000y"}
+job: none
+agent: ax<U+001B>[31m<U+202E><U+0000>y live attention=-
+cleanup: teardown=not_needed claim=held
+last report: blocked
+  x<U+001B>[31m<U+202E><U+0000>y
+  second
+  third
+links:
+  https://host/o/r/pull/1x<U+001B>[31m<U+202E><U+0000>y linked tier=claimed pr=- counts=true
+pending:
+  pd-aaaaaaaa transition open expires 2026-12-14T10:00:00Z: sx<U+001B>[31m<U+202E><U+0000>y
+events:
+  2026-12-07T10:00:00Z pr_opened kx<U+001B>[31m<U+202E><U+0000>y applied

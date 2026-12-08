@@ -141,6 +141,19 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )""",
         "INSERT INTO meta(key, value) VALUES ('sync_rerun', '0')",
     ),
+    # Version 2: the fields the read side prints that version 1 had no column for (link state,
+    # whether the link counts, the label sync flag and the display repository; the actor, rule
+    # and escalating hook of a pending record; the rule of an event).
+    (
+        "ALTER TABLE links ADD COLUMN state TEXT NOT NULL DEFAULT 'linked'",
+        "ALTER TABLE links ADD COLUMN counts INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE links ADD COLUMN label_synced INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE links ADD COLUMN repo_display TEXT",
+        "ALTER TABLE pending ADD COLUMN actor TEXT NOT NULL DEFAULT 'auto:unknown'",
+        "ALTER TABLE pending ADD COLUMN rule TEXT",
+        "ALTER TABLE pending ADD COLUMN escalated_by TEXT",
+        "ALTER TABLE events ADD COLUMN rule TEXT",
+    ),
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 

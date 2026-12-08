@@ -7,13 +7,15 @@ These are the argument checks of docs/interface.md that cannot be made by the pa
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass
 from typing import Any
 
 from . import actor as actor_module
 from .config import Config, ConfigError, load_config
 from .gateway import Gateway
-from .store import Store
+from .statedir import StateError, state_dir_path
+from .store import DB_FILE, Store
 
 
 class ContextError(Exception):
@@ -45,6 +47,18 @@ class Context:
         directory is unsafe, newer than this tool, or was created for another instance."""
         assert self.config is not None
         return Store.open(self.config.data["instance"])
+
+    def open_store_if_exists(self) -> Store | None:
+        """For read-only commands: the store, or ``None`` when no state database exists yet.
+        Nothing is created (no directory, no database file)."""
+        assert self.config is not None
+        try:
+            os.lstat(state_dir_path() / DB_FILE)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise StateError("state_io", "cannot inspect the state directory") from exc
+        return Store.open(self.config.data["instance"], create=False)
 
 
 def _config_context_error(exc: ConfigError) -> ContextError:

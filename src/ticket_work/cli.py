@@ -15,7 +15,7 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__
+from . import __version__, prune, readside
 from .context import ContextError, build_context
 from .offline_validate import render_text, validate_offline
 from .sanitize import sanitize_text
@@ -366,6 +366,42 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
 
 
 HANDLERS["validate"] = _validate
+
+
+def _command(
+    function: Callable[[argparse.Namespace], readside.Output],
+) -> Callable[[argparse.Namespace], int]:
+    """Run a command that returns its output (and reports a refusal by raising
+    ``readside.CommandError``): print it here, the one place that prints."""
+
+    def run(args: argparse.Namespace) -> int:
+        try:
+            output = function(args)
+        except readside.CommandError as exc:
+            return _fail(
+                exc.exit_code,
+                exc.code,
+                str(exc),
+                reason=exc.reason,
+                details=exc.details,
+                as_json=args.json,
+            )
+        if args.json and output.data is not None:
+            print(json.dumps(output.data))
+        else:
+            for line in output.stdout:
+                print(line)
+        for line in output.stderr:
+            _print_quietly(line, sys.stderr)
+        return EXIT_OK
+
+    return run
+
+
+HANDLERS["list"] = _command(readside.list_items)
+HANDLERS["show"] = _command(readside.show_item)
+HANDLERS["export"] = _command(readside.export_audit)
+HANDLERS["prune"] = _command(prune.prune_items)
 
 
 # StateError reason -> (exit code, error code, error reason or None); docs/interface.md, Exit codes.
