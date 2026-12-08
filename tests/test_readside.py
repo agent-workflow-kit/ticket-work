@@ -782,6 +782,58 @@ def test_hostile_stored_values_stay_inside_the_closed_schemas(
     assert shown["pending_records"][0]["details"] == {"unattended": True}
 
 
+FULL_FACTS: dict[str, Any] = {
+    "state": "open",
+    "draft": False,
+    "head_sha": None,
+    "head_ref": None,
+    "base_ref": None,
+    "is_fork": False,
+    "merged_head_sha": None,
+    "updated_at": None,
+    "activity_at": None,
+}
+
+
+def test_facts_with_a_wrongly_typed_value_read_as_no_facts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1")
+        add_link(store, "s:K-1", facts=json.dumps({**FULL_FACTS, "head_sha": 123}))
+    shown = run(capsys, "show", "K-1")[1]
+    validate_against("cli/show.json", shown)
+    assert shown["links"][0]["facts"] is None
+
+
+def test_hostile_nested_details_are_projected_or_dropped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hostile = {
+        "changes": [
+            {"step": "s", "field": "f", "from": "a", "to": 3, "extra": "x"},
+            {"step": 7, "field": "f", "from": None, "to": None},
+            "junk",
+        ],
+        "unattended": "yes",
+        "previous": {"status": "x", "sprint_ids": [1], "extra": 1},
+        "intent": {"assign": True, "sprint_id": "3"},
+        "attempt": -1,
+        "hint": 5,
+        "reason": "Not Snake",
+        "plans": {"free": "form"},
+    }
+    with open_store() as store:
+        add_item(store, "s:K-1")
+        add_pending(store, "s:K-1", details=json.dumps(hostile))
+    shown = run(capsys, "show", "K-1")[1]
+    validate_against("cli/show.json", shown)
+    assert shown["pending_records"][0]["details"] == {
+        "changes": [{"step": "s", "field": "f", "from": "a", "to": 3}],
+        "plans": {"free": "form"},
+    }
+
+
 def test_a_pending_record_without_an_expiry_reads_as_expired(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

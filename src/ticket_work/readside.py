@@ -18,7 +18,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, TextIO
@@ -36,15 +36,101 @@ RETAIN_AFTER = timedelta(hours=24)
 SHOW_EVENTS = 20
 _SITE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _LABEL_RE = re.compile(r"[^=\s][^=]*=.+", re.DOTALL)
-# The keys of the closed objects in schemas/defs.json (link_facts, pending_details).
-_FACT_KEYS = (
-    "state", "draft", "head_sha", "head_ref", "base_ref", "is_fork", "merged_head_sha",
-    "updated_at", "activity_at",
-)  # fmt: skip
-_DETAIL_KEYS = (
-    "changes", "plans", "overrides", "unattended", "previous", "intent", "superseded_by",
-    "superseded_by_event", "rejected_by", "reason", "hint", "apply_error", "job_id", "attempt",
-)  # fmt: skip
+_SHA_RE = re.compile(r"[0-9a-f]{7,64}")
+_BRANCH_RE = re.compile(r"[A-Za-z0-9._/@+-]{1,255}")
+_TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_PENDING_ID_RE = re.compile(r"pd-[a-z2-7]{8}")
+_SNAKE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _text(value: Any, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _opt(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
+    return lambda value: value is None or check(value)
+
+
+def _bounded(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, str) and low <= len(value) <= high
+
+
+def _change(value: Any) -> dict[str, Any] | None:
+    """One schema ``change`` (a closed object), or None when it does not fit."""
+    if not isinstance(value, dict) or not all(k in value for k in ("step", "field", "from", "to")):
+        return None
+    if not _bounded(value["step"], 1, 32) or not _bounded(value["field"], 1, 64):
+        return None
+    for end in ("from", "to"):
+        v = value[end]
+        is_int = isinstance(v, int) and not isinstance(v, bool)
+        if not (v is None or _bounded(v, 0, 64) or is_int):
+            return None
+    return {k: value[k] for k in ("step", "field", "from", "to")}
+
+
+def _changes(value: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list):
+        return None
+    return [c for c in map(_change, value) if c is not None][:64]
+
+
+def _previous(value: Any) -> bool:
+    return value is None or (
+        isinstance(value, dict)
+        and set(value) == {"status", "sprint_ids"}
+        and (value["status"] is None or _bounded(value["status"], 1, 64))
+        and isinstance(value["sprint_ids"], list)
+        and len(value["sprint_ids"]) <= 64
+        and all(_int(i) for i in value["sprint_ids"])
+    )
+
+
+def _intent(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"assign", "sprint_id"}
+        and isinstance(value["assign"], bool)
+        and (value["sprint_id"] is None or _int(value["sprint_id"]))
+    )
+
+
+def _is_ts(value: Any) -> bool:
+    return _text(value, _TS_RE)
+
+
+# The keys of the closed objects in schemas/defs.json (link_facts, pending_details), each with a
+# check that its stored value fits the schema for that key.
+_FACT_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "state": lambda v: v in ("open", "closed", "merged"),
+    "draft": lambda v: isinstance(v, bool),
+    "head_sha": _opt(lambda v: _text(v, _SHA_RE)),
+    "head_ref": _opt(lambda v: _text(v, _BRANCH_RE)),
+    "base_ref": _opt(lambda v: _text(v, _BRANCH_RE)),
+    "is_fork": lambda v: isinstance(v, bool),
+    "merged_head_sha": _opt(lambda v: _text(v, _SHA_RE)),
+    "updated_at": _opt(_is_ts),
+    "activity_at": _opt(_is_ts),
+}
+_DETAIL_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "plans": lambda v: isinstance(v, dict),
+    "overrides": lambda v: isinstance(v, dict),
+    "unattended": lambda v: isinstance(v, bool),
+    "previous": _previous,
+    "intent": _intent,
+    "superseded_by": lambda v: _text(v, _PENDING_ID_RE),
+    "superseded_by_event": lambda v: _text(v, _SNAKE_RE),
+    "rejected_by": lambda v: _text(v, _SNAKE_RE),
+    "reason": lambda v: _text(v, _SNAKE_RE),
+    "hint": lambda v: _bounded(v, 0, 256),
+    "apply_error": lambda v: isinstance(v, dict),
+    "job_id": lambda v: _bounded(v, 1, 128),
+    "attempt": _int,
+}
 TITLE_MAX = 1024  # maxLength of a title in schemas/defs.json
 _PR_URL = re.compile(
     r"https?://([^/\s]+)/(.+?)/(?:-/)?(?:pull|merge_requests)/([0-9]+)(?:[/?#].*)?", re.IGNORECASE
@@ -168,10 +254,28 @@ def _rows(conn: sqlite3.Connection, sql: str, *args: object) -> list[sqlite3.Row
     return cursor.fetchall()
 
 
-def _keep(value: dict[str, Any] | None, names: tuple[str, ...]) -> dict[str, Any] | None:
-    """The stored keys of ``value`` that the closed schema names (an unknown stored key is not
-    printed); ``None`` stays ``None``."""
-    return None if value is None else {name: value[name] for name in names if name in value}
+def _keep_facts(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The link facts when every key of the closed schema is stored with a fitting value; the
+    schema allows no partial object, so anything else reads as ``None`` (no facts)."""
+    if value is None or not all(
+        name in value and check(value[name]) for name, check in _FACT_CHECKS.items()
+    ):
+        return None
+    return {name: value[name] for name in _FACT_CHECKS}
+
+
+def _keep_details(value: dict[str, Any] | None) -> dict[str, Any]:
+    """The stored details keys that fit the closed schema (an unknown key or a value of the wrong
+    shape is not printed)."""
+    kept: dict[str, Any] = {}
+    if value is None:
+        return kept
+    if "changes" in value and (changes := _changes(value["changes"])) is not None:
+        kept["changes"] = changes
+    for name, check in _DETAIL_CHECKS.items():
+        if name in value and check(value[name]):
+            kept[name] = value[name]
+    return kept
 
 
 def _pick(value: Any, names: tuple[str, ...]) -> dict[str, Any] | None:
@@ -205,7 +309,7 @@ def _labels(row: sqlite3.Row) -> list[str]:
 
 
 def _details(row: sqlite3.Row) -> dict[str, Any]:
-    return _keep(_json(row["details"], dict, "pending details"), _DETAIL_KEYS) or {}
+    return _keep_details(_json(row["details"], dict, "pending details"))
 
 
 def _pending_records(conn: sqlite3.Connection, work_id: str, now_ts: str) -> list[dict[str, Any]]:
@@ -256,7 +360,7 @@ def _links(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
                 "state": row["state"],
                 "counts": bool(row["counts"]),
                 "label_synced": bool(row["label_synced"]),
-                "facts": _keep(_json(row["facts"], dict, "link facts"), _FACT_KEYS),
+                "facts": _keep_facts(_json(row["facts"], dict, "link facts")),
                 "linked_at": row["created"],
             }
         )
