@@ -1532,7 +1532,7 @@ class Start:
             "previous": prep.previous,
             "intent": prep.intent,
         }
-        summary = f"Start {prep.key} in {prep.repo} on branch {prep.branch}"
+        summary = f"Start {prep.key} in {prep.repo} (board {prep.board_name}, mode {prep.mode})"
         with self.svc.store.transaction(self.lease) as conn:
             self._store_item(
                 conn, prep, "pending", {"steps": [], "started_status": None, "job": None}
@@ -1953,7 +1953,9 @@ class Start:
         if outcome.kind in ("unknown", "partial"):
             status = "unknown" if outcome.kind == "unknown" else "failed"
             self._mark_step(prep, run, write, status)
-            raise self._restore(prep, outcome.kind, failure)
+            raise self._restore(
+                prep, "outcome_unknown" if outcome.kind == "unknown" else "partial", failure
+            )
         raise self._nothing_landed(prep, failure, pending_id)
 
     def _nothing_landed(self, prep: Prepared, failure: Failure, pending_id: str | None) -> Failure:

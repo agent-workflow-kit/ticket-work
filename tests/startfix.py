@@ -118,6 +118,7 @@ class StartEnv:
     holder: str
     state_dir: Path
     extra_args: list[str] = field(default_factory=lambda: [])
+    hooks: list[str] = field(default_factory=lambda: [])
 
     # --- fakes -------------------------------------------------------------------------------
 
@@ -212,6 +213,49 @@ class StartEnv:
             check=False,
         )
 
+    def run_api(
+        self,
+        request: Any,
+        *,
+        actor: str = "human:t",
+        tty: bool = False,
+        **over: Any,
+    ) -> Any:
+        """Run ``Start`` directly (no CLI) with services built the way the CLI builds them, and
+        return its ``StartOutput`` or the ``Failure`` it raised; ``after_print`` has run."""
+        from ticket_work.config import load_config
+        from ticket_work.gateway import Gateway
+        from ticket_work.hooks import Hooks
+        from ticket_work.start import Failure, Start, new_services
+
+        config = load_config(self.cfg)
+        gateway = Gateway.from_config(config.data)
+        hooks = Hooks(gateway, config.data, cli_hooks=self.hooks, state_dir=self.state_dir)
+        store = Store.open(INSTANCE)
+        try:
+            services = new_services(
+                config=config,
+                gateway=gateway,
+                hooks=hooks,
+                actor=actor,
+                tty=tty,
+                state_dir=self.state_dir,
+                store=store,
+                decision_ids=[],
+                executable=("/usr/bin/ticket-work",),
+            )
+            for name, value in over.items():
+                setattr(services, name, value)
+            try:
+                output = Start(services, request).run()
+            except Failure as exc:
+                exc.after_print()
+                return exc
+            output.after_print()
+            return output
+        finally:
+            store.close()
+
     # --- state -------------------------------------------------------------------------------
 
     def row(self, work_id: str = WORK_ID) -> dict[str, Any] | None:
@@ -258,3 +302,49 @@ def make_env(
     store = Store.open(INSTANCE)
     env = StartEnv(fakes, tmp_path, str(cfg), store, store.holder, state_dir_path())
     return env
+
+
+def job_for(
+    argv: tuple[str, ...], *, job_id: str = "jb-existing", status: str = "queued"
+) -> dict[str, Any]:
+    """The jobsctl job object that ``add`` with ``argv`` creates (for an existing-job answer)."""
+    flags: dict[str, list[str]] = {}
+    i = 1
+    while i < len(argv) and argv[i] != "--":
+        name = argv[i]
+        if name in ("--dry-run", "--json"):
+            i += 1
+            continue
+        flags.setdefault(name, []).append(argv[i + 1])
+        i += 2
+    command = list(argv[argv.index("--") + 1 :])
+    job = copy.deepcopy(sample("jobsctl/add/default")["job"])
+    job.update(
+        {
+            "id": job_id,
+            "status": status,
+            "queue": flags["--queue"][0],
+            "unique_key": flags["--unique-key"][0],
+            "cwd": flags["--cwd"][0],
+            "argv": command,
+            "labels": flags["--label"],
+            "pass_env": flags.get("--pass-env", []),
+            "env": dict(e.split("=", 1) for e in flags.get("--env", [])),
+            "effective": {"timeout": None, "max_retries": 0, "kill_grace": 120},
+            "overrides": {"timeout": "none", "max_retries": 0, "kill_grace": 120},
+        }
+    )
+    return job
+
+
+def add_answer(
+    job: dict[str, Any] | None, *, created: bool, dry_run: bool = False
+) -> dict[str, Any]:
+    return {
+        "created": created,
+        "queue_created": False,
+        "dry_run": dry_run,
+        "waited": False,
+        "warnings": [],
+        "job": job,
+    }
