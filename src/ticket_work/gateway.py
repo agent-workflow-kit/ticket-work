@@ -55,6 +55,8 @@ _MESSAGE_LIMIT = 512
 _STDERR_LIMIT = 2048
 # How often the wait of a running child looks at its output sizes.
 _POLL_SECONDS = 0.02
+_FIRST_POLL_SECONDS = 0.001  # a call waits this long first, then doubles up to _POLL_SECONDS
+_LOST_STATUS = 255  # the exit code recorded when a reap lost the real status
 _REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _LOWER_CODE_LIMIT = 64
 _LOWER_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -525,7 +527,7 @@ def _reap(proc: subprocess.Popen[bytes], flags: int) -> bool:
         pid, status = os.waitpid(proc.pid, flags)
     except ChildProcessError:  # reaped already (by an interrupted earlier call)
         if proc.returncode is None:
-            proc.returncode = 0
+            proc.returncode = _LOST_STATUS  # the real status is gone: never report a success
         return True
     if pid == 0:
         return False
@@ -561,13 +563,18 @@ def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polit
             while time.monotonic() < deadline and not _leader_exited(proc):
                 time.sleep(_POLL_SECONDS)
     finally:
+        pending: BaseException | None = None
         for _ in range(10):
             try:
                 _signal_group(pgid, signal.SIGKILL)
                 _reap(proc, 0)
                 break
-            except BaseException:  # a second interrupt: try again, the first one re-raises
+            except BaseException as interrupt:  # an interrupt: finish the reap, then re-raise it
+                if pending is None:
+                    pending = interrupt
                 continue
+        if pending is not None:
+            raise pending
 
 
 def _over_cap(outputs: Sequence[IO[bytes]], cap: int) -> bool:
@@ -923,8 +930,10 @@ def _wait_capped(
 ) -> int:
     """Wait for ``proc``, failing early when an output file is over the cap or time runs out."""
     deadline = None if timeout is None else time.monotonic() + timeout
+    poll = _FIRST_POLL_SECONDS
     while not _leader_exited(proc):
-        step = _POLL_SECONDS
+        step = poll
+        poll = min(poll * 2, _POLL_SECONDS)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:

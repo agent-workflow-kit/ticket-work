@@ -286,6 +286,59 @@ def test_the_stop_of_a_group_does_not_wait_on_the_popen_lock() -> None:
     assert _wait_dead(proc.pid)
 
 
+def test_the_polite_phase_of_a_group_stop_does_not_poll_through_the_popen_lock() -> None:
+    # Popen.poll cannot take the held lock and says "running" until the whole grace is spent; the
+    # polite phase must see the SIGTERM exit at once (waitid), whatever the grace.
+    proc = _with_leaked_wait_lock(["/bin/sleep", "120"])
+    started = time.monotonic()
+    assert _finishes(lambda: gateway._stop_group(proc, proc.pid, 60.0, polite=True), 5)  # pyright: ignore[reportPrivateUsage]
+    assert time.monotonic() - started < 2
+    assert _wait_dead(proc.pid)
+
+
+def test_a_signal_landing_during_the_reap_is_not_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = os.waitstatus_to_exitcode
+    calls: list[int] = []
+
+    def interrupted(status: int) -> int:
+        calls.append(status)
+        if len(calls) == 1:
+            raise SystemExit(143)  # the SIGTERM handler's unwind, after waitpid returned
+        return real(status)
+
+    monkeypatch.setattr(os, "waitstatus_to_exitcode", interrupted)
+    with pytest.raises(SystemExit) as caught:
+        Gateway(stop_grace=0.3).run_hook(
+            ["/bin/sh", "-c", "exit 3"], stdin="", timeout=10.0, env={"PATH": ""}
+        )
+    assert caught.value.code == 143
+
+
+def test_a_reap_that_lost_the_status_records_a_failure_not_a_success() -> None:
+    proc = subprocess.Popen(["/bin/sh", "-c", "exit 0"], start_new_session=True)
+    os.waitpid(proc.pid, 0)  # reaped behind the back of the helper, as an interrupted reap does
+    assert gateway._reap(proc, 0)  # pyright: ignore[reportPrivateUsage]
+    assert proc.returncode not in (None, 0)
+
+
+def test_the_wait_for_a_call_backs_off_from_a_short_first_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    real = time.sleep
+
+    def record(seconds: float) -> None:
+        sleeps.append(seconds)
+        real(seconds)
+
+    monkeypatch.setattr(gateway.time, "sleep", record)
+    proc = subprocess.Popen(["/bin/sleep", "0.3"], start_new_session=True)
+    assert gateway._wait_capped(proc, 30.0, (), ["sleep"]) == 0  # pyright: ignore[reportPrivateUsage]
+    assert sleeps[0] <= 0.002
+    assert sleeps == sorted(sleeps)
+    assert sleeps[-1] == gateway._POLL_SECONDS  # pyright: ignore[reportPrivateUsage]
+
+
 def test_waiting_for_a_call_does_not_wait_on_the_popen_lock() -> None:
     proc = _with_leaked_wait_lock(["/bin/sh", "-c", "exit 3"])
     codes: list[int] = []
