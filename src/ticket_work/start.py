@@ -205,6 +205,11 @@ class Failure(CommandError):
         return not (self.transient or self.retryable)
 
 
+def _shown(value: Any) -> str | None:
+    """An id from a sibling's answer, as it may appear in an error: sanitized and capped."""
+    return sanitize_text(value, limit=256) if isinstance(value, str) else None
+
+
 def _not_implemented(what: str, issue: int) -> Failure:
     return Failure.own(
         1,
@@ -342,14 +347,16 @@ class _Run:
 @dataclass
 class _WriteOutcome:
     """The class of one ticketctl write's answer (``done``, ``stale``, ``unknown``, ``partial``,
-    ``escalated``, ``vetoed``, ``refused`` or ``failed``)."""
+    ``escalated``, ``vetoed``, ``refused``, ``failed`` or ``audit_failed``: the audit record could
+    not be written, so nothing was sent). ``attempt_id`` is ``None`` when no attempt was begun."""
 
     kind: str
-    attempt_id: str
+    attempt_id: str | None
     status: str | None = None
     failure: Failure | None = None
     outcome: LowerOutcome | None = None
     warnings: list[str] = field(default_factory=lambda: [])
+    retried_after_unknown: bool = False
 
 
 # --- the start order ----------------------------------------------------------------------------
@@ -447,8 +454,16 @@ class Start:
                 "--board is not a configured board",
                 reason="invalid_combination",
             )
-        if not req.dry_run and not self.data["jobs"]["enabled"] and self.svc.foreground is None:
-            raise _not_implemented("the foreground start (jobs.enabled: false)", 29)
+        if not req.dry_run and not self.data["jobs"]["enabled"]:
+            if not self.svc.human:
+                raise Failure.own(
+                    2,
+                    "invalid_argument",
+                    "a start without jobs runs in the foreground and needs a human actor",
+                    reason="invalid_combination",
+                )
+            if self.svc.foreground is None:
+                raise _not_implemented("the foreground start (jobs.enabled: false)", 29)
 
     # --- lower calls ----------------------------------------------------------------------------
 
@@ -819,7 +834,7 @@ class Start:
                 "refused",
                 "the reporter of the ticket is not trusted for an unattended start",
                 reason="untrusted_reporter",
-                details={"reporter": reporter_id},
+                details={"reporter": _shown(reporter_id)},
             )
 
     def read_ticket(self, site: str, key: str) -> dict[str, Any]:
@@ -834,10 +849,21 @@ class Start:
             )
         return ticket
 
-    def evaluate(self, cand: Candidate, *, replan: bool = False) -> Prepared:
+    def evaluate(
+        self,
+        cand: Candidate,
+        *,
+        replan: bool = False,
+        only: str | None = None,
+        queue_full: bool = False,
+    ) -> Prepared:
         """Steps 3 to 6 against live data. Raises ``Failure``; nothing is changed. With
         ``replan`` (a ``stale_ticket`` answer) the checks that cannot change since the first
-        pass (``wtctl locate``, the bundle, the job pre-check) are not repeated."""
+        pass (``wtctl locate``, the bundle, the job pre-check) are not repeated and
+        ``queue_full`` (computed by the first pass) is carried over. With ``only`` (the name of a
+        later write whose predecessor landed) the reporter and precondition checks are skipped,
+        because the ticket now shows what the earlier writes did, and only that write is
+        planned."""
         site = cand.site
         ticket = self.read_ticket(site, cand.key)
         canonical = canonical_key(ticket)
@@ -851,10 +877,8 @@ class Start:
             )
         board_name, board = self._board_for_site(site)
         me = self._me_id(site)
-        mode, unattended = self._modes(None)
-        if unattended:
-            self._check_reporter(ticket, board, me)
-        # step 4: repository, branch, base
+        # step 4: repository, branch, base (configuration only: no call is made before the
+        # reporter rule, which needs the repository's own ``agent.mode``)
         rules = boards.rules_from_config(board_name, board["repos"])
         facts = boards.TicketFacts(
             key=canonical,
@@ -872,10 +896,9 @@ class Start:
                 details={"why": "no_rule"},
             )
         repo, base = rule.repo, rule.base
-        mode, now_unattended = self._modes(repo)
-        if now_unattended and not unattended:
+        mode, unattended = self._modes(repo)
+        if unattended and only is None:
             self._check_reporter(ticket, board, me)
-        unattended = now_unattended
         raw_title = ticket.get("title")
         title: str = raw_title if isinstance(raw_title, str) else ""
         branch = boards.branch_name(
@@ -890,18 +913,18 @@ class Start:
         # step 5: preconditions and the job pre-check
         started = self._started_rule(board_name, board)
         live = status_name(ticket)
-        self._preconditions(board_name, board, ticket, me, started, live, cand.restart)
+        if only is None:
+            self._preconditions(board_name, board, ticket, me, started, live, cand.restart)
         skill = self.cfg.effective("agent.skill", repo_id=repo, flag=self.req.skill)
         sandbox = self.cfg.effective("agent.sandbox", repo_id=repo, flag=self.req.sandbox)
         setting_sources = self.cfg.setting_sources(unattended=unattended, repo_id=repo)
-        queue_full = False
         if self.data["jobs"]["enabled"] and not replan:
             self._job_precheck(cand, canonical)
             free = self.capacity()
             queue_full = free is not None and free <= 0
         # step 6: the plan
         assert live is not None
-        writes = self._plan(site, canonical, board, started, live)
+        writes = self._plan(site, canonical, board, started, live, only=only)
         plans: dict[str, Plan | None] = {"transition": None, "sprint": None}
         for write in writes:
             plans[write.name] = write.plan
@@ -1092,14 +1115,14 @@ class Start:
                 "refused",
                 "another job holds the unique key of this ticket",
                 reason="job_key_taken",
-                details={"job_id": job_id if isinstance(job_id, str) else None},
+                details={"job_id": _shown(job_id)},
             )
         raise Failure.own(
             20,
             "refused",
             "a job of this work item already exists",
             reason="already_started",
-            details={"phase": "starting", "hint": "sync", "job_id": job_id},
+            details={"phase": "starting", "hint": "sync", "job_id": _shown(job_id)},
         )
 
     def _transition_args(
@@ -1132,8 +1155,11 @@ class Start:
         board: Mapping[str, Any],
         started: statusmap.Rule,
         live: str,
+        *,
+        only: str | None = None,
     ) -> list[Write]:
-        """Step 6: the dry-run plans; only the non-empty ones are writes."""
+        """Step 6: the dry-run plans; only the non-empty ones are writes (with ``only``, just
+        the write of that name is planned)."""
         writes: list[Write] = []
         pending_writes = [
             ("transition", "transition", self._transition_args(key, site, started, live)),
@@ -1143,6 +1169,8 @@ class Start:
                 ("sprint", "sprint_add", self._sprint_args(key, site, board, started))
             )
         for name, action, args in pending_writes:
+            if only is not None and name != only:
+                continue
             full = [*args, "--actor", self.svc.actor, "--dry-run", "--json"]
             result, outcome = self._call("ticketctl", full, subject=Subject.NAMED)
             if not outcome.ok:
@@ -1638,7 +1666,7 @@ class Start:
         warnings: list[dict[str, str]] = []
         order = [w.name for w in prep.writes]
         pos = 0
-        retried_plan = False
+        replanned: set[str] = set()  # every write is planned again at most once
         while pos < len(order):
             write = next((w for w in prep.writes if w.name == order[pos]), None)
             if write is None:  # a re-plan found nothing left to write
@@ -1652,32 +1680,22 @@ class Start:
                     warnings.append({"code": code, "message": f"ticketctl reported {code}"})
                 pos += 1
                 continue
-            if outcome.kind == "stale" and not retried_plan:
-                retried_plan = True
-                replanned = self._replan_after_stale(
-                    prep, cand, run, first, pending_id, outcome.failure
-                )
-                if isinstance(replanned, StartOutput):
-                    return replanned
+            if outcome.kind == "stale" and write.name not in replanned:
+                replanned.add(write.name)
                 if first:
-                    prep = replanned
+                    replanned_first = self._replan_after_stale(
+                        prep, cand, run, pending_id, outcome.failure
+                    )
+                    if isinstance(replanned_first, StartOutput):
+                        return replanned_first
+                    prep = replanned_first
                     order = [w.name for w in prep.writes]
                     pos = 0
-                    applied.clear()
-                else:
-                    # only this write is planned again: what the transition recorded stays
-                    if all(n.name != write.name for n in replanned.writes):
-                        self._mark_step(prep, run, write, "unchanged")  # nothing left to write
-                    prep.writes = [
-                        w
-                        for w in (
-                            next((n for n in replanned.writes if n.name == o.name), None)
-                            if o.name == write.name
-                            else o
-                            for o in prep.writes
-                        )
-                        if w is not None
-                    ]
+                    continue
+                failed = self._replan_later_write(prep, cand, run, write, outcome)
+                if failed is not None:
+                    self._sprint_failed(prep, run, write, failed, applied, warnings)
+                    pos += 1
                 continue
             if not first:
                 self._sprint_failed(prep, run, write, outcome, applied, warnings)
@@ -1693,6 +1711,11 @@ class Start:
         if outcome.kind == "unknown":
             self._mark_step(prep, run, write, "unknown")
             outcome = self._send_write(prep, write)
+            outcome.retried_after_unknown = True
+            if outcome.kind == "done" and outcome.status == "unchanged":
+                # the plan was not empty and carried its hash: the first, unanswered, request
+                # is what landed, so the write is ours and a restore must undo it
+                outcome.status = "applied"
         return outcome
 
     def _send_write(self, prep: Prepared, write: Write) -> _WriteOutcome:
@@ -1707,19 +1730,22 @@ class Start:
             *self._decision_args(),
             "--json",
         ]
-        attempt = Attempt.begin(
-            self.svc.state_dir,
-            actor=self.svc.actor,
-            decision_id=list(self.decision_ids),
-            target=prep.cand.work_id,
-            action=write.action,
-            inputs={
-                "work_id": prep.cand.work_id,
-                "event": "started",
-                "rule": "started",
-                "plan_sha256": sha,
-            },
-        )
+        try:
+            attempt = Attempt.begin(
+                self.svc.state_dir,
+                actor=self.svc.actor,
+                decision_id=list(self.decision_ids),
+                target=prep.cand.work_id,
+                action=write.action,
+                inputs={
+                    "work_id": prep.cand.work_id,
+                    "event": "started",
+                    "rule": "started",
+                    "plan_sha256": sha,
+                },
+            )
+        except StateError as exc:  # nothing was sent: the write must not go out unaudited
+            return _WriteOutcome("audit_failed", None, failure=self._audit_failure(exc))
         try:
             result = self.svc.gateway.call("ticketctl", args, attempt=attempt, check=False)
         except LowerFailure as exc:
@@ -1764,6 +1790,12 @@ class Start:
                 tool="ticketctl",
             )
         return _WriteOutcome(kind, attempt.attempt_id, failure=failure, outcome=outcome)
+
+    @staticmethod
+    def _audit_failure(exc: StateError) -> Failure:
+        return Failure.own(
+            1, "internal", "the audit log cannot be written", reason=exc.reason or "state_io"
+        )
 
     @staticmethod
     def _classify(
@@ -1876,24 +1908,19 @@ class Start:
         prep: Prepared,
         cand: Candidate,
         run: _Run,
-        first: bool,
         pending_id: str | None,
         failure: Failure | None,
     ) -> Prepared | StartOutput:
-        """Apply outcomes, ``stale_ticket``: re-plan once (step 6). For the first write a human
-        at a terminal is asked again; otherwise nothing landed."""
+        """Apply outcomes, ``stale_ticket`` on the first write: re-plan once (step 6). A human at
+        a terminal is asked again; otherwise nothing landed."""
         assert self.svc.store is not None and self.lease is not None
-        if first and not (self.svc.human and self.svc.tty):
+        if not (self.svc.human and self.svc.tty):
             assert failure is not None
             raise self._nothing_landed(prep, failure, pending_id)
         try:
-            fresh = self.evaluate(cand, replan=True)
+            fresh = self.evaluate(cand, replan=True, queue_full=prep.queue_full)
         except Failure as exc:
-            if first:
-                raise self._nothing_landed(prep, exc, pending_id) from exc
-            return prep  # a later write: the second attempt fails and is a sprint failure
-        if not first:
-            return fresh
+            raise self._nothing_landed(prep, exc, pending_id) from exc
         if fresh.plan_hashes != prep.plan_hashes:
             blocking, gate = self.run_hooks_changed(fresh, prep)
         else:
@@ -1929,6 +1956,42 @@ class Start:
                 **{k: v for k, v in self._item_fields(fresh).items() if k != "title"},
             )
         return fresh
+
+    def _replan_later_write(
+        self,
+        prep: Prepared,
+        cand: Candidate,
+        run: _Run,
+        write: Write,
+        stale: _WriteOutcome,
+    ) -> _WriteOutcome | None:
+        """``stale_ticket`` on a later write (the transition landed): plan that write again,
+        once, against the live ticket (which shows the transition, so the checks of steps 4 and 5
+        are not made again; what the transition recorded stays as it is). ``None``: the write is
+        ready to be sent again (or nothing is left to write); otherwise the outcome that makes it
+        a sprint failure (the read failed, or a hook the changed plan runs again refused it)."""
+        assert self.svc.store is not None and self.lease is not None
+        try:
+            fresh = self.evaluate(cand, replan=True, only=write.name, queue_full=prep.queue_full)
+        except Failure as exc:
+            return _WriteOutcome("failed", stale.attempt_id, failure=exc)
+        new = next((w for w in fresh.writes if w.name == write.name), None)
+        if new is not None and new.plan.sha256 != write.plan.sha256:
+            blocking, _ = self.run_hooks_changed(fresh, prep)
+            if blocking is not None and blocking.verdict == "veto":
+                return _WriteOutcome("vetoed", stale.attempt_id, failure=self._veto(blocking))
+            if blocking is not None:
+                return _WriteOutcome("escalated", stale.attempt_id)
+        if new is None:
+            self._mark_step(prep, run, write, "unchanged")  # nothing left to write
+        swapped = [new if w.name == write.name else w for w in prep.writes]
+        prep.writes = [w for w in swapped if w is not None]
+        prep.plans[write.name] = new.plan if new is not None else None
+        if new is not None:
+            prep.plan_hashes[write.name] = new.plan.sha256
+            with self.svc.store.transaction(self.lease) as conn:
+                workstore.update_item(conn, cand.work_id, plan_sha256=prep.plan_hashes)
+        return None
 
     def run_hooks_changed(self, fresh: Prepared, old: Prepared) -> tuple[PreResult | None, bool]:
         """Step 7 for a re-plan: ``pre-transition`` runs again only for a plan whose hash
@@ -2168,14 +2231,19 @@ class Start:
             os.mkdir(jobs_dir, 0o700)
         except FileExistsError:
             pass
-        attempt = Attempt.begin(
-            self.svc.state_dir,
-            actor=self.svc.actor,
-            decision_id=list(self.decision_ids),
-            target=cand.work_id,
-            action="enqueue",
-            inputs={"work_id": cand.work_id},
-        )
+        try:
+            attempt = Attempt.begin(
+                self.svc.state_dir,
+                actor=self.svc.actor,
+                decision_id=list(self.decision_ids),
+                target=cand.work_id,
+                action="enqueue",
+                inputs={"work_id": cand.work_id},
+            )
+        except StateError as exc:  # nothing was sent
+            raise self._enqueue_failed(
+                prep, cand, run, pending_id, self._audit_failure(exc)
+            ) from exc
         try:
             result = self.svc.gateway.call("jobsctl", spec.add_args(), attempt=attempt, check=False)
         except LowerFailure as exc:
@@ -2184,13 +2252,34 @@ class Start:
                 attempt, "unknown" if unknown else "failed", None if unknown else False
             )
             raise self._enqueue_failed(
-                prep, cand, run, pending_id, Failure.from_lower(exc)
+                prep,
+                cand,
+                run,
+                pending_id,
+                Failure.from_lower(exc),
+                uncertain="outcome_unknown" if unknown else None,
             ) from exc
         outcome = map_lower(result, CallContext(subject=Subject.OTHER))
         data = result.data if isinstance(result.data, dict) else {}
         job = data.get("job")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if not outcome.ok or not isinstance(job, dict) or not isinstance(job.get("id"), str):  # pyright: ignore[reportUnknownMemberType]
-            self._finish_attempt(attempt, "failed", False)
+            uncertain: str | None = None
+            if not outcome.ok:
+                lower = result.failure()
+                kind = self._classify(result, outcome, lower.lower_code, lower.reason)
+                if kind == "unknown":
+                    uncertain = "outcome_unknown"
+                    self._finish_attempt(attempt, "unknown", None)
+                elif kind == "partial":
+                    uncertain = "partial"
+                    self._finish_attempt(attempt, "partial", True)
+                else:
+                    reason = lower.reason or lower.lower_code
+                    self._finish_attempt(
+                        attempt, "failed", False, reason if isinstance(reason, str) else None
+                    )
+            else:
+                self._finish_attempt(attempt, "failed", False, "bad_output")
             failure = (
                 Failure.from_outcome(outcome)
                 if outcome.error is not None
@@ -2202,7 +2291,7 @@ class Start:
                     details={"cause": "bad_output"},
                 )
             )
-            raise self._enqueue_failed(prep, cand, run, pending_id, failure)
+            raise self._enqueue_failed(prep, cand, run, pending_id, failure, uncertain=uncertain)
         created = data.get("created") is True  # pyright: ignore[reportUnknownMemberType]
         self._finish_attempt(attempt, "ok", created)
         if not created:
@@ -2212,7 +2301,7 @@ class Start:
                     "refused",
                     "another job holds the unique key of this ticket",
                     reason="job_key_taken",
-                    details={"job_id": job.get("id")},  # pyright: ignore[reportUnknownMemberType]
+                    details={"job_id": _shown(job.get("id"))},  # pyright: ignore[reportUnknownMemberType]
                 )
                 raise self._enqueue_failed(
                     prep, cand, run, pending_id, failure, cause="job_key_taken"
@@ -2234,8 +2323,15 @@ class Start:
         failure: Failure,
         *,
         cause: str = "enqueue_failed",
+        uncertain: str | None = None,
     ) -> Failure:
+        """The enqueue failed. ``uncertain`` (``outcome_unknown`` or ``partial``): the job may
+        exist, so the restore flow runs with that cause and the claim is not released here,
+        whatever the ticket writes did. Otherwise a landed write needs the restore flow and
+        nothing else leaves nothing landed."""
         _ = cand
+        if uncertain is not None:
+            return self._restore(prep, uncertain, failure)
         if self._landed(run):
             return self._restore(prep, cause, failure)
         return self._nothing_landed(prep, failure, pending_id)

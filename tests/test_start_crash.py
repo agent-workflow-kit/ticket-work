@@ -1,7 +1,18 @@
 """Crash windows of the start order, as process tests: the real CLI in a child process that is
-killed (SIGKILL) just before or after one call to a sibling, then the state it left behind and the
-next start (the repair of ``applying`` itself belongs to the restore flow, #27, and the Repair step
-of ``sync``)."""
+killed (SIGKILL) just before or after one call to a sibling (or by a hook that kills its parent),
+then the state it left behind and the next start (the repair of ``applying`` itself belongs to the
+restore flow, #27, and the Repair step of ``sync``).
+
+Windows that no process test can reach, and why:
+
+* inside one store transaction (step 9, the record of the intent; the pending record of step 8;
+  the final transaction of step 11; ``nothing landed``): SQLite makes each of them atomic, so a
+  kill leaves the state before or after it, both of which the rows below cover; the transaction
+  itself is covered by the in-process test that faults the outbox write inside it;
+* the stale re-plan of the first write and the second dialog: they run only for a human at a
+  terminal, which a child process has not; the later-write re-plan (no terminal needed) is
+  covered below and the first-write re-plan by the in-process tests of ``test_start_round1``;
+* the foreground start (``jobs.enabled: false``): the seam is #29, which refuses it today."""
 
 from __future__ import annotations
 
@@ -19,6 +30,7 @@ import pytest
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env
 from tests.startfix import INSTANCE, KEY, WORK_ID, StartEnv, make_env, plan_doc
+from tests.storefix import add_item
 
 SPRINT_STARTED = "{to: In Progress, from: [To Do], assign: me, sprint: 7, confirm: auto}"
 
@@ -48,6 +60,7 @@ BEFORE_STORE = [
     ("after", "jobsctl", "add", {"nth": 1}),  # the dry-run of step 5
     ("after", "jobsctl", "capacity", {}),
     ("after", "ticketctl", "transition", {"argv_has": ("--dry-run",)}),  # the plan of step 6
+    ("after", "ticketctl", "sprint add", {"argv_has": ("--dry-run",)}),  # the sprint plan
 ]
 
 
@@ -57,35 +70,105 @@ BEFORE_STORE = [
     ids=[f"{w}-{t}-{c}" for w, t, c, _ in BEFORE_STORE],
 )
 def test_a_crash_before_the_record_leaves_no_item_and_the_next_start_goes_through(
-    env: StartEnv, when: str, tool: str, command: str, extra: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    when: str,
+    tool: str,
+    command: str,
+    extra: dict[str, Any],
 ) -> None:
-    env.prime()
+    env = make_env(monkeypatch, fakes, tmp_path, started=SPRINT_STARTED)
+    env.prime(sprint=True)
     env.fakes.crash(when, tool, command, first=True, **extra)
     killed(env.child(f"main:{KEY}"))
     assert env.row() is None and env.pending() == []
     assert [c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv] == []
     # the orphan claim is this store's own: the next start finds it renewed and uses it
     env.fakes.reset_rules()
-    env.prime(claim_renewed=True)
+    env.prime(sprint=True, claim_renewed=True)
     proc = env.child(f"main:{KEY}")
     assert proc.returncode == 0, proc.stderr
     row = env.row()
     assert row is not None and row["phase"] == "starting"
 
 
+def test_a_crash_after_sites_resolve_leaves_no_item(env: StartEnv) -> None:
+    env.prime()
+    answer = {"key": KEY, "rule": "default_site", "site": "main"}
+    env.fakes.respond("ticketctl", "sites resolve", payload=answer)
+    env.fakes.crash("after", "ticketctl", "sites resolve", first=True)
+    killed(env.child(KEY))
+    assert env.row() is None and env.calls("ticket-queue", "claim") == []
+    env.fakes.reset_rules()
+    env.prime()
+    env.fakes.respond("ticketctl", "sites resolve", payload=answer)
+    assert env.child(KEY).returncode == 0
+
+
+@pytest.mark.parametrize("hook_name", ["pre-enqueue", "pre-transition"])
+def test_a_crash_in_a_step_7_hook_leaves_no_item_and_the_next_start_goes_through(
+    env: StartEnv, hook_name: str
+) -> None:
+    """The hook kills its parent (this process) with nothing stored yet."""
+    env.prime()
+    env.extra_args += ["--hook", f"{hook_name}=kill -9 $PPID"]
+    killed(env.child(f"main:{KEY}"))
+    assert env.row() is None and env.pending() == []
+    assert [c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv] == []
+    env.extra_args.clear()
+    env.fakes.reset_rules()
+    env.prime(claim_renewed=True)
+    proc = env.child(f"main:{KEY}")
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_crash_while_a_pending_start_is_announced_keeps_the_record_and_the_row(
+    env: StartEnv,
+) -> None:
+    """The pending record committed; the post-pending delivery kills the process."""
+    env.prime()
+    env.extra_args += ["--hook", "pre-enqueue=exit 13", "--hook", "post-pending=kill -9 $PPID"]
+    proc = env.child(f"main:{KEY}")
+    assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stderr[-500:])
+    row = env.row()
+    assert row is not None and row["phase"] == "pending" and row["cleanup_claim"] == "held"
+    assert [p["status"] for p in env.pending()] == ["open"]
+    rows = env.store.conn.execute("SELECT hook, status, attempts FROM outbox").fetchall()
+    assert rows == [("post-pending", "pending", 1)]  # counted before the run, retried later
+    assert released(env) == []
+
+
 # --- crashes after the record: the item stays applying with everything a restore needs ----------
 
-AFTER_RECORD = [
-    ("before", "ticketctl", "transition", {"argv_has": ("--yes",)}, "planned"),
-    ("after", "ticketctl", "transition", {"argv_has": ("--yes",)}, "planned"),
-    ("after", "ticketctl", "sprint add", {"argv_has": ("--yes",)}, "applied"),
-    ("before", "jobsctl", "add", {"nth": 2}, "applied"),
-    ("after", "jobsctl", "add", {"nth": 2}, "applied"),
+PLANNED = {"assign": "planned", "transition": "planned", "sprint_add": "planned"}
+APPLIED = {"assign": "applied", "transition": "applied", "sprint_add": "applied"}
+# the step statuses the crash leaves: a status is stored after the answer, so a kill between the
+# answer and the store leaves the step planned
+AFTER_RECORD: list[tuple[str, str, str, dict[str, Any], dict[str, str]]] = [
+    ("before", "ticketctl", "transition", {"argv_has": ("--yes",)}, PLANNED),
+    ("after", "ticketctl", "transition", {"argv_has": ("--yes",)}, PLANNED),
+    (
+        "before",
+        "ticketctl",
+        "sprint add",
+        {"argv_has": ("--yes",)},
+        {**APPLIED, "sprint_add": "planned"},
+    ),
+    (
+        "after",
+        "ticketctl",
+        "sprint add",
+        {"argv_has": ("--yes",)},
+        {**APPLIED, "sprint_add": "planned"},
+    ),
+    ("before", "jobsctl", "add", {"nth": 2}, APPLIED),
+    ("after", "jobsctl", "add", {"nth": 2}, APPLIED),
 ]
 
 
 @pytest.mark.parametrize(
-    ("when", "tool", "command", "extra", "step_status"),
+    ("when", "tool", "command", "extra", "expected"),
     AFTER_RECORD,
     ids=[
         f"{w}-{t}-{c.replace(' ', '_')}-{x.get('nth', 'write')}" for w, t, c, x, _ in AFTER_RECORD
@@ -99,7 +182,7 @@ def test_a_crash_after_the_record_leaves_an_applying_item_the_repair_can_restore
     tool: str,
     command: str,
     extra: dict[str, Any],
-    step_status: str,
+    expected: dict[str, str],
 ) -> None:
     env = make_env(monkeypatch, fakes, tmp_path, started=SPRINT_STARTED)
     env.prime(sprint=True)
@@ -113,10 +196,7 @@ def test_a_crash_after_the_record_leaves_an_applying_item_the_repair_can_restore
     assert row["started_status"] == "In Progress" and row["run_token"] and row["settings"]
     assert json.loads(row["plan_sha256"]).keys() == {"transition", "sprint"}
     assert row["job"] is None and released(env) == []
-    statuses = {e["step"]: e["status"] for e in json.loads(row["steps"])}
-    assert statuses["transition"] in ("planned", "applied")
-    if step_status == "planned":
-        assert set(statuses.values()) == {"planned"} or statuses["sprint_add"] == "planned"
+    assert {e["step"]: e["status"] for e in json.loads(row["steps"])} == expected
     # the next start refuses by phase (the lease of the dead process is taken over, not busy)
     proc = env.child(f"main:{KEY}")
     assert proc.returncode == 20, proc.stderr
@@ -138,16 +218,117 @@ def test_a_crash_after_the_record_leaves_an_applying_item_the_repair_can_restore
     assert again is not None and again["phase"] == "starting" and again["run_token"] != old_token
 
 
-def test_a_crash_inside_the_final_transaction_leaves_applying_not_starting(
-    env: StartEnv,
+def test_a_fault_inside_the_final_transaction_leaves_applying_not_starting(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The job exists but the item says applying: the store never shows ``starting`` without a
-    job id (D-30)."""
+    job id (D-30), and the transaction leaves no event and no outbox row behind."""
+    from ticket_work import outbox
+    from ticket_work.statedir import StateError
+
+    env.prime()
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise StateError("state_io", "the outbox cannot be written")
+
+    monkeypatch.setattr(outbox, "enqueue", broken)
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 1 and out["error"]["reason"] == "state_io"
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["job"] is None
+    assert env.store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    assert env.store.conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+
+
+def test_a_crash_after_the_job_is_added_leaves_applying_with_no_job_id(env: StartEnv) -> None:
     env.prime()
     env.fakes.crash("after", "jobsctl", "add", nth=2, first=True)
     killed(env.child(f"main:{KEY}"))
     row = env.row()
     assert row is not None and row["phase"] == "applying" and row["job"] is None
+
+
+def test_a_crash_after_an_unknown_first_answer_leaves_the_step_unknown(env: StartEnv) -> None:
+    from tests.test_start_apply import unknown_outcome
+
+    env.prime()
+    unknown_outcome(env.fakes, "transition", nth=1)
+    env.fakes.crash("before", "ticketctl", "transition", nth=2, argv_has=("--yes",), first=True)
+    killed(env.child(f"main:{KEY}"))
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert {e["step"]: e["status"] for e in json.loads(row["steps"])} == {
+        "assign": "unknown",
+        "transition": "unknown",
+    }
+    assert row["started_status"] == "In Progress" and released(env) == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "command", "extra"),
+    [
+        ("ticketctl", "get", {"nth": 2}),  # the read of the re-plan
+        ("ticketctl", "sprint add", {"argv_has": ("--dry-run",), "nth": 2}),  # its plan
+    ],
+)
+def test_a_crash_in_the_replan_of_a_later_write_leaves_the_transition_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    tool: str,
+    command: str,
+    extra: dict[str, Any],
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path, started=SPRINT_STARTED)
+    env.prime(sprint=True)
+    fakes.fail_error(
+        "ticketctl",
+        20,
+        "stale_ticket",
+        "moved",
+        "sprint add",
+        argv_has=("--yes",),
+        nth=1,
+        first=True,
+        reason="stale_ticket",
+    )
+    fakes.crash("after", tool, command, first=True, **extra)
+    killed(env.child(f"main:{KEY}"))
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert {e["step"]: e["status"] for e in json.loads(row["steps"])} == {
+        **APPLIED,
+        "sprint_add": "planned",
+    }
+    assert row["started_status"] == "In Progress"
+
+
+@pytest.mark.parametrize("phase", ["failed", "stopped"])
+def test_a_crash_in_the_restart_of_an_item_leaves_a_new_applying_run(
+    env: StartEnv, phase: str
+) -> None:
+    add_item(
+        env.store,
+        WORK_ID,
+        phase=phase,
+        cleanup_claim="released",
+        restore_state="done" if phase == "failed" else "none",
+        run_token="oldtoken",
+    )
+    env.prime()
+    env.fakes.crash("before", "ticketctl", "transition", argv_has=("--yes",), first=True)
+    killed(env.child(f"main:{KEY}"))
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert row["run_token"] not in (None, "oldtoken") and row["restore_state"] == "none"
+    assert {e["step"]: e["status"] for e in json.loads(row["steps"])} == {
+        "assign": "planned",
+        "transition": "planned",
+    }
+    env.fakes.reset_rules()
+    env.prime()
+    proc = env.child(f"main:{KEY}")
+    assert proc.returncode == 20  # still applying: the repair step owns it
 
 
 # --- signals ------------------------------------------------------------------------------------

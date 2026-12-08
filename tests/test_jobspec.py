@@ -120,3 +120,23 @@ def test_the_executable_is_the_real_path_or_the_module(tmp_path: Path) -> None:
     link.symlink_to(target)
     assert jobspec.executable_argv(str(link)) == [str(target.resolve())]
     assert jobspec.executable_argv("/x/__main__.py")[1:] == ["-m", "ticket_work"]
+
+
+@pytest.mark.parametrize(
+    "labels", [None, [], ["ticket=DEMO-2"], ["owner=someone-else"], "owner=ticket-work", {"a": 1}]
+)
+def test_a_job_without_our_owner_label_is_not_ours(labels: Any) -> None:
+    assert jobspec.ours({"labels": labels}) is False
+    assert jobspec.ours({}) is False
+
+
+def test_a_job_with_our_owner_label_is_ours() -> None:
+    assert jobspec.ours({"labels": ["ticket=DEMO-2", "owner=ticket-work"]}) is True
+
+
+def test_an_empty_state_or_config_variable_is_not_passed(tmp_path: Path) -> None:
+    args = spec(tmp_path, environ={"XDG_STATE_HOME": "", "XDG_CONFIG_HOME": ""}).add_args()
+    assert "--env" not in args
+    only_state = spec(tmp_path, environ={"XDG_STATE_HOME": "/s", "XDG_CONFIG_HOME": ""}).add_args()
+    assert "XDG_STATE_HOME=/s" in only_state
+    assert not any(a.startswith("XDG_CONFIG_HOME") for a in only_state)

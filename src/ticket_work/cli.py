@@ -508,25 +508,27 @@ def _start(args: argparse.Namespace) -> int:
 def _run_start(
     services: start.Services, request: start.StartRequest, args: argparse.Namespace
 ) -> int:
-    try:
-        with _stop_children_on_signal():
+    # the handler stays active until the outbox is delivered: the hook groups of the delivery
+    # run in their own sessions and are stopped only by the unwinding of this stack
+    with _stop_children_on_signal():
+        try:
             output = start.Start(services, request).run()
-    except start.Failure as exc:
-        code = _print_failure(exc, as_json=args.json)
-        _after_print(exc.after_print)
-        return code
-    except readside.CommandError as exc:
-        return _print_failure(exc, as_json=args.json)
-    except ConfigError as exc:
-        return _fail(
-            EXIT_USAGE,
-            "invalid_argument",
-            str(exc),
-            reason="invalid_config",
-            details=exc.details(),
-            as_json=args.json,
-        )
-    return _print_start(output, args)
+        except start.Failure as exc:
+            code = _print_failure(exc, as_json=args.json)
+            _after_print(exc.after_print)
+            return code
+        except readside.CommandError as exc:
+            return _print_failure(exc, as_json=args.json)
+        except ConfigError as exc:
+            return _fail(
+                EXIT_USAGE,
+                "invalid_argument",
+                str(exc),
+                reason="invalid_config",
+                details=exc.details(),
+                as_json=args.json,
+            )
+        return _print_start(output, args)
 
 
 def _after_print(action: Callable[[], None]) -> None:

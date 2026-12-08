@@ -97,6 +97,12 @@ def test_the_audit_and_outbox_records_of_a_clean_start(
         ("enqueue", "attempted"),
         ("enqueue", "ok"),
     ]
+    assert [r["changed"] for r in env.audit() if r["action"] in ("transition", "enqueue")] == [
+        None,
+        True,
+        None,
+        True,
+    ]
     transition = [r for r in env.audit() if r["action"] == "transition"][0]
     assert transition["inputs"]["plan_sha256"] == "a" * 64
     assert transition["inputs"]["rule"] == "started" and transition["target"] == WORK_ID

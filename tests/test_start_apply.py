@@ -20,11 +20,13 @@ from tests.startfix import (
     StartEnv,
     add_answer,
     golden,
+    install_outbox_spy,
     job_for,
     make_env,
     normalized,
     plan_doc,
     result_doc,
+    ticket_doc,
 )
 from tests.storefix import add_item
 from ticket_work import start as start_module
@@ -38,6 +40,15 @@ from ticket_work.startseams import (
 
 SPRINT_STARTED = "{to: In Progress, from: [To Do], assign: me, sprint: 7, confirm: auto}"
 ASK_STARTED = "{to: In Progress, from: [To Do], assign: me, confirm: ask}"
+
+
+ENQUEUED: list[tuple[str, dict[str, Any]]] = []
+
+
+@pytest.fixture(autouse=True)
+def spy_outbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    ENQUEUED.clear()
+    install_outbox_spy(monkeypatch, ENQUEUED)
 
 
 @pytest.fixture
@@ -461,8 +472,6 @@ def test_an_auto_start_releases_a_permanent_refusal_with_failed(env: StartEnv) -
 
 
 def ticket_stranger() -> dict[str, Any]:
-    from tests.startfix import ticket_doc
-
     return ticket_doc(reporter={"account_id": "acct-evil", "display_name": "M"})
 
 
@@ -508,8 +517,9 @@ def nothing_landed(env: StartEnv) -> None:
     assert row is not None
     assert row["phase"] == "failed" and row["restore_state"] == "done"
     assert row["cleanup_claim"] == "released" and json.loads(row["steps"]) == []
-    assert len(released(env)) == 1
-    assert [h for h, _ in env.outbox() if h == "post-start-failed"] in ([], ["post-start-failed"])
+    assert len(released(env)) == 1 and "--failed" not in released(env)[0]  # a human: plain
+    failed = [payload for hook_name, payload in ENQUEUED if hook_name == "post-start-failed"]
+    assert len(failed) == 1 and failed[0]["restore_state"] == "done"
     assert env.calls("jobsctl", "add")[-1].argv.count("--dry-run") == 1  # only the pre-check
 
 
@@ -556,8 +566,9 @@ def test_a_stale_ticket_without_a_terminal_leaves_nothing_landed(
     golden("stale_ticket", out)
     assert code == 20 and error_of(out)["reason"] == "stale_ticket"
     nothing_landed(env)
-    events = [r["result"] for r in env.audit() if r["action"] == "transition"]
-    assert events == ["attempted", "failed"]
+    records = [r for r in env.audit() if r["action"] == "transition"]
+    assert [r["result"] for r in records] == ["attempted", "failed"]
+    assert records[1]["changed"] is False and records[1]["reason"] == "stale_ticket"
 
 
 def test_a_nothing_landed_item_is_restartable_at_once(
@@ -762,12 +773,15 @@ def test_an_unknown_outcome_is_rerun_once_with_the_same_plan(
     assert code == 0, out
     writes = [c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv]
     assert len(writes) == 2 and writes[0].argv == writes[1].argv
-    assert [a["status"] for a in out["applied"]] == ["unchanged", "unchanged"]
+    # the retry answered unchanged: the first request is what landed, so the write is ours
+    assert [a["status"] for a in out["applied"]] == ["applied", "applied"]
     row = env.row()
-    assert row is not None and row["started_status"] is None and row["last_written_status"] is None
-    assert json.loads(row["intent"]) == {"assign": False, "sprint_id": None}
-    results = [r["result"] for r in env.audit() if r["action"] == "transition"]
-    assert results == ["attempted", "unknown", "attempted", "ok"]
+    assert row is not None and row["started_status"] == "In Progress"
+    assert row["last_written_status"] == "In Progress"
+    assert json.loads(row["intent"]) == {"assign": True, "sprint_id": None}
+    records = [r for r in env.audit() if r["action"] == "transition"]
+    assert [r["result"] for r in records] == ["attempted", "unknown", "attempted", "ok"]
+    assert [r["changed"] for r in records] == [None, None, None, False]
 
 
 def test_an_unknown_outcome_twice_runs_the_restore_flow_and_exits_12(
@@ -824,8 +838,15 @@ def test_a_partial_write_runs_the_restore_flow(
     assert code == 12 and restorer.requests[0].cause == "partial"
     assert restorer.requests[0].release.value == "failed"
     assert error_of(out)["details"]["restore"] == "failed"
-    audit = [r["result"] for r in env.audit() if r["action"] == "transition"]
-    assert audit == ["attempted", "partial"]
+    records = [r for r in env.audit() if r["action"] == "transition"]
+    assert [r["result"] for r in records] == ["attempted", "partial"]
+    assert records[1]["changed"] is True
+    row = env.row()
+    assert row is not None
+    assert {e["step"]: e["status"] for e in json.loads(row["steps"])} == {
+        "assign": "failed",
+        "transition": "failed",
+    }
 
 
 # --- apply outcomes: a later write (sprint add) -------------------------------------------------
@@ -864,6 +885,7 @@ def test_a_failed_sprint_write_is_a_warning_and_the_start_goes_on(
     assert [a["reason"] for a in attention] == ["sprint_failed"]
     assert out["job"]["id"] == "jb-aaaaaa22"
     assert attention[0]["detail"]["code"] == detail
+    assert [e["status"] for e in json.loads(row["steps"])] == ["applied", "applied", "failed"]
 
 
 def test_an_escalated_sprint_write_is_sprint_failed_with_detail_escalated(
@@ -895,6 +917,14 @@ def test_a_stale_sprint_write_is_planned_again_once(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = sprint_env(monkeypatch, fakes, tmp_path)
+    # the transition landed: the live ticket is in the started status from the second read on
+    fakes.respond(
+        "ticketctl",
+        "get",
+        payload=ticket_doc(status="In Progress", assignee="acct-0001"),
+        nth=2,
+        first=True,
+    )
     fakes.fail_error(
         "ticketctl",
         20,
@@ -914,19 +944,10 @@ def test_a_stale_sprint_write_is_planned_again_once(
         nth=2,
         first=True,
     )
-    # the transition of the second plan is unchanged (it already landed)
-    fakes.respond(
-        "ticketctl",
-        "transition",
-        payload=plan_doc("transition", [], "f" * 64),
-        argv_has=("--dry-run",),
-        nth=2,
-        first=True,
-    )
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 0 and out["warnings"] == []
     sprint_writes = [c for c in env.calls("ticketctl", "sprint", "add") if "--yes" in c.argv]
-    assert [f"--expect-plan={'e' * 64}" in sprint_writes[1].argv] == [True]
+    assert [f"--expect-plan={'e' * 64}" in w.argv for w in sprint_writes] == [False, True]
     assert len([c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv]) == 1
     row = env.row()
     assert row is not None and row["started_status"] == "In Progress"
@@ -945,6 +966,9 @@ def test_an_unknown_sprint_write_is_rerun_then_a_sprint_failure(
     assert code == 0 and out["warnings"][0]["code"] == "sprint_failed"
     assert [a["status"] for a in out["applied"]][-1] == "unknown"
     assert len([c for c in env.calls("ticketctl", "sprint", "add") if "--yes" in c.argv]) == 2
+    row = env.row()
+    assert row is not None
+    assert [e["status"] for e in json.loads(row["steps"])] == ["applied", "applied", "unknown"]
 
 
 # --- the enqueue (step 11) and the job pre-check (step 5) ---------------------------------------

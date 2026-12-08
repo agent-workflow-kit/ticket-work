@@ -364,3 +364,21 @@ def golden(name: str, out: dict[str, Any]) -> None:
     from tests.helpers import assert_golden
 
     assert_golden(f"start/{name}.json", normalized(out))
+
+
+def install_outbox_spy(
+    monkeypatch: pytest.MonkeyPatch, sink: list[tuple[str, dict[str, Any]]] | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    """Record every ``(hook, payload)`` the start order enqueues in this process (delivered rows
+    are deleted, so the table cannot say how many were written)."""
+    from ticket_work import outbox
+
+    seen: list[tuple[str, dict[str, Any]]] = [] if sink is None else sink
+    real = outbox.enqueue
+
+    def spy(conn: Any, hook: str, payload: Any, **kwargs: Any) -> Any:
+        seen.append((hook, json.loads(json.dumps(payload))))
+        return real(conn, hook, payload, **kwargs)
+
+    monkeypatch.setattr(outbox, "enqueue", spy)
+    return seen
