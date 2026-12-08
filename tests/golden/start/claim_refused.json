@@ -1,0 +1,31 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "lower_error": {
+        "code": "refused",
+        "details": {
+          "key": "DEMO-2"
+        },
+        "message": "AB-1 cannot be claimed",
+        "reason": "claimed"
+      },
+      "lower_exit": 20
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": "refused",
+    "lower_error": {
+      "code": "refused",
+      "details": {
+        "key": "DEMO-2"
+      },
+      "message": "AB-1 cannot be claimed",
+      "reason": "claimed"
+    },
+    "message": "ticket-queue refused",
+    "reason": "claimed",
+    "tool": "ticket-queue"
+  }
+}

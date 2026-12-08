@@ -1,0 +1,29 @@
+{
+  "error": {
+    "code": "lower_failed",
+    "decision_ids": [],
+    "details": {
+      "lower_exit": 12,
+      "restore": "done"
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": "outcome_unknown",
+    "lower_error": {
+      "code": "outcome_unknown",
+      "details": {
+        "attempt_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "key": null,
+      "message": "the connection dropped",
+      "outcome_unknown": true,
+      "reason": null,
+      "retry_after_s": null,
+      "retryable": true,
+      "site": null
+    },
+    "message": "ticketctl failed (exit 12)",
+    "reason": null,
+    "tool": "ticketctl"
+  }
+}

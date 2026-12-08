@@ -1,0 +1,52 @@
+{
+  "applied": [],
+  "claim": {
+    "board": "zeta",
+    "claimed_at": "2026-12-01T09:00:00Z",
+    "consecutive_failures": 0,
+    "expires_at": "2026-12-04T09:00:00Z",
+    "expires_in_s": 259200,
+    "holder": "agent-1",
+    "key": "AB-1",
+    "labels": [
+      "run=7"
+    ],
+    "ref": "main:AB-1",
+    "renewed_at": "2026-12-01T09:00:00Z",
+    "requested_keys": [],
+    "site": "main",
+    "ticket_state": "ok",
+    "ttl_s": 259200
+  },
+  "dry_run": true,
+  "job": null,
+  "pending": null,
+  "plans": {
+    "sprint": null,
+    "transition": {
+      "action": "transition",
+      "changes": [
+        {
+          "from": {
+            "category": "new",
+            "name": "To Do"
+          },
+          "name": "status",
+          "to": {
+            "category": "indeterminate",
+            "name": "In Progress"
+          }
+        }
+      ],
+      "current_status": "To Do",
+      "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "steps": [
+        "assign",
+        "transition"
+      ],
+      "target_status": "In Progress"
+    }
+  },
+  "warnings": [],
+  "work": null
+}

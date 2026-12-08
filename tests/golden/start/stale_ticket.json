@@ -1,0 +1,37 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "lower_error": {
+        "code": "stale_ticket",
+        "details": {},
+        "key": null,
+        "message": "injected",
+        "outcome_unknown": false,
+        "reason": "stale_ticket",
+        "retry_after_s": null,
+        "retryable": false,
+        "site": null
+      },
+      "lower_exit": 20
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": "stale_ticket",
+    "lower_error": {
+      "code": "stale_ticket",
+      "details": {},
+      "key": null,
+      "message": "injected",
+      "outcome_unknown": false,
+      "reason": "stale_ticket",
+      "retry_after_s": null,
+      "retryable": false,
+      "site": null
+    },
+    "message": "ticketctl refused",
+    "reason": "stale_ticket",
+    "tool": "ticketctl"
+  }
+}

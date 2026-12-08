@@ -302,8 +302,8 @@ def _labels(row: sqlite3.Row) -> list[str]:
     work_id: str = row["id"]
     key = work_id[len(row["site"]) + 1 :] if work_id.startswith(f"{row['site']}:") else row["key"]
     labels = [f"ticket={key}", "owner=ticket-work"]
-    # todo(#24): start must always set board and repo; the schema (work_labels, minItems 4, and
-    # the required repo/board strings) has no form for a NULL, so such a row is not schema-valid.
+    # ``start`` always sets board and repo; the schema (work_labels, minItems 4, and the required
+    # repo/board strings) has no form for a NULL, so a row without them is not schema-valid.
     labels += [f"{name}={row[name]}" for name in ("repo", "board") if row[name] is not None]
     return labels
 

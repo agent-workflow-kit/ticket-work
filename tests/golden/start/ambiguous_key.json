@@ -1,0 +1,19 @@
+{
+  "error": {
+    "code": "ambiguous_key",
+    "decision_ids": [],
+    "details": {
+      "candidates": [
+        "main:DEMO-2",
+        "other:DEMO-2"
+      ]
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "the key matches several work items; name the site (site:KEY)",
+    "reason": null,
+    "tool": null
+  }
+}

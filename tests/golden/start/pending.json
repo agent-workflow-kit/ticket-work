@@ -1,0 +1,149 @@
+{
+  "applied": [],
+  "claim": {
+    "board": "zeta",
+    "claimed_at": "2026-12-07T12:00:00Z",
+    "consecutive_failures": 0,
+    "expires_at": "2026-12-07T16:00:00Z",
+    "expires_in_s": 14400,
+    "holder": "ticket-work:t:STOREID",
+    "key": "DEMO-2",
+    "labels": [
+      "run=7"
+    ],
+    "ref": "main:DEMO-2",
+    "renewed_at": "2026-12-07T12:00:00Z",
+    "requested_keys": [],
+    "site": "main",
+    "ticket_state": "ok",
+    "ttl_s": 14400
+  },
+  "dry_run": false,
+  "job": null,
+  "pending": {
+    "action": "start",
+    "actor": "human:t",
+    "created": "2026-12-07T12:00:00Z",
+    "details": {
+      "changes": [
+        {
+          "field": "status",
+          "from": "To Do",
+          "step": "transition",
+          "to": "In Progress"
+        }
+      ],
+      "intent": {
+        "assign": true,
+        "sprint_id": null
+      },
+      "overrides": {},
+      "plans": {
+        "transition": {
+          "action": "transition",
+          "current_status": "To Do",
+          "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "steps": [
+            "assign",
+            "transition"
+          ],
+          "target_status": "In Progress"
+        }
+      },
+      "previous": {
+        "sprint_ids": [],
+        "status": "To Do"
+      },
+      "unattended": false
+    },
+    "escalated_by": "pre-enqueue",
+    "event": "started",
+    "expires": "2026-12-08T12:00:00Z",
+    "id": "pd-XXXXXXXX",
+    "launch_sha256": "34e2e69167fd71901e1f6eb28645d1241350c77c390220c7036b83752f5c5f2d",
+    "plan_sha256": {
+      "transition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "rule": "started",
+    "status": "open",
+    "summary": "Start DEMO-2 in host.example/org/repo (board main, mode interactive)",
+    "target": "main:DEMO-2",
+    "tool": "ticket-work"
+  },
+  "plans": {
+    "sprint": null,
+    "transition": {
+      "action": "transition",
+      "changes": [
+        {
+          "from": {
+            "category": "new",
+            "name": "To Do"
+          },
+          "name": "status",
+          "to": {
+            "category": "indeterminate",
+            "name": "In Progress"
+          }
+        }
+      ],
+      "current_status": "To Do",
+      "plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "steps": [
+        "assign",
+        "transition"
+      ],
+      "target_status": "In Progress"
+    }
+  },
+  "warnings": [],
+  "work": {
+    "agent": null,
+    "attention": [],
+    "base": "main",
+    "board": "main",
+    "branch": "feat/DEMO-2-fix-the-login-page",
+    "claim": {
+      "expires_at": "2026-12-07T16:00:00Z",
+      "renewed_at": "2026-12-07T12:00:00Z",
+      "state": "ok"
+    },
+    "cleanup": {
+      "claim": "held",
+      "teardown": "not_needed"
+    },
+    "created": "2026-12-07T12:00:00Z",
+    "holder": "ticket-work:t:STOREID",
+    "id": "main:DEMO-2",
+    "job": null,
+    "key": "DEMO-2",
+    "labels": [
+      "ticket=DEMO-2",
+      "owner=ticket-work",
+      "repo=host.example/org/repo",
+      "board=main"
+    ],
+    "last_artifact": null,
+    "last_report": null,
+    "links": [],
+    "merge_wait": null,
+    "needs_attention": false,
+    "pending": [
+      "pd-XXXXXXXX"
+    ],
+    "phase": "pending",
+    "previous": {
+      "sprint_ids": [],
+      "status": "To Do"
+    },
+    "rejected_claims": [],
+    "repo": "host.example/org/repo",
+    "requested_keys": [],
+    "restore_state": "none",
+    "site": "main",
+    "started_status": null,
+    "steps": [],
+    "title": "Fix the login page",
+    "updated": "2026-12-07T12:00:00Z"
+  }
+}

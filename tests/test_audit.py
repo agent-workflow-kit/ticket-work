@@ -38,6 +38,7 @@ ACTIONS = (
     "claim",
     "claim_renew",
     "claim_release",
+    "enqueue",
 )
 
 

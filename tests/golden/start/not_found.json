@@ -1,0 +1,26 @@
+{
+  "error": {
+    "code": "not_found",
+    "decision_ids": [],
+    "details": {
+      "lower_exit": 10
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": "not_found",
+    "lower_error": {
+      "code": "not_found",
+      "details": {},
+      "key": null,
+      "message": "no such ticket",
+      "outcome_unknown": false,
+      "reason": null,
+      "retry_after_s": null,
+      "retryable": false,
+      "site": null
+    },
+    "message": "ticketctl found nothing for the named subject",
+    "reason": null,
+    "tool": "ticketctl"
+  }
+}

@@ -43,7 +43,8 @@
         "pending_expire",
         "claim",
         "claim_renew",
-        "claim_release"
+        "claim_release",
+        "enqueue"
       ]
     },
     "inputs": {

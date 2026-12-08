@@ -1,0 +1,16 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "reporter": "acct-evil"
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "the reporter of the ticket is not trusted for an unattended start",
+    "reason": "untrusted_reporter",
+    "tool": null
+  }
+}

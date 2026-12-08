@@ -144,7 +144,8 @@ def test_start_board_without_queue_board_is_invalid_combination(
 
 def test_start_board_with_queue_board_passes(good: str, capsys: pytest.CaptureFixture[str]) -> None:
     code, envelope = run(capsys, "--config", good, "start", "--board", "with-queue")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    # the context checks pass; the start then needs ticket-queue, which the empty PATH lacks
+    assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
 
 
 def test_unknown_board_is_refused_for_start_and_list(
@@ -241,9 +242,11 @@ def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command in (["sync"], ["start", "--auto"], ["start", "K-1"], ["pending"]):
+    for command in (["sync"], ["start", "--auto"], ["pending"]):
         code, envelope = run(capsys, "--config", good, *command)
         assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, "start", "K-1")  # runs: no ticketctl on PATH
+    assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
     assert run(capsys, "--config", good, "list")[0] == 0
 
 

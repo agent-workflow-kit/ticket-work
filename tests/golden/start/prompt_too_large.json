@@ -1,0 +1,20 @@
+{
+  "error": {
+    "code": "refused",
+    "decision_ids": [],
+    "details": {
+      "current_status": "To Do",
+      "rules": [
+        "prompt_too_large"
+      ],
+      "unknown": []
+    },
+    "hook": null,
+    "hook_stderr": null,
+    "lower_code": null,
+    "lower_error": null,
+    "message": "the ticket fails the preconditions of its board",
+    "reason": "precondition_failed",
+    "tool": null
+  }
+}

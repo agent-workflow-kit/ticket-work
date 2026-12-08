@@ -125,7 +125,11 @@ Package `ticket_work` (`src/ticket_work/`). One gateway module for every subproc
 | `statusmap.py` | rule loading and event evaluation |
 | `events.py` | deriving events from stored facts and new facts |
 | `linking.py` | key matching, tiers, verification through forgectl |
-| `start.py` | the start order |
+| `start.py` | the start order (steps 0 to 12 for one candidate; the seams to later issues are in `startseams.py`) |
+| `startseams.py` | the confirmation policy (#25), restore (#27) and foreground runner (#29) seams of the start order, with their defaults |
+| `workstore.py` | writers of work item, pending and event rows (inside a store transaction) |
+| `jobspec.py` | the `jobsctl add` flags of a start and the comparison with an existing job |
+| `ticketops.py` | pure helpers for the ticketctl side of a start: the `get` document, plans, previous and intent |
 | `job.py` | the job command and the stored settings snapshot |
 | `adopt.py` | agent adoption by verified labels (three results: adopted, none, unknown) |
 | `attention.py` | the attention set, its set and clear rules |

@@ -55,6 +55,8 @@ _MESSAGE_LIMIT = 512
 _STDERR_LIMIT = 2048
 # How often the wait of a running child looks at its output sizes.
 _POLL_SECONDS = 0.02
+_FIRST_POLL_SECONDS = 0.001  # a call waits this long first, then doubles up to _POLL_SECONDS
+_LOST_STATUS = 255  # the exit code recorded when a reap lost the real status
 _REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _LOWER_CODE_LIMIT = 64
 _LOWER_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -513,13 +515,33 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+def _reap(proc: subprocess.Popen[bytes], flags: int) -> bool:
+    """Reap the leader ``proc`` with ``os.waitpid(flags)`` and record its exit code; whether it is
+    reaped. This is ``Popen.wait`` without ``Popen._waitpid_lock``: a SIGTERM/SIGHUP handler that
+    raises can interrupt ``Popen.wait(timeout)`` or ``Popen.poll`` between taking that lock and
+    the ``try`` that releases it, and the lock then stays held for good, so the ``proc.wait()`` of
+    the cleanup would block forever (a hung unwind, found on CPython 3.13)."""
+    if proc.returncode is not None:
+        return True
+    try:
+        pid, status = os.waitpid(proc.pid, flags)
+    except ChildProcessError:  # reaped already (by an interrupted earlier call)
+        if proc.returncode is None:
+            proc.returncode = _LOST_STATUS  # the real status is gone: never report a success
+        return True
+    if pid == 0:
+        return False
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    return True
+
+
 def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
-    """Whether the hook leader ``proc`` has exited. Where ``waitid`` exists (Linux) the child is
-    not reaped, so its pid and group id stay reserved until ``wait``. Elsewhere (macOS has no
-    ``waitid``) this polls and reaps; a group signal after that could in theory reach a reused
-    group id, which needs the whole pid space to wrap within the call."""
+    """Whether the leader ``proc`` has exited. Where ``waitid`` exists (Linux) the child is not
+    reaped, so its pid and group id stay reserved until ``_reap``. Elsewhere (macOS has no
+    ``waitid``) this reaps; a group signal after that could in theory reach a reused group id,
+    which needs the whole pid space to wrap within the call."""
     if not hasattr(os, "waitid"):
-        return proc.poll() is not None
+        return _reap(proc, os.WNOHANG)
     try:
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
@@ -541,13 +563,18 @@ def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polit
             while time.monotonic() < deadline and not _leader_exited(proc):
                 time.sleep(_POLL_SECONDS)
     finally:
+        pending: BaseException | None = None
         for _ in range(10):
             try:
                 _signal_group(pgid, signal.SIGKILL)
-                proc.wait()
+                _reap(proc, 0)
                 break
-            except BaseException:  # a second interrupt: try again, the first one re-raises
+            except BaseException as interrupt:  # an interrupt: finish the reap, then re-raise it
+                if pending is None:
+                    pending = interrupt
                 continue
+        if pending is not None:
+            raise pending
 
 
 def _over_cap(outputs: Sequence[IO[bytes]], cap: int) -> bool:
@@ -719,8 +746,8 @@ class Gateway:
                     start_new_session=True,
                 )
                 pgid = proc.pid
-                # todo(#24): install a SIGTERM/SIGHUP handler that stops the running hook groups
-                # (see on_group), so a killed tool does not leave a hook group behind.
+                # A SIGTERM/SIGHUP handler (cli._stop_children_on_signal) unwinds the stack with
+                # SystemExit, so the handler below stops this group; a SIGKILL cannot be handled.
                 if on_group is not None:
                     on_group(pgid)
                 state = _wait_group(proc, timeout, (out, err), output_cap)
@@ -872,8 +899,9 @@ class Gateway:
                 inp.flush()
                 inp.seek(0)
                 stdin_arg = inp
-            # todo(#24): install a SIGTERM/SIGHUP handler that stops the sibling process groups
-            # (start_new_session below puts them out of reach of a signal sent to ticket-work).
+            # start_new_session puts the child out of reach of a signal sent to ticket-work; the
+            # SIGTERM/SIGHUP handler of the start command (cli._stop_children_on_signal) unwinds
+            # with SystemExit, so the handler below stops the group.
             proc = subprocess.Popen(
                 list(argv),
                 stdin=stdin_arg,
@@ -902,19 +930,21 @@ def _wait_capped(
 ) -> int:
     """Wait for ``proc``, failing early when an output file is over the cap or time runs out."""
     deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
-        step = _POLL_SECONDS
+    poll = _FIRST_POLL_SECONDS
+    while not _leader_exited(proc):
+        step = poll
+        poll = min(poll * 2, _POLL_SECONDS)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, timeout or 0.0)
             step = min(step, remaining)
-        try:
-            return proc.wait(timeout=step)
-        except subprocess.TimeoutExpired:
-            pass
+        time.sleep(step)
         if any(os.fstat(handle.fileno()).st_size > MAX_OUTPUT_BYTES for handle in outputs):
             raise _TooMuchOutput
+    _reap(proc, 0)  # not Popen.wait: see _reap
+    assert proc.returncode is not None
+    return proc.returncode
 
 
 def _reject_constant(name: str) -> Any:
