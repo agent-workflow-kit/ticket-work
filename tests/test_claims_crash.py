@@ -92,7 +92,9 @@ def test_crash_after_the_claim_before_anything_is_stored_does_not_leak(
     killed(*run_child(env, tmp_path, f"claims.claim({SITE!r}, 'AB-1')"))
     assert [r["result"] for r in env.audit()] == ["attempted"]  # no outcome: reads as unknown
     listed(env, entry("AB-1", holder=env.holder, renewed_ago=60), nth=1)
-    listed(env, entry("AB-1", holder=env.holder, renewed_ago=60 + 16 * 60), nth=2)
+    old = entry("AB-1", holder=env.holder, renewed_ago=60 + 16 * 60)
+    listed(env, old, nth=2)  # the listing, then the read again under the lease
+    listed(env, old, nth=3)
     run_step(env.store, env.leases, env.claims)
     assert env.calls("release") == []
     env.clock.advance(16 * 60)
@@ -209,7 +211,9 @@ def test_crash_around_the_release_of_a_finished_item_converges(
 
 
 def test_crash_after_a_sweep_release_needs_no_repair(env: Env, tmp_path: Path) -> None:
-    listed(env, entry("ZZ-9", holder=env.holder, renewed_ago=3600), nth=1)
+    old = entry("ZZ-9", holder=env.holder, renewed_ago=3600)
+    listed(env, old, nth=1)  # the listing, then the read again under the lease
+    listed(env, old, nth=2)
     env.fakes.crash("after", "ticket-queue", "release", nth=1)
     killed(*run_child(env, tmp_path, "run_step(store, leases, claims)"))
     listed(env, nth=1)

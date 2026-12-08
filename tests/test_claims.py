@@ -22,6 +22,7 @@ from tests.claimfix import (
     ts,
 )
 from tests.fakes import FakeTools
+from tests.storefix import add_item
 from ticket_work import claims as cl
 from ticket_work.claims import (
     ClaimError,
@@ -33,6 +34,7 @@ from ticket_work.claims import (
     refused_query,
     run_step,
 )
+from ticket_work.gateway import LowerFailure
 from ticket_work.statedir import StateError
 
 
@@ -395,7 +397,10 @@ def test_unknown_next_outcome_with_one_new_claim_adopts_it(env: Env) -> None:
     env.fakes.respond(
         "ticket-queue",
         "claims",
-        payload=listing(entry("OLD-1", holder=env.holder), entry("NEW-2", holder=env.holder)),
+        payload=listing(
+            entry("OLD-1", holder=env.holder),
+            entry("NEW-2", holder=env.holder, claimed_ago=0),
+        ),
     )
     result = env.claims.next_claim(owned={f"{SITE}:OLD-1"})
     assert result.held and result.recovered
@@ -414,7 +419,10 @@ def test_unknown_next_outcome_with_several_new_claims_is_ambiguous(env: Env) -> 
     env.fakes.respond(
         "ticket-queue",
         "claims",
-        payload=listing(entry("A-1", holder=env.holder), entry("B-2", holder=env.holder)),
+        payload=listing(
+            entry("A-1", holder=env.holder, claimed_ago=0),
+            entry("B-2", holder=env.holder, claimed_ago=0),
+        ),
     )
     result = env.claims.next_claim()
     assert result.status == "failed" and len(result.ambiguous) == 2
@@ -935,3 +943,257 @@ def test_from_config_reads_the_claim_settings(env: Env) -> None:
 
     built = cl.Claims.from_config(Cfg(), env.claims.gateway, env.state_dir, env.holder, actor="a")
     assert (built.ttl, built.renew_below, built.orphan_after) == ("3h", 0.25, timedelta(minutes=20))
+
+
+# --- round 1 review fixes ----------------------------------------------------------------------
+
+
+def test_next_claim_never_adopts_the_moved_claim_of_a_held_item(env: Env) -> None:
+    """The listing shows the canonical key; the item is known by the key it was started with."""
+    add_item(env.store, "main:OLD-1", key="NEW-5", requested_keys='["OLD-1"]')
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    _listing(env, entry("NEW-5", holder=env.holder, requested=("OLD-1",), claimed_ago=0))
+    result = env.claims.next_claim(owned=cl.held_work_ids(env.store.conn))
+    assert result.status == "failed" and not result.held and result.ambiguous == ()
+
+
+def test_held_work_ids_covers_every_requested_key(env: Env) -> None:
+    add_item(env.store, "main:OLD-1", key="NEW-5", requested_keys='["OLD-1", "mid-2"]')
+    assert cl.held_work_ids(env.store.conn) == {
+        f"{SITE}:OLD-1",
+        f"{SITE}:NEW-5",
+        f"{SITE}:MID-2",
+    }
+
+
+def test_next_claim_does_not_adopt_an_older_entry_of_the_same_holder(env: Env) -> None:
+    """A lone entry that was claimed before the call began is not this call's claim."""
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    _listing(env, entry("ZZ-1", holder=env.holder, renewed_ago=600))
+    result = env.claims.next_claim()
+    assert (result.status, result.recovered, result.ambiguous) == ("failed", True, ())
+
+
+def test_next_claim_does_not_adopt_an_entry_without_a_claim_time(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    _listing(env, hidden("ZZ-1"))
+    assert env.claims.next_claim().status == "failed"
+
+
+@pytest.mark.parametrize("second", ["renewed", "gone"])
+def test_the_sweep_rereads_the_claim_under_the_lease(env: Env, second: str) -> None:
+    old = entry("ZZ-9", holder=env.holder, renewed_ago=3600)
+    renewed = listing(entry("ZZ-9", holder=env.holder, renewed_ago=10))
+    again = renewed if second == "renewed" else listing()
+    env.fakes.respond("ticket-queue", "claims", payload=listing(old), nth=1)
+    env.fakes.respond("ticket-queue", "claims", payload=again, nth=2)
+    report = run_step(env.store, env.leases, env.claims)
+    assert env.calls("release") == [] and report.released == 0
+
+
+def test_the_sweep_skips_when_the_reread_fails_or_is_incomplete(env: Env) -> None:
+    old = entry("ZZ-9", holder=env.holder, renewed_ago=3600)
+    env.fakes.respond("ticket-queue", "claims", payload=listing(old), nth=1)
+    env.fakes.respond("ticket-queue", "claims", payload=listing(old, complete=False), nth=2)
+    run_step(env.store, env.leases, env.claims)
+    assert env.calls("release") == []
+    env.fakes.respond("ticket-queue", "claims", payload=listing(old), nth=3)
+    env.fakes.fail_exit("ticket-queue", 12, "claims", nth=4)
+    run_step(env.store, env.leases, env.claims)
+    assert env.calls("release") == []
+
+
+_BAD_CLAIM = '{"claim": 5}'
+
+
+def test_a_claim_answer_without_a_usable_claim_is_unknown_and_recovered(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 0, "claim", stdout=_BAD_CLAIM)
+    _listing(env, entry(holder=env.holder))
+    result = env.claims.claim(SITE, "AB-1")
+    assert result.held and result.recovered
+    assert [r["result"] for r in env.audit()] == ["attempted", "unknown"]
+
+
+def test_a_renew_answer_without_a_usable_claim_is_unknown(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 0, "claim", stdout=_BAD_CLAIM)
+    _listing(env)
+    result = env.claims.claim(SITE, "AB-1", renew=True)
+    assert (result.status, result.recovered, result.call.unknown) == ("failed", True, True)
+
+
+def test_a_next_answer_without_a_usable_claim_is_settled_by_the_listing(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 0, "next", stdout='{"ticket": {}}')
+    _listing(env, entry("NEW-2", holder=env.holder, claimed_ago=0))
+    result = env.claims.next_claim()
+    assert result.held and result.recovered
+
+
+def test_a_retake_answer_without_a_usable_claim_is_settled_by_the_listing(env: Env) -> None:
+    wid = env.item()
+    env.fakes.respond("ticket-queue", "claims", payload=listing(), nth=1)
+    env.fakes.fail_exit("ticket-queue", 0, "claim", stdout=_BAD_CLAIM)
+    env.fakes.respond("ticket-queue", "claims", payload=listing(entry(holder=env.holder)), nth=2)
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.errors == [] and report.retaken == [] and report.lost == []
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == []
+
+
+def test_a_corrupt_row_does_not_abort_the_step(env: Env) -> None:
+    bad = env.item("AB-1")
+    good = env.item("AB-2")
+    env.store.conn.execute("UPDATE work_items SET key = 'bad key' WHERE id = ?", (bad,))
+    _listing(env, entry("AB-2", holder=env.holder, remaining=100))
+    env.fakes.respond(
+        "ticket-queue", "claim", payload=claim_answer("AB-2", holder=env.holder, renewed=True)
+    )
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.renewed == [good]
+    assert [(e["work_id"], e["code"]) for e in report.errors] == [(bad, "invalid_claim")]
+
+
+def test_a_finished_item_without_a_readable_updated_time_is_not_released(env: Env) -> None:
+    wid = env.item(phase="stopped")
+    env.store.conn.execute("UPDATE work_items SET updated = 'garbage' WHERE id = ?", (wid,))
+    _listing(env, entry(holder=env.holder))
+    run_step(env.store, env.leases, env.claims)
+    assert env.calls("release") == [] and env.row(wid)["cleanup_claim"] == "held"
+
+
+def test_a_release_answered_unchanged_is_audited_as_not_changed(env: Env) -> None:
+    env.fakes.respond("ticket-queue", "release", sample="release/unchanged")
+    env.claims.release(SITE, "AB-1")
+    assert env.audit()[1]["changed"] is False
+
+
+def test_a_release_that_released_is_audited_as_changed(env: Env) -> None:
+    env.claims.release(SITE, "AB-1")
+    assert env.audit()[1]["changed"] is True
+
+
+def test_the_same_key_on_another_site_is_not_our_item_or_our_claim(env: Env) -> None:
+    wid = env.item("AB-1")
+    _listing(env, entry("AB-1", holder=env.holder, site="other", remaining=100, renewed_ago=10))
+    env.fakes.respond("ticket-queue", "claim", payload=claim_answer(holder=env.holder))
+    report = run_step(env.store, env.leases, env.claims)
+    (call,) = env.calls("claim")
+    assert call.argv[call.argv.index("--site") + 1] == SITE and "--renew" not in call.argv
+    assert report.retaken == [wid] and env.calls("release") == []
+
+
+def test_an_old_claim_of_another_site_is_swept_without_touching_the_held_item(env: Env) -> None:
+    wid = env.item("AB-1")
+    _listing(
+        env,
+        entry("AB-1", holder=env.holder, remaining=10_000),
+        entry("AB-1", holder=env.holder, site="other", renewed_ago=7200),
+    )
+    run_step(env.store, env.leases, env.claims)
+    (rel,) = env.calls("release")
+    assert rel.argv[rel.argv.index("--site") + 1] == "other"
+    assert env.row(wid)["cleanup_claim"] == "held"
+
+
+def test_find_ignores_the_same_key_on_another_site(env: Env) -> None:
+    env.fakes.fail_exit("ticket-queue", 12, "claim")
+    _listing(env, entry("AB-1", holder=env.holder, site="other"))
+    result = env.claims.claim(SITE, "AB-1")
+    assert (result.status, result.recovered) == ("failed", True)
+
+
+def test_a_failed_release_inside_a_divergence_changes_nothing(env: Env) -> None:
+    wid = env.item()
+    _listing(env, entry(holder=env.holder, remaining=100))
+    env.fakes.fail_error(
+        "ticket-queue", 20, "refused", reason="gone", command="claim", argv_has=("--renew",)
+    )
+    env.fakes.fail_exit("ticket-queue", 12, "release")
+    report = run_step(env.store, env.leases, env.claims)
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == []
+    assert report.diverged == [] and [e["code"] for e in report.errors] == ["release_failed"]
+
+
+def test_a_failed_release_in_the_sweep_is_an_error_and_nothing_else(env: Env) -> None:
+    _listing(env, entry("ZZ-9", holder=env.holder, renewed_ago=3600))
+    env.fakes.fail_exit("ticket-queue", 12, "release")
+    report = run_step(env.store, env.leases, env.claims)
+    assert [e["code"] for e in report.errors] == ["release_failed"] and report.released == 0
+
+
+def test_an_item_that_changes_before_its_lease_is_not_touched(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wid = env.item()
+    _listing(env, entry(holder=env.holder, remaining=100))
+    real = cl._lease  # pyright: ignore[reportPrivateUsage]
+
+    def lease_then_release(leases: Any, work_id: str, report: Any) -> Any:
+        taken = real(leases, work_id, report)
+        env.store.conn.execute(
+            "UPDATE work_items SET cleanup_claim = 'released' WHERE id = ?", (wid,)
+        )
+        return taken
+
+    monkeypatch.setattr(cl, "_lease", lease_then_release)
+    run_step(env.store, env.leases, env.claims)
+    assert env.writes() == []
+
+
+def test_needs_renewal_derives_the_ttl_from_the_renewal_when_ttl_s_is_missing() -> None:
+    def parsed(remaining: int, renewed_ago: int) -> cl.Entry:
+        raw = {**entry(holder="h", remaining=remaining, renewed_ago=renewed_ago), "ttl_s": None}
+        out = cl.parse_entry(raw)
+        assert out is not None and out.ttl_s is None
+        return out
+
+    assert needs_renewal(parsed(600, 600), 0.5, NOW) is False  # ttl 1200, exactly half
+    assert needs_renewal(parsed(599, 600), 0.5, NOW) is True
+    assert needs_renewal(parsed(-100, -100), 0.5, NOW) is True  # expiry before renewal: ttl <= 0
+
+
+def test_needs_renewal_without_ttl_or_renewal_time_renews() -> None:
+    raw = {**entry(holder="h"), "ttl_s": None, "renewed_at": None}
+    out = cl.parse_entry(raw)
+    assert out is not None and needs_renewal(out, 0.5, NOW) is True
+
+
+def _raising(env: Env, monkeypatch: pytest.MonkeyPatch, *, transient: bool) -> None:
+    real = env.claims.gateway.call
+
+    def call(tool: str, args: Any, **kw: Any) -> Any:
+        if args[0] == "claim":
+            raise LowerFailure(
+                code="lower_failed", message="timed out", tool=tool, transient=transient
+            )
+        return real(tool, args, **kw)
+
+    monkeypatch.setattr(env.claims.gateway, "call", call)
+
+
+def test_a_transient_gateway_failure_is_an_unknown_outcome(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _raising(env, monkeypatch, transient=True)
+    _listing(env, entry(holder=env.holder))
+    result = env.claims.claim(SITE, "AB-1")
+    assert result.held and result.recovered and result.call.unknown
+    assert [r["result"] for r in env.audit()] == ["attempted", "unknown"]
+
+
+def test_a_permanent_gateway_failure_is_not_resolved_by_listing(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _raising(env, monkeypatch, transient=False)
+    result = env.claims.claim(SITE, "AB-1")
+    assert result.status == "failed" and not result.call.unknown
+    assert env.calls("claims") == []
+    assert [r["result"] for r in env.audit()] == ["attempted", "failed"]
+
+
+def test_next_claim_passes_the_configured_ttl(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path, ttl="2h")
+    env.fakes.respond("ticket-queue", "next", payload=next_answer("CD-3", holder=env.holder))
+    env.claims.next_claim()
+    argv = env.calls("next")[0].argv
+    assert argv[argv.index("--ttl") + 1] == "2h"

@@ -136,7 +136,7 @@ def refused_query(keys: Iterable[str]) -> str | None:
     """``key NOT IN ('A-1', ...)`` for the run's refused-key list (``None`` when empty).
 
     Each key must be a bare canonical key exactly as the claim output reported it (never
-    ``site:KEY``); it is validated before the query is built and a single quote would be doubled.
+    ``site:KEY``); it is validated before the query is built (the key pattern admits no quote).
     More than ``MAX_REFUSED_KEYS`` distinct keys is a bug of the caller (``ClaimError``)."""
     seen: list[str] = []
     for key in keys:
@@ -148,7 +148,7 @@ def refused_query(keys: Iterable[str]) -> str | None:
         raise ClaimError("too many refused keys")
     if not seen:
         return None
-    quoted = ", ".join("'" + key.replace("'", "''") + "'" for key in seen)
+    quoted = ", ".join(f"'{key}'" for key in seen)
     return f"key NOT IN ({quoted})"
 
 
@@ -397,9 +397,12 @@ class Claims:
         target: str,
         work_id: str | None,
         expected: Collection[int] = (0, 10, 11, 13, 20, 21, 22),
+        claim_key: str | None = None,
     ) -> Call:
         """One write: begin the attempt (a ``StateError`` here means nothing was sent), call
-        ticket-queue, finish the attempt (a failure to finish is a warning)."""
+        ticket-queue, finish the attempt (a failure to finish is a warning). With ``claim_key``
+        an exit 0 whose document has no usable claim object under that key is an unknown outcome
+        (the write landed, the answer cannot be stored)."""
         attempt = Attempt.begin(
             self.state_dir,
             actor=self.actor,
@@ -414,14 +417,22 @@ class Claims:
         except LowerFailure as exc:
             # a missing tool or working directory never sent anything; the rest may have
             unknown = exc.transient
-            self._finish(attempt, "unknown" if unknown else "failed", None, warnings)
+            self._finish(
+                attempt, "unknown" if unknown else "failed", None if unknown else False, warnings
+            )
             return Call(None, None, exc, unknown, tuple(warnings))
         outcome = map_lower(result, CallContext(subject=Subject.NAMED))
-        if result.exit_code == 0 and not isinstance(result.data, dict):
+        data: Any = result.data
+        if result.exit_code == 0 and (
+            not isinstance(data, dict)
+            or (claim_key is not None and stored_claim(data.get(claim_key)) is None)
+        ):
             self._finish(attempt, "unknown", None, warnings)
             return Call(outcome, result, None, True, tuple(warnings))
         if result.exit_code == 0:
-            self._finish(attempt, "ok", True, warnings)
+            # a release answered ``unchanged: true`` changed nothing
+            changed = not (action == "claim_release" and data.get("unchanged"))
+            self._finish(attempt, "ok", changed, warnings)
             return Call(outcome, result, None, False, tuple(warnings))
         call = Call(outcome, result, None, result.exit_code not in expected)
         if call.unknown:
@@ -488,6 +499,7 @@ class Claims:
             action="claim_renew" if renew else "claim",
             target=wid,
             work_id=wid,
+            claim_key="claim",
         )
         if not call.unknown:
             return self._claim_result(call)
@@ -507,9 +519,12 @@ class Claims:
         that already hold a claim (``held_work_ids``).
 
         After an unknown outcome ``claims --holder`` shows the truth: no claim of this holder
-        beyond ``owned`` means nothing was claimed (``failed``, retry is safe); exactly one is the
-        claim of this call (an orphan of this store, used as it is); several are returned in
-        ``ambiguous`` and left to the orphan sweep."""
+        beyond ``owned`` (an item's own claim, under any key it was requested with) that was
+        claimed at or after the instant just before the call (the clock ``durations.now``) means
+        nothing was claimed (``failed``, retry is safe); exactly one is the claim of this call
+        (used as it is); several are returned in ``ambiguous`` and left to the orphan sweep.
+        Residual window: a claim the same holder takes concurrently after this call began (a
+        second ``start``) looks the same; the lease ordering of ``start`` (issue #24) owns it."""
         args = ["next", "--claim", "--holder", self.holder]
         if board is not None:
             if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", board) is None:
@@ -520,7 +535,14 @@ class Claims:
             args += ["--query", query]
         if self.ttl is not None:
             args += ["--ttl", self.ttl]
-        call = self._send([*args, *self._common()], action="claim", target="next", work_id=None)
+        started = durations.now()
+        call = self._send(
+            [*args, *self._common()],
+            action="claim",
+            target="next",
+            work_id=None,
+            claim_key="claim",
+        )
         if not call.unknown:
             if call.outcome is not None and call.outcome.kind == "nothing_to_start":
                 return ClaimResult("empty", call)
@@ -531,7 +553,12 @@ class Claims:
             return ClaimResult("failed", call)
         known = {w.upper() for w in owned}
         fresh = tuple(
-            e for e in listing.entries if not e.hidden and f"{e.site}:{e.key}".upper() not in known
+            e
+            for e in listing.entries
+            if not e.hidden
+            and e.claimed_at is not None
+            and e.claimed_at >= started
+            and not any(f"{e.site}:{k}".upper() in known for k in e.keys())
         )
         if not listing.complete:
             return ClaimResult("failed", call)
@@ -621,8 +648,22 @@ def _entry_claim(entry: Entry) -> dict[str, Any]:
 
 
 def held_work_ids(conn: sqlite3.Connection) -> set[str]:
-    """Work ids whose ``cleanup.claim`` is ``held``."""
-    return {r[0] for r in conn.execute("SELECT id FROM work_items WHERE cleanup_claim = 'held'")}
+    """Work ids whose ``cleanup.claim`` is ``held``, and the work id (``SITE:KEY``, the key in
+    upper case) of the current key and of every requested key of each: a listing shows the
+    canonical key of a moved claim, which the typed work id does not name."""
+    ids: set[str] = set()
+    rows = conn.execute(
+        "SELECT id, site, key, requested_keys FROM work_items WHERE cleanup_claim = 'held'"
+    )
+    for work_id, site, key, raw in rows:
+        ids.add(work_id)
+        try:
+            requested = json.loads(raw)
+        except (TypeError, ValueError):
+            requested = []
+        names: list[Any] = [key, *(requested if isinstance(requested, list) else [])]  # pyright: ignore[reportUnknownVariableType]
+        ids.update(f"{site}:{k.upper()}" for k in names if isinstance(k, str))
+    return ids
 
 
 def _require_transaction(conn: sqlite3.Connection) -> None:
@@ -734,6 +775,8 @@ def _load_item(store: Store, work_id: str) -> _Item | None:
 
 
 def _code(exc: Exception) -> str:
+    if isinstance(exc, ClaimError):
+        return "invalid_claim"  # a stored site or key ticket-queue cannot be asked about
     value = getattr(exc, "reason", None) or getattr(exc, "code", None)
     return value if isinstance(value, str) and REASON_RE.fullmatch(value) else "lower_failed"
 
@@ -809,7 +852,7 @@ def _item_step(
                 _renew_or_retake(store, lease, claims, listing, item, report)
             elif scope.covers("claims_release", item.phase, claim_held=True):
                 _release_finished(store, lease, claims, item, report)
-        except (LowerFailure, StateError, AttentionError) as exc:
+        except (LowerFailure, StateError, AttentionError, ClaimError) as exc:
             _error(report, work_id, _code(exc), sanitize_text(str(exc), limit=200))
 
 
@@ -817,8 +860,8 @@ def _release_finished(
     store: Store, lease: Lease, claims: Claims, item: _Item, report: StepReport
 ) -> None:
     now = durations.now()
-    if item.updated is not None and now - item.updated <= claims.orphan_after:
-        return
+    if item.updated is None or now - item.updated <= claims.orphan_after:
+        return  # the grace period of an item with no readable ``updated`` is unknown
     result = claims.release(item.site, item.key, ReleaseMode.PLAIN, work_id=item.id)
     if not result.gone:
         _error(report, item.id, "release_failed", "the claim could not be released")
@@ -960,12 +1003,15 @@ def _sweep(
         if lease is None:
             continue
         with lease:
-            fresh = [_item_of(r) for r in _site_rows(store, entry.site)]
-            current = next((i for i in fresh if _matches(i, entry)), None)
-            if current is not None and current.cleanup_claim == "held":
-                continue  # a start stored the item after the listing: the claim is its own
             try:
-                result = claims.release(entry.site, entry.key, ReleaseMode.PLAIN, work_id=work_id)
+                latest = _still_orphan(claims, entry)
+                if latest is None:
+                    continue  # renewed, released or unreadable since the first listing
+                fresh = [_item_of(r) for r in _site_rows(store, entry.site)]
+                current = next((i for i in fresh if _matches(i, latest)), None)
+                if current is not None and current.cleanup_claim == "held":
+                    continue  # a start stored the item after the listing: the claim is its own
+                result = claims.release(latest.site, latest.key, ReleaseMode.PLAIN, work_id=work_id)
                 if not result.gone:
                     _error(report, work_id, "release_failed", "the claim could not be released")
                     continue
@@ -973,5 +1019,27 @@ def _sweep(
                     with store.transaction(lease) as conn:
                         mark_released(conn, current.id)
                 report.released += 1
-            except (LowerFailure, StateError) as exc:
+            except (LowerFailure, StateError, ClaimError) as exc:
                 _error(report, work_id, _code(exc), sanitize_text(str(exc), limit=200))
+
+
+def _still_orphan(claims: Claims, entry: Entry) -> Entry | None:
+    """The listing read again under the ticket lease: the claim as it is now, or ``None`` when it
+    is gone, hidden, renewed within ``orphan_after`` or the listing cannot be trusted."""
+    try:
+        listing = claims.holder_claims()
+    except LowerFailure:
+        return None
+    if not listing.complete:
+        return None
+    now = durations.now()
+    for latest in listing.entries:
+        if latest.site != entry.site or not (latest.keys() & entry.keys()):
+            continue
+        if latest.hidden or latest.holder != claims.holder:
+            return None
+        since = latest.renewed_at or latest.claimed_at
+        if since is None or now - since <= claims.orphan_after:
+            return None
+        return latest
+    return None

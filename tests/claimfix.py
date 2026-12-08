@@ -46,9 +46,12 @@ def entry(
     ttl: int = 14_400,
     state: str = "ok",
     requested: tuple[str, ...] = (),
+    claimed_ago: int | None = None,
     now: datetime = NOW,
 ) -> dict[str, Any]:
-    """A live claim as ``claims --holder`` lists it."""
+    """A live claim as ``claims --holder`` lists it (``claimed_ago`` defaults to one minute before
+    the last renewal; a negative value puts ``claimed_at`` after ``now``)."""
+    claimed = renewed_ago + 60 if claimed_ago is None else claimed_ago
     base = copy.deepcopy(sample("claims/default")["claims"][0])
     base.update(
         {
@@ -57,7 +60,7 @@ def entry(
             "requested_keys": list(requested),
             "ref": f"{site}:{key}",
             "holder": holder,
-            "claimed_at": ts(now - timedelta(seconds=renewed_ago + 60)),
+            "claimed_at": ts(now - timedelta(seconds=claimed)),
             "renewed_at": ts(now - timedelta(seconds=renewed_ago)),
             "expires_at": ts(now + timedelta(seconds=remaining)),
             "expires_in_s": remaining,
@@ -117,6 +120,11 @@ def next_answer(key: str = "AB-1", *, holder: str, site: str = SITE) -> dict[str
     base["ticket"].update({"key": key, "site": site, "ref": f"{site}:{key}"})
     base["claim"] = claimed["claim"]
     return base
+
+
+# Fake rules with ``nth`` count, per rule, the calls that match its tool, command and ``argv_has``
+# filters: ``nth=1`` is the first such call of the test (not of one step), so a test that runs
+# several steps must count across all of them. A rule whose ``nth`` never comes up is silent.
 
 
 class Clock:

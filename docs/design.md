@@ -62,6 +62,7 @@ No binding is of type B or C: no alternative provider exists for any of these ro
 | D-35 | One phase scope table | "active" was defined five ways; each sync step now names its phases in one table | [Phase scope](interface.md#phase-scope) |
 | D-36 | `start --auto` scan loop | after a permanent refusal the run releases with `--failed` and claims the next candidate, at most `start.scan_limit` claims per run, still starting at most one ticket, so a bad ticket does not cost a whole run; the run keeps a refused-key list and claims with `--query "key NOT IN (...)"`, so each claim is a distinct ticket (a failing ticket cannot spend several claims of one run) | [Claim release rules](interface.md#claim-release-rules) |
 | D-37 | Async hooks run like the others | design guide §8 has `async` hooks run detached; ticket-work waits for them (bounded by their timeout and output cap) and ignores their failure for the delivery result, because a command nobody waits for could not be bounded, stopped or killed with its group; a recorded deviation | [Hooks](interface.md#hooks) |
+| D-38 | Claim writes are audited by ticket-work | ticket-queue has no audit log ticket-work can read or correlate, and the Attempt rule (an `attempted` record before every external write, one outcome after) needs an action, so `claim`, `claim_renew` and `claim_release` are audit actions | [Audit and log](interface.md#audit-and-log) |
 
 ## Resolved open topics
 
