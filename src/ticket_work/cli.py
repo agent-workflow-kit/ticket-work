@@ -499,6 +499,16 @@ def _start(args: argparse.Namespace) -> int:
     )
     services = build_start_services(args, context)
     try:
+        return _run_start(services, request, args)
+    finally:
+        if services.store is not None:
+            services.store.close()
+
+
+def _run_start(
+    services: start.Services, request: start.StartRequest, args: argparse.Namespace
+) -> int:
+    try:
         with _stop_children_on_signal():
             output = start.Start(services, request).run()
     except start.Failure as exc:
@@ -516,9 +526,6 @@ def _start(args: argparse.Namespace) -> int:
             details=exc.details(),
             as_json=args.json,
         )
-    finally:
-        if services.store is not None:
-            services.store.close()
     return _print_start(output, args)
 
 

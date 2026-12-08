@@ -759,7 +759,10 @@ class Start:
         else:
             item_phase = str(item["phase"])
         if failure.reason == "already_started" and item_phase in ACTIVE_ITEM_PHASES:
-            outcome = Outcome.FOUND_ACTIVE_ITEM if cand.renewed else Outcome.AUTO_ALREADY_STARTED
+            # the claim belongs to the item when the answer says it was renewed, or when the item
+            # itself says it holds one (``next --claim`` prints no ``renewed`` flag)
+            holds = cand.renewed is True or (item is not None and item["cleanup_claim"] == "held")
+            outcome = Outcome.FOUND_ACTIVE_ITEM if holds else Outcome.AUTO_ALREADY_STARTED
         elif failure.reason == "already_started":
             outcome = Outcome.FOUND_FINISHED_ITEM
         else:

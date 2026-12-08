@@ -88,6 +88,7 @@ class FakeTools:
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
         crash: str | None = None,
+        first: bool = False,
     ) -> None:
         rule: dict[str, Any] = {
             "tool": tool,
@@ -97,7 +98,10 @@ class FakeTools:
             "action": action,
             "crash": crash,
         }
-        self._rules.append(rule)
+        if first:  # an override of an answer that was set earlier
+            self._rules.insert(0, rule)
+        else:
+            self._rules.append(rule)
         self._write_rules()
 
     def respond(
@@ -112,6 +116,7 @@ class FakeTools:
         validate: bool = True,
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
+        first: bool = False,
     ) -> None:
         """Answer with ``payload`` (validated against ``schemas/cli/<schema>.json``, default the
         command's own) or with the named ``sample`` (``"<stem>/<case>"``) and exit ``code``."""
@@ -122,7 +127,7 @@ class FakeTools:
             action["sample"] = sample
         if schema is not None:
             action["schema"] = schema
-        self._add(tool, command, action, nth=nth, argv_has=argv_has)
+        self._add(tool, command, action, nth=nth, argv_has=argv_has, first=first)
 
     def fail_exit(
         self,
@@ -134,10 +139,11 @@ class FakeTools:
         stderr: str = "",
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
+        first: bool = False,
     ) -> None:
         """Exit with ``code`` and the given raw output (nothing is validated)."""
         action = {"kind": "exit", "code": code, "stdout": stdout, "stderr": stderr}
-        self._add(tool, command, action, nth=nth, argv_has=argv_has)
+        self._add(tool, command, action, nth=nth, argv_has=argv_has, first=first)
 
     def fail_error(
         self,
@@ -150,12 +156,13 @@ class FakeTools:
         validate: bool = True,
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
+        first: bool = False,
         **fields: Any,
     ) -> None:
         """Exit with ``code`` and an error envelope whose ``code`` is ``error_code``."""
         body = error_body(tool, error_code, message, **fields)
         action = {"kind": "error", "code": code, "body": body, "validate": validate}
-        self._add(tool, command, action, nth=nth, argv_has=argv_has)
+        self._add(tool, command, action, nth=nth, argv_has=argv_has, first=first)
 
     def hang(
         self,
