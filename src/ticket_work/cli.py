@@ -8,19 +8,23 @@ not landed yet exits 1 with the reason ``not_implemented``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import signal
 import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__, prune, readside
-from .context import ContextError, build_context
+from . import __version__, jobspec, prune, readside, start
+from .config import ConfigError
+from .context import Context, ContextError, build_context
+from .hooks import Hooks
 from .offline_validate import render_text, validate_offline
 from .sanitize import sanitize_text
 from .scope import PHASES
-from .statedir import StateError
+from .statedir import StateError, state_dir_path
 
 PROG = "ticket-work"
 DESCRIPTION = (
@@ -400,6 +404,142 @@ def _command(
     return run
 
 
+def _print_failure(exc: readside.CommandError, *, as_json: bool) -> int:
+    """Print a refusal or failure. A ``start.Failure`` carries the whole envelope body (lower
+    tool, lower error, hook), which is printed as it is."""
+    body = getattr(exc, "body", None)
+    if body is None:
+        return _fail(
+            exc.exit_code,
+            exc.code,
+            str(exc),
+            reason=exc.reason,
+            details=exc.details,
+            as_json=as_json,
+        )
+    if as_json:
+        text = json.dumps({"error": body})
+        _print_quietly(text, sys.stderr)
+        _print_quietly(text, sys.stdout)
+    else:
+        suffix = f" ({body['reason']})" if body.get("reason") else ""
+        _print_quietly(
+            sanitize_text(f"{PROG}: error: {body['code']}{suffix}: {body['message']}"), sys.stderr
+        )
+        if body.get("hook_stderr"):
+            _print_quietly(sanitize_text(f"  {body['hook']}: {body['hook_stderr']}"), sys.stderr)
+    return exc.exit_code
+
+
+@contextlib.contextmanager
+def _stop_children_on_signal() -> Iterator[None]:
+    """SIGTERM and SIGHUP unwind the stack (``SystemExit``), so the gateway's own cleanup stops
+    the sibling and hook process groups that this process started (they run in their own
+    sessions and would not see the signal otherwise). The previous handlers come back after."""
+    previous: dict[int, Any] = {}
+
+    def handler(signum: int, frame: Any) -> NoReturn:
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, handler)
+        except ValueError:  # not the main thread
+            pass
+    try:
+        yield
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+
+
+def build_start_services(args: argparse.Namespace, context: Context) -> start.Services:
+    assert context.config is not None and context.gateway is not None
+    state_dir = state_dir_path()
+    store = context.open_store_if_exists() if args.dry_run else context.open_store()
+    hooks = Hooks(
+        context.gateway, context.config.data, cli_hooks=args.hook or [], state_dir=state_dir
+    )
+    return start.new_services(
+        config=context.config,
+        gateway=context.gateway,
+        hooks=hooks,
+        actor=context.actor,
+        tty=context.tty,
+        state_dir=state_dir,
+        store=store,
+        decision_ids=args.decision_id or [],
+        executable=jobspec.executable_argv(sys.argv[0]),
+    )
+
+
+def _start(args: argparse.Namespace) -> int:
+    context: Context = args.context
+    if args.auto:
+        return _fail(
+            EXIT_INTERNAL,
+            "internal",
+            "start --auto is not implemented yet",
+            reason="not_implemented",
+            details={"todo": "#28"},
+            as_json=args.json,
+        )
+    request = start.StartRequest(
+        key=args.key,
+        board=args.board,
+        skill=args.skill,
+        mode=args.mode,
+        sandbox=args.sandbox,
+        dry_run=args.dry_run,
+        yes=args.yes,
+        config_path=args.config,
+    )
+    services = build_start_services(args, context)
+    try:
+        with _stop_children_on_signal():
+            output = start.Start(services, request).run()
+    except start.Failure as exc:
+        code = _print_failure(exc, as_json=args.json)
+        _after_print(exc.after_print)
+        return code
+    except readside.CommandError as exc:
+        return _print_failure(exc, as_json=args.json)
+    except ConfigError as exc:
+        return _fail(
+            EXIT_USAGE,
+            "invalid_argument",
+            str(exc),
+            reason="invalid_config",
+            details=exc.details(),
+            as_json=args.json,
+        )
+    finally:
+        if services.store is not None:
+            services.store.close()
+    return _print_start(output, args)
+
+
+def _after_print(action: Callable[[], None]) -> None:
+    try:
+        action()
+    except StateError:
+        pass  # outbox delivery is retried by a later command; the exit code stands
+
+
+def _print_start(output: start.StartOutput, args: argparse.Namespace) -> int:
+    if args.json:
+        print(json.dumps(output.data))
+    elif not args.quiet:
+        for line in output.lines:
+            print(line)
+    _after_print(output.after_print)
+    return output.exit_code
+
+
+HANDLERS["start"] = _start
 HANDLERS["list"] = _command(readside.list_items)
 HANDLERS["show"] = _command(readside.show_item)
 HANDLERS["export"] = _command(readside.export_audit)

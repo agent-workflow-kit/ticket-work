@@ -9,6 +9,7 @@ starts a process; ``start.py`` makes the calls through the gateway.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,12 +30,10 @@ def unique_key(work_id: str) -> str:
     return f"ticket:{work_id}"
 
 
-def executable_argv(argv0: str, module_run: bool) -> list[str]:
+def executable_argv(argv0: str) -> list[str]:
     """The program the job runs: the real path of the ``ticket-work`` executable, or (for a run
     as ``python -m ticket_work``, which has no single executable) the interpreter and module."""
-    import sys
-
-    if not module_run and Path(argv0).name == "ticket-work":
+    if Path(argv0).name == "ticket-work":
         return [os.path.realpath(argv0)]
     return [os.path.realpath(sys.executable), "-m", "ticket_work"]
 
