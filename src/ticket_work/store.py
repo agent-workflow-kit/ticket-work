@@ -154,6 +154,12 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE pending ADD COLUMN escalated_by TEXT",
         "ALTER TABLE events ADD COLUMN rule TEXT",
     ),
+    # Version 3: what the start order stores with a write-ahead or pending item and a work item
+    # had no column for: the plan hashes (JSON, step to hash) and the launch summary hash.
+    (
+        "ALTER TABLE work_items ADD COLUMN plan_sha256 TEXT",
+        "ALTER TABLE work_items ADD COLUMN launch_sha256 TEXT",
+    ),
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
