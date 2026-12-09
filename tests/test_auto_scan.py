@@ -23,6 +23,7 @@ from ticket_work.claims import Claims, Outcome, decide
 from ticket_work.leases import Leases
 from ticket_work.start import Failure, Start, StartRequest
 from ticket_work.startseams import ConfirmRequest, RestoreRequest, RestoreResult, Verdict
+from ticket_work.statedir import StateError
 
 
 @pytest.fixture
@@ -390,6 +391,47 @@ def test_a_busy_lease_on_a_claim_an_item_holds_releases_nothing(
     assert released(env) == []
     row = env.row("main:DEMO-2")
     assert row is not None and row["cleanup_claim"] == "held"
+
+
+def test_a_human_keyless_start_hitting_a_non_busy_state_error_releases_its_claim_plainly(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(self: Start, work_id: str) -> object:
+        raise StateError("state_io", "the database cannot be read")
+
+    monkeypatch.setattr(Start, "_load", broken)
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    code, _ = env.start(capsys)
+    assert code != 0
+    assert len(released(env)) == 1 and "--failed" not in released(env)[0]
+
+
+def test_a_human_keyless_start_whose_lease_is_busy_still_releases_nothing(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(start_module, "LEASE_WAIT_SECONDS", 0.2)
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    other = Leases(env.store).acquire("ticket", "main:DEMO-2", timeout=0)
+    try:
+        code, out = env.start(capsys)
+    finally:
+        other.release()
+    assert code == 20 and out["error"]["reason"] == "busy"
+    assert released(env) == []
+
+
+def test_a_recovered_claim_from_a_listing_entry_without_a_holder_is_accepted(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.prime(key="DEMO-2")
+    env.fakes.fail_exit("ticket-queue", 12, "next")
+    ours = entry("DEMO-2", holder=env.holder, claimed_ago=0)
+    del ours["holder"]
+    env.fakes.respond("ticket-queue", "claims", payload=listing(ours), validate=False)
+    code, out = run_auto(env, capsys)
+    assert code == 0 and out["work"]["id"] == "main:DEMO-2"
 
 
 def test_a_recovered_claim_is_started_when_nobody_else_works_it(

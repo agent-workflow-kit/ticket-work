@@ -787,11 +787,15 @@ class Start:
         except Failure as exc:
             self._release_found(cand, exc)
             raise
-        except StateError:
-            # A busy ticket lease: the claim is left alone. The holder of the lease may be working
-            # this very claim (a claim recovered after a lost answer, or the same key claimed
-            # again by a concurrent start of this holder); an orphan is swept by ``sync``. Any
-            # other state error is released by ``run`` (``--auto``).
+        except StateError as exc:
+            # A busy ticket lease: the claim is left alone. The holder of the lease may be
+            # working this very claim (a claim recovered after a lost answer, or the same key
+            # claimed again by a concurrent start of this holder); an orphan is swept by
+            # ``sync``. Any other state error: ``run`` releases an ``--auto`` claim; a human
+            # start gives up its own claim plainly here (never a recovered one, which may be
+            # another start's).
+            if exc.reason != "busy" and not self.req.auto and not result.recovered:
+                self._release(cand, Outcome.HUMAN_BEFORE_APPLY)
             raise
         return cand
 
