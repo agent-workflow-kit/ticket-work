@@ -374,3 +374,15 @@ def test_a_recovered_claim_is_started_when_nobody_else_works_it(
     lost_next_answer(env)
     code, out = run_auto(env, capsys)
     assert code == 0 and out["work"]["id"] == "main:DEMO-2"
+
+
+def test_the_board_flag_limits_every_claim_of_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-2")
+    code, out = run_auto(env, capsys, "--board", "main")
+    assert code == 0 and out["work"]["id"] == "main:DEMO-2"
+    for call in env.calls("ticket-queue", "next"):
+        assert call.argv[call.argv.index("--board") + 1] == "zeta"
