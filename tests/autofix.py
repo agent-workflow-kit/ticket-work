@@ -29,7 +29,9 @@ def capacity(free: int | None) -> dict[str, Any]:
 
 def claims(env: StartEnv, *keys: str, then_empty: bool = False) -> None:
     """``next --claim`` hands out ``keys`` in order (then the empty answer)."""
-    for index, key in enumerate(keys, 1):
+    # ``nth`` counts over the whole call log, so a second arming in one test continues the count
+    done = len(env.calls("ticket-queue", "next"))
+    for index, key in enumerate(keys, done + 1):
         env.fakes.respond(
             "ticket-queue",
             "next",
@@ -38,7 +40,7 @@ def claims(env: StartEnv, *keys: str, then_empty: bool = False) -> None:
         )
     if then_empty:
         env.fakes.respond(
-            "ticket-queue", "next", sample="next/claim-empty", code=22, nth=len(keys) + 1
+            "ticket-queue", "next", sample="next/claim-empty", code=22, nth=done + len(keys) + 1
         )
 
 

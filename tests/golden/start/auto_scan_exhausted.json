@@ -1,0 +1,18 @@
+{
+  "nothing_to_start": true,
+  "reason": "scan_exhausted",
+  "refused": [
+    {
+      "key": "DEMO-1",
+      "reason": "untrusted_reporter"
+    },
+    {
+      "key": "DEMO-2",
+      "reason": "untrusted_reporter"
+    },
+    {
+      "key": "DEMO-3",
+      "reason": "untrusted_reporter"
+    }
+  ]
+}

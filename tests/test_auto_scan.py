@@ -14,7 +14,7 @@ import pytest
 from tests.autofix import ASK, capacity, claims, queries, released, run_auto, stranger
 from tests.claimfix import entry, listing
 from tests.fakes import FakeTools
-from tests.startfix import KEY, WORK_ID, StartEnv, make_env
+from tests.startfix import KEY, WORK_ID, StartEnv, golden, make_env
 from tests.storefix import add_item
 from ticket_work import autoscan
 from ticket_work import start as start_module
@@ -36,6 +36,7 @@ def test_a_refused_first_ticket_is_released_failed_and_the_second_one_is_started
     env.prime(key="DEMO-2")
     claims(env, "DEMO-1", "DEMO-2")
     code, out = run_auto(env, capsys)
+    golden("auto_started_after_refusal", out)
     assert code == 0 and out["work"]["id"] == "main:DEMO-2" and out["work"]["phase"] == "starting"
     assert queries(env) == [None, "key NOT IN ('DEMO-1')"]
     rel = released(env)
@@ -53,6 +54,7 @@ def test_every_candidate_refused_is_scan_exhausted_with_the_refused_list(
     env.prime(key="DEMO-9")
     claims(env, "DEMO-1", "DEMO-2", "DEMO-3", then_empty=True)
     code, out = run_auto(env, capsys)
+    golden("auto_scan_exhausted", out)
     assert code == 22
     assert out == {
         "nothing_to_start": True,
