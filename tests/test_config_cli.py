@@ -243,9 +243,10 @@ def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command in (["sync"], ["start", "--auto"]):
-        code, envelope = run(capsys, "--config", good, *command)
-        assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, "sync")
+    assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, "start", "--auto")  # runs (#28): no jobsctl
+    assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
     code, envelope = run(capsys, "--config", good, "pending")  # implemented (#26)
     assert code == 0 and envelope == {"items": [], "count": 0}
     code, envelope = run(capsys, "--config", good, "start", "K-1")  # runs: no ticketctl on PATH
