@@ -792,6 +792,16 @@ def test_a_cancel_that_lists_a_refusal_defers(env: StartEnv) -> None:
     untouched(env)
 
 
+@pytest.mark.parametrize("bad_id", ["--force", "jb-AAAAAAAA", "jb-aaaaaa2", "jb-aaaaaa22 --all"])
+def test_a_job_id_that_is_not_an_id_is_never_passed_on(env: StartEnv, bad_id: str) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    show_job(env, job_doc(job_id=bad_id))
+    assert restore_direct(env).state == "deferred"
+    assert cancels(env) == []
+    untouched(env)
+
+
 def test_a_job_lookup_that_fails_defers(env: StartEnv) -> None:
     seed_item(env, intent={"assign": False, "sprint_id": None})
     live(env)

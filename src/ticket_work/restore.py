@@ -62,6 +62,7 @@ FIELDS: Final = "status,assignee,sprints"
 TERMINAL_JOB_STATUSES: Final = frozenset({"done", "failed", "canceled"})
 DECISION_ID_RE: Final = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
 REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+JOB_ID_RE: Final = re.compile(r"jb-[a-z2-7]{8}")  # an id from lower output goes into argv
 MAX_DECISION_IDS: Final = 16
 OWN_JOB_ENV: Final = "JOBSCTL_JOB_ID"
 
@@ -257,7 +258,7 @@ class StoreRestorer:
         if isinstance(stored, dict) and stored.get("foreground") is True:  # pyright: ignore[reportUnknownMemberType]
             return  # a foreground job is this process or dead: there is no queue job
         job_id = stored.get("id") if isinstance(stored, dict) else None  # pyright: ignore[reportUnknownMemberType]
-        if isinstance(job_id, str) and job_id:
+        if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
             args = ["show", job_id, "--json"]
         else:
             args = ["show", f"--unique-key={unique_key(ctx.request.work_id)}", "--json"]
@@ -265,8 +266,9 @@ class StoreRestorer:
         if result.exit_code == 10:
             return  # no such job: nothing to cancel
         data = result.data if isinstance(result.data, dict) else {}
-        if not outcome.ok or not isinstance(data.get("id"), str):
-            raise _Defer  # the job's state is unknown
+        found = data.get("id")
+        if not outcome.ok or not isinstance(found, str) or not JOB_ID_RE.fullmatch(found):
+            raise _Defer  # the job's state is unknown (or its id is not one to pass on)
         if data["id"] == self.own_job_id or data.get("status") in TERMINAL_JOB_STATUSES:
             return
         if not ours(data):

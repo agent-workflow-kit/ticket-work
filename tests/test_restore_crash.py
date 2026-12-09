@@ -104,7 +104,7 @@ def test_a_later_process_finishes_a_restore_that_was_killed_anywhere(
     tool: str,
     command: str,
     has: tuple[str, ...],
-    after: tuple[str, list[int]],
+    after: tuple[str, str | None, list[int]],
 ) -> None:
     arm(env)
     env.fakes.crash(when, tool, command, argv_has=has, first=True)
