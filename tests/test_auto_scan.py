@@ -7,18 +7,22 @@ what a test says."""
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from tests.autofix import ASK, capacity, claims, queries, released, run_auto, stranger
-from tests.claimfix import entry, listing
+from tests.claimfix import entry, listing, next_answer
 from tests.fakes import FakeTools
 from tests.startfix import KEY, WORK_ID, StartEnv, golden, make_env
 from tests.storefix import add_item
-from ticket_work import autoscan
+from ticket_work import autoscan, cli, outbox
 from ticket_work import start as start_module
+from ticket_work.claims import Claims, Outcome, decide
 from ticket_work.leases import Leases
+from ticket_work.start import Failure, Start, StartRequest
+from ticket_work.startseams import ConfirmRequest, RestoreRequest, RestoreResult, Verdict
 
 
 @pytest.fixture
@@ -352,9 +356,11 @@ def test_a_recovered_claim_whose_ticket_lease_is_busy_is_left_to_its_worker(
     assert released(env) == [] and env.calls("ticketctl", "get") == []
 
 
-def test_a_claim_of_this_call_whose_ticket_lease_is_busy_is_given_back(
+def test_a_claim_of_this_call_whose_ticket_lease_is_busy_is_left_alone(
     env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A normal ``next`` answer for a key whose lease another start of this holder holds: that
+    start works the claim (it may be the same claim), so this one never releases it."""
     monkeypatch.setattr(start_module, "LEASE_WAIT_SECONDS", 0.2)
     env.prime(key="DEMO-2")
     claims(env, "DEMO-2")
@@ -364,7 +370,26 @@ def test_a_claim_of_this_call_whose_ticket_lease_is_busy_is_given_back(
     finally:
         other.release()
     assert code == 20 and out["error"]["reason"] == "busy"
-    assert len(released(env)) == 1 and "--failed" not in released(env)[0]
+    assert released(env) == [] and env.calls("ticketctl", "get") == []
+    assert len(env.calls("ticket-queue", "next")) == 1  # the run ends: no further claim
+
+
+def test_a_busy_lease_on_a_claim_an_item_holds_releases_nothing(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(start_module, "LEASE_WAIT_SECONDS", 0.2)
+    add_item(env.store, "main:DEMO-2", phase="starting", cleanup_claim="held")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    other = Leases(env.store).acquire("ticket", "main:DEMO-2", timeout=0)
+    try:
+        code, out = run_auto(env, capsys)
+    finally:
+        other.release()
+    assert code == 20 and out["error"]["reason"] == "busy"
+    assert released(env) == []
+    row = env.row("main:DEMO-2")
+    assert row is not None and row["cleanup_claim"] == "held"
 
 
 def test_a_recovered_claim_is_started_when_nobody_else_works_it(
@@ -386,3 +411,422 @@ def test_the_board_flag_limits_every_claim_of_the_run(
     assert code == 0 and out["work"]["id"] == "main:DEMO-2"
     for call in env.calls("ticket-queue", "next"):
         assert call.argv[call.argv.index("--board") + 1] == "zeta"
+
+
+# --- the claim answer is checked before anything is released (S2) ---------------------------------
+
+
+def foreign_answer(env: StartEnv, **claim_fields: str) -> None:
+    """``next --claim`` answers with a claim whose fields are changed (the schema is not checked:
+    the answer is what a misbehaving ticket-queue could print)."""
+    answer = next_answer("DEMO-2", holder=env.holder)
+    answer["claim"].update(claim_fields)
+    env.fakes.respond("ticket-queue", "next", payload=answer, validate=False)
+
+
+@pytest.mark.parametrize(
+    "fields", [{"holder": "someone-else"}, {"site": "bad site!"}, {"site": ""}], ids=str
+)
+def test_a_claim_that_is_not_ours_or_cannot_be_addressed_is_bad_output_and_not_released(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], fields: dict[str, str]
+) -> None:
+    env.prime(key="DEMO-2")
+    foreign_answer(env, **fields)
+    code, out = run_auto(env, capsys)
+    assert code == 12 and out["error"]["details"] == {"cause": "bad_output"}
+    assert released(env) == [] and env.calls("ticketctl", "get") == []
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+def test_a_claim_with_no_usable_key_is_bad_output_and_not_released(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.prime(key="DEMO-2")
+    foreign_answer(env, key="not a key")
+    code, out = run_auto(env, capsys)
+    assert code == 12 and out["error"]["details"] == {"cause": "bad_output"}
+    assert released(env) == []
+
+
+# --- an unexpected exception after an unstored claim (S3) -----------------------------------------
+
+
+def test_an_unexpected_exception_after_the_claim_releases_it_plainly_and_is_raised(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(self: Start, cand: object) -> object:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Start, "evaluate", boom)
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    env.fakes.respond("jobsctl", "capacity", payload=capacity(None))
+    with pytest.raises(sqlite3.OperationalError):
+        env.run_api(StartRequest(auto=True), actor="auto:cron")
+    assert len(released(env)) == 1 and "--failed" not in released(env)[0]
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+def test_an_unexpected_exception_does_not_release_a_claim_an_item_holds(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(self: Start, cand: object) -> object:
+        add_item(self.svc.store, "main:DEMO-2", phase="starting", cleanup_claim="held")  # type: ignore[arg-type]
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Start, "evaluate", boom)
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    env.fakes.respond("jobsctl", "capacity", payload=capacity(None))
+    with pytest.raises(sqlite3.OperationalError):
+        env.run_api(StartRequest(auto=True), actor="auto:cron")
+    assert released(env) == []
+
+
+# --- signals, in process (T5) ---------------------------------------------------------------------
+
+
+def interrupted(env: StartEnv, monkeypatch: pytest.MonkeyPatch, *, holding: bool = False) -> None:
+    def stop(self: Start, cand: object) -> object:
+        if holding:
+            add_item(self.svc.store, "main:DEMO-2", phase="starting", cleanup_claim="held")  # type: ignore[arg-type]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Start, "evaluate", stop)
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-2")
+    env.fakes.respond("jobsctl", "capacity", payload=capacity(None))
+
+
+def test_an_interrupt_after_the_claim_releases_it_plainly(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted(env, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        env.run_api(StartRequest(auto=True), actor="auto:cron")
+    assert len(released(env)) == 1 and "--failed" not in released(env)[0]
+
+
+def test_an_interrupt_does_not_release_a_claim_an_item_holds(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted(env, monkeypatch, holding=True)
+    with pytest.raises(KeyboardInterrupt):
+        env.run_api(StartRequest(auto=True), actor="auto:cron")
+    assert released(env) == []
+
+
+def test_an_interrupt_of_a_keyless_start_without_auto_releases_nothing(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted(env, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        env.run_api(StartRequest(auto=False), actor="human:t")
+    assert released(env) == []
+
+
+def test_an_interrupt_of_a_dry_run_releases_nothing(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted(env, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        env.run_api(StartRequest(auto=True, dry_run=True), actor="auto:cron")
+    assert released(env) == []
+
+
+# --- what ends the run, and what does not (T1, T2, T3, T7, T8) ------------------------------------
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.requests: list[RestoreRequest] = []
+
+    def restore(self, request: RestoreRequest) -> RestoreResult:
+        self.requests.append(request)
+        return RestoreResult("done")
+
+
+def test_a_failure_after_a_landed_write_ends_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1", "DEMO-2")
+    restorer = Recorder()
+    env.customize(monkeypatch, restorer=restorer)
+    env.fakes.fail_exit(
+        "jobsctl",
+        12,
+        "add",
+        nth=2,  # the real add; the first is the dry run
+        first=True,
+        stdout=json.dumps({"error": {"code": "version_skew", "message": "x", "reason": None}}),
+    )
+    code, _ = run_auto(env, capsys)
+    assert code == 12 and restorer.requests[0].cause == "enqueue_failed"
+    assert len(env.calls("ticket-queue", "next")) == 1  # no second claim after a landed write
+
+
+def test_a_failure_with_no_release_decision_ends_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(self: Start, prep: object, cand: object) -> object:
+        raise Failure.own(12, "lower_failed", "boom", tool="jobsctl")
+
+    monkeypatch.setattr(Start, "apply", broken)
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1", "DEMO-2")
+    code, out = run_auto(env, capsys)
+    assert code == 12 and out["error"]["message"] == "boom"
+    assert len(env.calls("ticket-queue", "next")) == 1
+
+
+def test_a_failure_that_is_neither_refused_nor_run_ending_ends_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A human refusal row (plain release, no refused key, the run does not end by itself) is not
+    a permanent refusal of the candidate: the run ends with it."""
+
+    def declined(self: Start, prep: object, cand: object) -> object:
+        failure = Failure.own(20, "refused", "no", reason="declined")
+        failure.decision = decide(Outcome.HUMAN_BEFORE_APPLY, auto=True)
+        raise failure
+
+    monkeypatch.setattr(Start, "apply", declined)
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1", "DEMO-2")
+    code, out = run_auto(env, capsys)
+    assert code == 20 and out["error"]["reason"] == "declined"
+    assert len(env.calls("ticket-queue", "next")) == 1
+
+
+def test_a_failure_with_a_decision_but_no_candidate_ends_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(self: Start) -> object:
+        failure = Failure.own(20, "refused", "no", reason="precondition_failed")
+        failure.decision = decide(Outcome.AUTO_PERMANENT, auto=True)
+        raise failure
+
+    monkeypatch.setattr(Start, "_claim_candidate", refused)
+    code, out = run_auto(env, capsys)
+    assert code == 20 and out["error"]["reason"] == "precondition_failed"
+    assert env.calls("ticket-queue", "next") == []
+
+
+def test_a_hook_veto_is_a_refusal_and_the_run_goes_on(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    veto = tmp_path / "veto.sh"
+    veto.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    veto.chmod(0o755)
+    env.extra_args += ["--hook", f"pre-enqueue={veto}"]
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1", then_empty=True)
+    code, out = run_auto(env, capsys)
+    assert code == 22 and out["reason"] == "scan_exhausted"
+    assert [r["key"] for r in out["refused"]] == ["DEMO-1"]
+    rel = released(env)
+    assert len(rel) == 1 and "--failed" in rel[0]
+
+
+def test_a_repeated_key_whose_claim_an_item_holds_is_not_released(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_item(env.store, "main:DEMO-1", phase="working", cleanup_claim="held")
+    env.prime(key="DEMO-9")
+    claims(env, "DEMO-1", "DEMO-1")
+    code, out = run_auto(env, capsys)
+    assert code == 12 and out["error"]["details"] == {"cause": "refused_key_returned"}
+    assert len(env.calls("ticket-queue", "next")) == 2
+    assert released(env) == []  # the claim belongs to the item both times
+    row = env.row("main:DEMO-1")
+    assert row is not None and row["cleanup_claim"] == "held"
+
+
+def test_a_dry_run_ends_when_a_refused_ticket_comes_back(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1")
+    code, out = run_auto(env, capsys, "--dry-run")
+    # the second answer is a ticket the run refused: the run ends, it never reaches DEMO-2
+    assert code == 20 and out["error"]["reason"] == "untrusted_reporter"
+    assert len(env.calls("ticket-queue", "next")) == 2
+    assert queries(env) == [None, "key NOT IN ('DEMO-1')"]
+
+
+def test_a_dry_run_ends_on_a_transient_failure(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1", "DEMO-2")
+    env.fakes.fail_error(
+        "ticketctl", 12, "rate_limited", "slow down", "get", nth=1, first=True, retryable=True
+    )
+    code, _ = run_auto(env, capsys, "--dry-run")
+    assert code == 12
+    assert len(env.calls("ticket-queue", "next")) == 1
+
+
+def configure_scan_limit(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    """Set ``start.scan_limit`` in the loaded configuration, past what the config schema allows."""
+    original = cli.build_start_services
+
+    def build(*args: object, **kwargs: object) -> object:
+        services = original(*args, **kwargs)  # type: ignore[arg-type]
+        services.config.data["start"]["scan_limit"] = limit
+        return services
+
+    monkeypatch.setattr(cli, "build_start_services", build)
+
+
+def test_the_scan_ceiling_caps_a_limit_above_it(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_scan_limit(monkeypatch, 50)
+    names = [f"DEMO-{n}" for n in range(1, 31)]
+    for key in names:
+        stranger(env, key)
+    env.prime(key="DEMO-99")
+    claims(env, *names)
+    code, out = run_auto(env, capsys)
+    assert code == 22 and out["reason"] == "scan_exhausted"
+    assert len(env.calls("ticket-queue", "next")) == autoscan.SCAN_CEILING == 20
+    assert len(out["refused"]) == 20
+
+
+def test_a_run_at_exactly_the_budget_still_claims_the_next_candidate(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget is exceeded only after 10 minutes: a check at exactly 10 minutes goes on."""
+    ticks = iter([0.0, autoscan.TIME_BUDGET_SECONDS])
+    monkeypatch.setattr(autoscan, "clock", lambda: next(ticks))
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-2")
+    code, out = run_auto(env, capsys)
+    assert code == 0 and out["work"]["id"] == "main:DEMO-2"
+
+
+# --- the outbox and the lease between candidates (T4) ---------------------------------------------
+
+
+def trace_calls(monkeypatch: pytest.MonkeyPatch, env: StartEnv) -> list[tuple[str, int]]:
+    """``("next", leases held)`` before each ``next --claim`` and ``("deliver", 0)`` for each
+    outbox delivery."""
+    events: list[tuple[str, int]] = []
+    real_next = Claims.next_claim
+    real_deliver = outbox.deliver
+
+    def next_claim(self: Claims, **kwargs: object) -> object:
+        count = env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+        events.append(("next", count))
+        return real_next(self, **kwargs)  # type: ignore[arg-type]
+
+    def deliver(*args: object, **kwargs: object) -> object:
+        events.append(("deliver", 0))
+        return real_deliver(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Claims, "next_claim", next_claim)
+    monkeypatch.setattr(outbox, "deliver", deliver)
+    return events
+
+
+def test_a_refused_candidate_is_finished_before_the_next_claim(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = trace_calls(monkeypatch, env)
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-2")
+    code, _ = run_auto(env, capsys)
+    assert code == 0
+    # no lease is held when the second claim is asked for, and the outbox went out in between
+    assert events[:3] == [("next", 0), ("deliver", 0), ("next", 0)]
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+def test_the_exhausted_run_delivers_the_outbox_of_its_last_call(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = trace_calls(monkeypatch, env)
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-9")
+    claims(env, "DEMO-1", then_empty=True)
+    code, out = run_auto(env, capsys)
+    assert code == 22 and out["reason"] == "scan_exhausted"
+    assert events == [("next", 0), ("deliver", 0), ("next", 0), ("deliver", 0)]
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+# --- --auto never prompts (T6) --------------------------------------------------------------------
+
+
+class AskSpy:
+    def __init__(self) -> None:
+        self.requests: list[ConfirmRequest] = []
+
+    def decide(self, request: ConfirmRequest) -> Verdict:
+        self.requests.append(request)
+        return Verdict.PENDING
+
+
+@pytest.mark.parametrize("actor", ["auto:cron", "human:t"])
+def test_auto_with_a_terminal_never_offers_the_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    actor: str,
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path, started=ASK)
+    env.prime(key="DEMO-1")
+    claims(env, "DEMO-1")
+    spy = AskSpy()
+    env.customize(monkeypatch, tty=True, confirmation=spy)
+    code, out = run_auto(env, capsys, actor=actor)
+    assert code == 13 and out["pending"] is not None
+    assert [r.tty for r in spy.requests] == [False]
+    # the item and the record carry the unattended flag whoever the actor is
+    row = env.row("main:DEMO-1")
+    assert row is not None and json.loads(row["settings"] or "{}").get("unattended") in (True, None)
+    record = env.pending("main:DEMO-1")[0]
+    assert json.loads(record["details"])["unattended"] is True
+
+
+# --- --dry-run leaves nothing behind (P4) ---------------------------------------------------------
+
+
+def state_files(env: StartEnv) -> list[str]:
+    return sorted(str(p.relative_to(env.state_dir)) for p in env.state_dir.rglob("*"))
+
+
+def test_a_dry_run_leaves_no_lease_audit_or_state_file(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-2")
+    before = state_files(env)
+    code, _ = run_auto(env, capsys, "--dry-run")
+    assert code == 0
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+    assert env.store.conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+    assert env.audit() == [] and state_files(env) == before
+
+
+def test_a_dry_run_with_no_state_db_creates_none(
+    env: StartEnv,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    claims(env, "DEMO-1", "DEMO-2")
+    fresh = tmp_path / "fresh-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(fresh))
+    code, out = run_auto(env, capsys, "--dry-run")
+    assert code == 0 and out["dry_run"] is True
+    assert not fresh.exists()

@@ -44,6 +44,7 @@ from . import (
 )
 from .audit import Attempt
 from .claims import (
+    SITE_RE,
     ClaimError,
     ClaimResult,
     Claims,
@@ -407,19 +408,29 @@ class Start:
             raise
         except BaseException as exc:
             try:
-                if self.req.auto and not isinstance(exc, Exception):
-                    self._release_unstored_on_signal()
+                if self.req.auto and self._releases_unstored(exc):
+                    self._release_unstored()
             finally:
                 self._drop_lease()
             raise
         output.after_print = self._finish
         return output
 
-    def _release_unstored_on_signal(self) -> None:
-        """A signal (``SystemExit`` from the SIGTERM and SIGHUP handler, or an interrupt) ended an
-        ``--auto`` start after its claim: release the claim plainly unless a work item holds it
-        (the claim then belongs to the item, whose phase says what happens next). Best effort: a
-        second signal or a failing release leaves an orphan claim for the orphan sweep."""
+    @staticmethod
+    def _releases_unstored(exc: BaseException) -> bool:
+        """Whether ``exc`` (not a ``Failure``) gives up the claim of an ``--auto`` start: a signal
+        (``SystemExit`` from the SIGTERM and SIGHUP handler, or an interrupt) or any other
+        exception (a store error, say), except a busy ticket lease, whose holder is working the
+        claim."""
+        if isinstance(exc, StateError) and exc.reason == "busy":
+            return False
+        return True
+
+    def _release_unstored(self) -> None:
+        """An ``--auto`` start ended with a signal or an unexpected exception after its claim:
+        release the claim plainly unless a work item holds it (the claim then belongs to the
+        item, whose phase says what happens next). Best effort: a second signal or a failing
+        release leaves an orphan claim for the orphan sweep."""
         cand = self.candidate
         conn = self._read_conn()
         if cand is None or conn is None or self.req.dry_run:
@@ -733,7 +744,15 @@ class Start:
             raise self._claim_failure(result)
         claim = result.claim
         site, key = claim.get("site"), claim.get("key")
-        if not isinstance(site, str) or not isinstance(key, str) or not keys.is_key(key):
+        if (
+            not isinstance(site, str)
+            or SITE_RE.fullmatch(site) is None
+            or not isinstance(key, str)
+            or not keys.is_key(key)
+            or claim.get("holder") != self.svc.claims.holder
+        ):
+            # not a claim this store can address or owns: nothing is released (a release would
+            # name a key or site ticket-queue never confirmed as ours)
             raise Failure.own(
                 12,
                 "lower_failed",
@@ -768,17 +787,12 @@ class Start:
         except Failure as exc:
             self._release_found(cand, exc)
             raise
-        except StateError as exc:
-            # a lease that is busy: give the claim up plainly, then let the CLI map the error.
-            # A claim recovered from ``claims --holder`` after a lost answer may be another
-            # start's (same holder, same window): the holder of the lease is working it, so it
-            # is left alone (the orphan sweep releases it if nobody is).
-            if not result.recovered:
-                self._release(
-                    cand,
-                    Outcome.TRANSIENT_BEFORE_APPLY if self.req.auto else Outcome.HUMAN_BEFORE_APPLY,
-                )
-            raise exc
+        except StateError:
+            # A busy ticket lease: the claim is left alone. The holder of the lease may be working
+            # this very claim (a claim recovered after a lost answer, or the same key claimed
+            # again by a concurrent start of this holder); an orphan is swept by ``sync``. Any
+            # other state error is released by ``run`` (``--auto``).
+            raise
         return cand
 
     def _end_on_repeat(self, cand: Candidate) -> NoReturn:
