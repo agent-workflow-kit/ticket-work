@@ -108,6 +108,13 @@ def assign_plan(sha: str = SHA_A) -> dict[str, Any]:
     return doc
 
 
+def sprint_add_plan() -> dict[str, Any]:
+    """The dry-run plan of ``sprint add KEY --sprint 5`` on a ticket that is in sprint 7."""
+    doc = plan_doc("sprint_add", [{"kind": "sprint_add", "sprint": "5"}], SHA_P)
+    doc["changes"] = [{"name": "sprints", "from": ["7: Sprint 7"], "to": ["5: Sprint 5"]}]
+    return doc
+
+
 def revert_plans(env: StartEnv, *, first: bool = True) -> None:
     """Dry-run plans and write results of the three reverts (the start's own plans stay)."""
     f = env.fakes
@@ -148,7 +155,7 @@ def revert_plans(env: StartEnv, *, first: bool = True) -> None:
     f.respond(
         "ticketctl",
         "sprint add",
-        payload=plan_doc("sprint_add", [{"kind": "sprint_add", "sprint": "5"}], SHA_P),
+        payload=sprint_add_plan(),
         argv_has=("--dry-run", "--sprint=5"),
         first=first,
     )

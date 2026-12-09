@@ -170,6 +170,59 @@ def enqueue_start_failed(
     outbox.enqueue(conn, "post-start-failed", payload, state_dir=state_dir)
 
 
+def _change(plan: Plan, name: str) -> Mapping[str, Any] | None:
+    """The one display change of ``plan`` named ``name`` (``None`` when absent or ambiguous)."""
+    found = [c for c in plan.changes if c.get("name") == name]
+    return found[0] if len(found) == 1 else None
+
+
+def _account_of(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("account_id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    return value if isinstance(value, str) and value else None
+
+
+def _assign_is(plan: Plan, compared: str) -> bool:
+    """The plan clears exactly the assignment the compare saw (``from`` the compared account,
+    ``to`` nobody); a plan without that data is never applied."""
+    change = _change(plan, "assignee")
+    return (
+        change is not None
+        and "from" in change
+        and "to" in change
+        and change["to"] is None
+        and _account_of(change["from"]) == compared
+    )
+
+
+def _sprint_ids(value: Any) -> frozenset[int] | None:
+    """The sprint ids of one side of a ``sprints`` change (``"7: Name"``, ``7`` or ``{id}``)."""
+    if not isinstance(value, list):
+        return None
+    ids: set[int] = set()
+    for item in value:  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(item, dict):
+            item = item.get("id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if isinstance(item, str):
+            head = item.partition(":")[0].strip()
+            item = int(head) if head.isascii() and head.isdigit() else None
+        if not isinstance(item, int) or isinstance(item, bool):
+            return None
+        ids.add(item)
+    return frozenset(ids)
+
+
+def _sprints_are(plan: Plan, old: Sequence[int], new: Sequence[int]) -> bool:
+    """The plan moves the sprint set the compare saw (``old``) to ``new``; a plan without that
+    data is never applied."""
+    change = _change(plan, "sprints")
+    if change is None:
+        return False
+    return _sprint_ids(change.get("from")) == frozenset(old) and _sprint_ids(
+        change.get("to")
+    ) == frozenset(new)
+
+
 class StoreRestorer:
     """The real restorer: ticket compare and reverts, claim release, record and hook."""
 
@@ -421,7 +474,7 @@ class StoreRestorer:
             return [_Step("step_failed", step="read")]  # the ticket is gone or hidden
         failed: list[_Step] = []
         if want_status:
-            step = self._compared(
+            step, ticket = self._compared(
                 ctx, ticket, lambda t: self._status_step(ctx, t, previous, str(started_status))
             )
             if step.code is not None:
@@ -429,11 +482,11 @@ class StoreRestorer:
             if step.code == "status_moved":
                 return failed  # the ticket was moved by someone else: leave assignment and sprint
         if want_assign:
-            step = self._compared(ctx, ticket, lambda t: self._assign_step(ctx, t))
+            step, ticket = self._compared(ctx, ticket, lambda t: self._assign_step(ctx, t))
             if step.code is not None:
                 failed.append(step)
         if want_sprint:
-            step = self._compared(
+            step, ticket = self._compared(
                 ctx,
                 ticket,
                 lambda t: self._sprint_step(ctx, t, previous, int(sprint_id)),  # pyright: ignore[reportArgumentType]
@@ -444,23 +497,24 @@ class StoreRestorer:
 
     def _compared(
         self, ctx: _Context, ticket: dict[str, Any], run: Callable[[dict[str, Any]], _Step]
-    ) -> _Step:
+    ) -> tuple[_Step, dict[str, Any]]:
         """Run one step against ``ticket``. A write refused as stale means the ticket changed
         after the plan: the live ticket is read and the whole compare made again, once; a plan is
-        never applied to a ticket that was not compared."""
+        never applied to a ticket that was not compared. Returns the step and the ticket it was
+        last compared against, which the later steps compare against in turn."""
         step = run(ticket)
         if not step.stale:
-            return step
+            return step, ticket
         try:
             fresh = self._live(ctx)
         except _Stop as stop:
-            return stop.step
+            return stop.step, ticket
         if fresh is None:
-            return _Step("step_failed", step="read")
+            return _Step("step_failed", step="read"), ticket
         step = run(fresh)
         if step.stale:
-            return _Step("step_failed", step=step.step)
-        return step
+            return _Step("step_failed", step=step.step), fresh
+        return step, fresh
 
     def _has_started_rule(self, ctx: _Context) -> bool:
         board = ctx.board
@@ -623,7 +677,9 @@ class StoreRestorer:
             ctx,
             ["update", ctx.key, "--site", ctx.site, "--assign", "none"],
             step="assign",
-            expected=lambda p: p.action == "update" and p.kinds == ("assign",),
+            expected=lambda p: (
+                p.action == "update" and p.kinds == ("assign",) and _assign_is(p, live)
+            ),
         )
 
     # --- step 3: sprint -------------------------------------------------------------------------
@@ -647,14 +703,21 @@ class StoreRestorer:
                 ctx,
                 ["sprint", "remove", ctx.key, "--site", ctx.site, *board_args],
                 step="sprint",
-                expected=lambda p: p.action == "sprint_remove" and p.kinds == ("sprint_remove",),
+                expected=lambda p: (
+                    p.action == "sprint_remove"
+                    and p.kinds == ("sprint_remove",)
+                    and _sprints_are(p, [sprint_id], [])
+                ),
             )
         return self._plan_and_apply(
             ctx,
             ["sprint", "add", ctx.key, "--site", ctx.site, *board_args, f"--sprint={before[0]}"],
             step="sprint",
             expected=lambda p: (
-                p.action == "sprint_add" and p.kinds == ("sprint_add",) and p.sprint_id == before[0]
+                p.action == "sprint_add"
+                and p.kinds == ("sprint_add",)
+                and p.sprint_id == before[0]
+                and _sprints_are(p, [sprint_id], [before[0]])
             ),
         )
 

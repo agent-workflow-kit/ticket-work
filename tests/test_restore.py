@@ -1390,6 +1390,138 @@ def test_a_plan_that_is_not_the_expected_revert_is_never_applied(
     assert attention(env)[0]["detail"]["step"] == which.split("_")[0]
 
 
+def _assign_plan_of(old: Any, new: Any, *, changes: bool = True) -> dict[str, Any]:
+    doc = plan_doc("update", [{"kind": "assign", "account": "none"}], SHA_A)
+    doc["changes"] = [{"name": "assignee", "from": old, "to": new}] if changes else []
+    return doc
+
+
+def _sprint_plan_of(
+    action: str, old: list[str], new: list[str], *, changes: bool = True
+) -> dict[str, Any]:
+    step = {"kind": "sprint_remove"} if action == "sprint_remove" else {"kind": "sprint_add"}
+    if action == "sprint_add":
+        step["sprint"] = "5"
+    doc = plan_doc(action, [step], SHA_P)
+    doc["changes"] = [{"name": "sprints", "from": old, "to": new}] if changes else []
+    return doc
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        _assign_plan_of(OTHER, None),
+        _assign_plan_of({"account_id": OTHER}, None),
+        _assign_plan_of(ME, OTHER),
+        _assign_plan_of(None, None),
+        _assign_plan_of(ME, None, changes=False),
+    ],
+    ids=["from-other", "from-other-object", "to-account", "from-none", "no-changes"],
+)
+def test_an_assignment_plan_that_does_not_match_the_compared_values_is_never_applied(
+    env: StartEnv, wrong: dict[str, Any]
+) -> None:
+    seed_item(env, started_status=None, intent={"assign": True, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    env.fakes.respond(
+        "ticketctl", "update", payload=wrong, argv_has=("--dry-run",), first=True, validate=False
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and result.state == "failed"
+    assert write_calls(env) == []
+    assert attention(env)[0]["detail"]["step"] == "assign"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        _sprint_plan_of("sprint_remove", ["9: Sprint 9"], []),
+        _sprint_plan_of("sprint_remove", ["7: Sprint 7", "9: Sprint 9"], []),
+        _sprint_plan_of("sprint_remove", ["7: Sprint 7"], ["9: Sprint 9"]),
+        _sprint_plan_of("sprint_remove", [], [], changes=False),
+    ],
+    ids=["from-other", "from-more", "to-not-empty", "no-changes"],
+)
+def test_a_sprint_removal_plan_that_does_not_match_the_compared_values_is_never_applied(
+    env: StartEnv, wrong: dict[str, Any]
+) -> None:
+    seed_item(env, started_status=None, intent={"assign": False, "sprint_id": 7})
+    live(env, status="To Do", assignee=None, sprints=[sprint(7)])
+    revert_plans(env)
+    env.fakes.respond(
+        "ticketctl",
+        "sprint remove",
+        payload=wrong,
+        argv_has=("--dry-run",),
+        first=True,
+        validate=False,
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and result.state == "failed"
+    assert write_calls(env) == []
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        _sprint_plan_of("sprint_add", ["9: Sprint 9"], ["5: Sprint 5"]),
+        _sprint_plan_of("sprint_add", ["7: Sprint 7"], ["9: Sprint 9"]),
+        _sprint_plan_of("sprint_add", [], ["5: Sprint 5"]),
+        _sprint_plan_of("sprint_add", [], [], changes=False),
+    ],
+    ids=["from-other", "to-other", "from-empty", "no-changes"],
+)
+def test_a_sprint_add_plan_that_does_not_match_the_compared_values_is_never_applied(
+    env: StartEnv, wrong: dict[str, Any]
+) -> None:
+    seed_item(
+        env,
+        started_status=None,
+        intent={"assign": False, "sprint_id": 7},
+        previous={"status": "To Do", "sprint_ids": [5]},
+    )
+    live(env, status="To Do", assignee=None, sprints=[sprint(7)])
+    revert_plans(env)
+    env.fakes.respond(
+        "ticketctl",
+        "sprint add",
+        payload=wrong,
+        argv_has=("--dry-run", "--sprint=5"),
+        first=True,
+        validate=False,
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and result.state == "failed"
+    assert write_calls(env) == []
+
+
+def test_the_later_steps_compare_against_the_fresh_ticket_after_a_stale_status(
+    env: StartEnv,
+) -> None:
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        20,
+        "stale_ticket",
+        "stale",
+        "transition",
+        reason="stale_ticket",
+        argv_has=("--yes",),
+        nth=1,
+        first=True,
+    )
+    second_read(env, status="In Progress", assignee=OTHER, sprints=[sprint(9)])
+    result = restore_direct(env)
+    assert result.codes == ("assignee_changed", "sprints_changed")
+    assert len(writes(env, "transition")) == 2  # the stale one, then the one on the fresh read
+    assert writes(env, "update") == []
+    assert writes(env, "sprint", "remove") == []
+    assert len(env.calls("ticketctl", "get")) == 2
+
+
 # --- the live read: what counts as incomplete, what counts as permanent -------------------------
 
 
