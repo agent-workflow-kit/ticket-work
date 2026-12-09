@@ -28,7 +28,7 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 from . import (
     attention_store,
@@ -53,6 +53,7 @@ from .claims import (
     decide,
     held_work_ids,
     mark_released,
+    refused_query,
     store_claim,
 )
 from .config import Config, ConfigError
@@ -237,6 +238,10 @@ class StartRequest:
     dry_run: bool = False
     yes: bool = False
     config_path: str | None = None
+    # the ``--auto`` scan loop (``autoscan``) sets these for each candidate it asks for: the keys
+    # this run already refused, and whether it already applied the gate (step 1) once
+    refused_keys: tuple[str, ...] = ()
+    gated: bool = False
 
 
 @dataclass
@@ -387,6 +392,9 @@ class Start:
         # ``pre-`` hooks it skips (the one that escalated is not asked again)
         self.origin: PendingOrigin | None = None
         self.skip_hooks: frozenset[str] = frozenset()
+        # the claimed ticket of this start, set as soon as a claim is known (the scan loop reads
+        # its key; a signal releases it)
+        self.candidate: Candidate | None = None
 
     # --- driver ---------------------------------------------------------------------------------
 
@@ -397,11 +405,32 @@ class Start:
         except Failure as exc:
             exc.after_print = self._finish
             raise
-        except BaseException:
-            self._drop_lease()
+        except BaseException as exc:
+            try:
+                if self.req.auto and not isinstance(exc, Exception):
+                    self._release_unstored_on_signal()
+            finally:
+                self._drop_lease()
             raise
         output.after_print = self._finish
         return output
+
+    def _release_unstored_on_signal(self) -> None:
+        """A signal (``SystemExit`` from the SIGTERM and SIGHUP handler, or an interrupt) ended an
+        ``--auto`` start after its claim: release the claim plainly unless a work item holds it
+        (the claim then belongs to the item, whose phase says what happens next). Best effort: a
+        second signal or a failing release leaves an orphan claim for the orphan sweep."""
+        cand = self.candidate
+        conn = self._read_conn()
+        if cand is None or conn is None or self.req.dry_run:
+            return
+        try:
+            held = held_work_ids(conn)
+            if cand.work_id in held or f"{cand.site}:{cand.key.upper()}" in held:
+                return
+            self._release(cand, Outcome.TRANSIENT_BEFORE_APPLY)
+        except Exception:  # noqa: BLE001 - the signal's own exit goes on; the sweep owns the rest
+            pass
 
     def _finish(self) -> None:
         """After printing: deliver the outbox rows this start wrote (with the lease still held,
@@ -420,12 +449,12 @@ class Start:
 
     def _run(self) -> StartOutput:
         self._check_request()
-        if self.req.dry_run:
-            return self._dry_run()
-        if self.req.auto:
+        if self.req.auto and not self.req.gated:
             gated = self.gate()
             if gated is not None:
                 return gated
+        if self.req.dry_run:
+            return self._dry_run()
         cand = self._claim_candidate()
         if isinstance(cand, StartOutput):
             return cand
@@ -605,9 +634,9 @@ class Start:
 
     def gate(self) -> StartOutput | None:
         """Step 1 (``--auto`` only): ``None`` to go on, else the exit 22 result."""
-        assert self.svc.store is not None
         capacity = self.capacity()
-        pending = workstore.count_open_pending(self.svc.store.conn, "start")
+        conn = self._read_conn()  # a dry run without a state.db has no pending starts
+        pending = workstore.count_open_pending(conn, "start") if conn is not None else 0
         reason: str | None = None
         if capacity is not None and capacity - pending <= 0:
             reason = "no_capacity"
@@ -693,6 +722,7 @@ class Start:
         try:
             result = self.svc.claims.next_claim(
                 board=queue_board,
+                refused_keys=self.req.refused_keys,
                 owned=held_work_ids(self.svc.store.conn),
             )
         except ClaimError as exc:
@@ -712,6 +742,11 @@ class Start:
                 details={"cause": "bad_output"},
             )
         cand = Candidate(site, key, f"{site}:{key}", claim, result.renewed, None, False)
+        self.candidate = cand
+        if key in self.req.refused_keys:
+            # ticket-queue ignored the ``key NOT IN`` query: never work the ticket twice in one
+            # run. The claim is given up plainly unless an item holds it, and the run ends.
+            self._end_on_repeat(cand)
         try:
             self._check_board_flag(site)
             conn = self.svc.store.conn
@@ -734,13 +769,33 @@ class Start:
             self._release_found(cand, exc)
             raise
         except StateError as exc:
-            # a lease that is busy: give the claim up plainly, then let the CLI map the error
-            self._release(
-                cand,
-                Outcome.TRANSIENT_BEFORE_APPLY if self.req.auto else Outcome.HUMAN_BEFORE_APPLY,
-            )
+            # a lease that is busy: give the claim up plainly, then let the CLI map the error.
+            # A claim recovered from ``claims --holder`` after a lost answer may be another
+            # start's (same holder, same window): the holder of the lease is working it, so it
+            # is left alone (the orphan sweep releases it if nobody is).
+            if not result.recovered:
+                self._release(
+                    cand,
+                    Outcome.TRANSIENT_BEFORE_APPLY if self.req.auto else Outcome.HUMAN_BEFORE_APPLY,
+                )
             raise exc
         return cand
+
+    def _end_on_repeat(self, cand: Candidate) -> NoReturn:
+        conn = self._read_conn()
+        held = held_work_ids(conn) if conn is not None else set()
+        if cand.work_id.upper() not in {h.upper() for h in held}:
+            self._release(cand, Outcome.TRANSIENT_BEFORE_APPLY)
+        failure = Failure.own(
+            12,
+            "lower_failed",
+            "ticket-queue returned a ticket this run already refused",
+            tool="ticket-queue",
+            details={"cause": "refused_key_returned"},
+            transient=True,
+        )
+        failure.decision = decide(Outcome.TRANSIENT_BEFORE_APPLY, auto=self.req.auto)
+        raise failure
 
     def _take_lease_after_claim(self, cand: Candidate) -> None:
         self._take_lease(cand.work_id)
@@ -838,7 +893,8 @@ class Start:
         mode = self.cfg.effective("agent.mode", repo_id=repo_id, flag=self.req.mode)
         if self.origin is not None:
             return mode, self.origin.unattended
-        return mode, preconditions.is_unattended(mode, self.svc.actor)
+        # ``start --auto`` is always unattended, whoever the actor is (Unattended runs)
+        return mode, self.req.auto or preconditions.is_unattended(mode, self.svc.actor)
 
     def _check_reporter(
         self, ticket: Mapping[str, Any], board: Mapping[str, Any], me: str | None
@@ -1337,6 +1393,9 @@ class Start:
             if req.board is not None:
                 queue_board = self.data["boards"][req.board].get("queue_board")
                 args += ["--board", queue_board]
+            query = refused_query(req.refused_keys)
+            if query is not None:
+                args += ["--query", query]
         if self.data["claim"]["ttl"] is not None:
             args += ["--ttl", str(self.data["claim"]["ttl"])]
         result, outcome = self._call(
@@ -1354,13 +1413,26 @@ class Start:
                     12, "lower_failed", "ticket-queue named no ticket", tool="ticket-queue"
                 )
             site, key = str(claim["site"]), str(claim["key"])
-            self._check_board_flag(site)
             work_id = f"{site}:{key}"
-        conn = self._read_conn()
-        item = workstore.load_item(conn, work_id) if conn is not None else None
-        restart = self._restart_check(item, key)
-        cand = Candidate(site, key, work_id, claim, data.get("renewed"), item, restart)
-        prep = self.evaluate(cand)
+            if keys.is_key(key):  # the scan loop names this key if the ticket is refused
+                self.candidate = Candidate(site, key, work_id, claim, None, None, False)
+        try:
+            if req.key is None:
+                self._check_board_flag(site)
+            conn = self._read_conn()
+            item = workstore.load_item(conn, work_id) if conn is not None else None
+            restart = self._restart_check(item, key)
+            cand = Candidate(site, key, work_id, claim, data.get("renewed"), item, restart)
+            prep = self.evaluate(cand)
+        except Failure as exc:
+            if req.auto:  # nothing was claimed: the decision the run would have made
+                exc.decision = decide(
+                    self._failure_outcome(exc),
+                    auto=True,
+                    transient=exc.transient,
+                    retryable=exc.retryable,
+                )
+            raise
         return self._output(
             prep,
             work=None,
@@ -1452,7 +1524,7 @@ class Start:
             title=prep.title,
             actor=self.svc.actor,
             human=self.svc.human,
-            tty=self.svc.tty,
+            tty=self.svc.tty and not self.req.auto,  # ``--auto`` never prompts
             yes=self.req.yes,
             rule_confirm=self.cfg.rule_confirm({"confirm": prep.rule.confirm}),
             gate_allows=gate,
