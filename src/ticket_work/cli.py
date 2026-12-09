@@ -17,7 +17,7 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__, jobspec, pending, pendingcmd, prune, readside, start
+from . import __version__, autoscan, jobspec, pending, pendingcmd, prune, readside, start
 from .config import ConfigError
 from .context import Context, ContextError, build_context
 from .hooks import Hooks
@@ -480,17 +480,9 @@ def build_start_services(
 
 def _start(args: argparse.Namespace) -> int:
     context: Context = args.context
-    if args.auto:
-        return _fail(
-            EXIT_INTERNAL,
-            "internal",
-            "start --auto is not implemented yet",
-            reason="not_implemented",
-            details={"todo": "#28"},
-            as_json=args.json,
-        )
     request = start.StartRequest(
         key=args.key,
+        auto=args.auto,
         board=args.board,
         skill=args.skill,
         mode=args.mode,
@@ -510,6 +502,8 @@ def _start(args: argparse.Namespace) -> int:
 def _run_start(
     services: start.Services, request: start.StartRequest, args: argparse.Namespace
 ) -> int:
+    if request.auto:
+        return _run_runner(lambda: autoscan.run(services, request), args)
     return _run_runner(lambda: start.Start(services, request).run(), args)
 
 
