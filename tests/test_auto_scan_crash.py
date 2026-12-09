@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from tests.autofix import capacity, claims, stranger
+from tests.claimfix import next_answer
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env
 from tests.startfix import INSTANCE, StartEnv, make_env
@@ -45,6 +46,29 @@ def arm(env: StartEnv) -> None:
     claims(env, "DEMO-1", "DEMO-2")
 
 
+def rearm(env: StartEnv) -> None:
+    """The same board after a crash, answered by the query (``nth`` counts the calls of the whole
+    test, so numbered answers would not restart): no query claims DEMO-1, the query that
+    names DEMO-1 claims DEMO-2."""
+    env.fakes.respond("jobsctl", "capacity", payload=capacity(None))
+    stranger(env, "DEMO-1")
+    env.prime(key="DEMO-2")
+    env.fakes.respond(
+        "ticket-queue",
+        "next",
+        sample="next/claim-empty",
+        code=22,
+        argv_has=("key NOT IN ('DEMO-1', 'DEMO-2')",),
+    )
+    env.fakes.respond(
+        "ticket-queue",
+        "next",
+        payload=next_answer("DEMO-2", holder=env.holder),
+        argv_has=("key NOT IN ('DEMO-1')",),
+    )
+    env.fakes.respond("ticket-queue", "next", payload=next_answer("DEMO-1", holder=env.holder))
+
+
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path) -> StartEnv:
     return make_env(monkeypatch, fakes, tmp_path)
@@ -62,8 +86,8 @@ def real_adds(env: StartEnv) -> list[Any]:
 def test_a_crash_in_the_loop_leaves_no_lease_and_the_next_run_starts_one_ticket(
     env: StartEnv, when: str, tool: str, command: str, extra: dict[str, Any]
 ) -> None:
+    env.fakes.crash(when, tool, command, **extra)  # before the answers: the first rule wins
     arm(env)
-    env.fakes.crash(when, tool, command, **extra)
     proc = env.child("--auto", actor="auto:cron")
     assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stderr[-500:])
     assert proc.stdout == "" and "Traceback" not in proc.stderr
@@ -72,7 +96,7 @@ def test_a_crash_in_the_loop_leaves_no_lease_and_the_next_run_starts_one_ticket(
     assert len(real_adds(env)) <= 1
     # the next run: the lease of the dead process is taken over, one ticket is started
     env.fakes.reset_rules()
-    arm(env)
+    rearm(env)
     proc = env.child("--auto", actor="auto:cron")
     assert proc.returncode in (0, 22), (proc.returncode, proc.stdout[-500:], proc.stderr[-500:])
     assert len(real_adds(env)) == 1  # a ticket is started once, across the crash and the rerun
