@@ -31,7 +31,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -45,10 +45,12 @@ from .gateway import Gateway, LowerFailure, LowerResult
 from .hook_payloads import WorkRef, build_payload
 from .jobspec import ours, unique_key
 from .leases import Lease
+from .preconditions import part_incomplete
 from .startseams import RestoreRequest, RestoreResult
 from .statedir import StateError
 from .store import Store
 from .ticketops import (
+    Plan,
     PlanError,
     account_id,
     first_ticket,
@@ -59,6 +61,7 @@ from .ticketops import (
 
 RESTORABLE_PHASES: Final = frozenset({"applying", "starting"})
 FIELDS: Final = "status,assignee,sprints"
+FIELD_PARTS: Final = tuple(FIELDS.split(","))
 TERMINAL_JOB_STATUSES: Final = frozenset({"done", "failed", "canceled"})
 DECISION_ID_RE: Final = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
 REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -78,13 +81,52 @@ class _Defer(Exception):
     """A compare or a revert that cannot be finished now: the call ends ``deferred``."""
 
 
+class _Stop(Exception):
+    """A read that gave a permanent failure: the step ends ``step_failed`` (``step`` says which)."""
+
+    def __init__(self, step: _Step) -> None:
+        super().__init__("step_failed")
+        self.step = step
+
+
 @dataclass
 class _Step:
     """The outcome of one step: ``code`` is a ``restore_failed`` code, or ``None`` for done or
-    nothing to do."""
+    nothing to do. ``step`` (a closed name), ``lower_code`` and ``reason`` (both only when they
+    fit the lower name pattern) go into the attention detail of a failed lower call. ``stale``:
+    the write was refused as stale and the step must be compared again."""
 
     code: str | None = None
-    wrote: bool = False
+    step: str | None = None
+    lower_code: str | None = None
+    reason: str | None = None
+    stale: bool = False
+
+    def detail(self) -> dict[str, str]:
+        out: dict[str, str] = {"code": str(self.code)}
+        for key, value in (
+            ("step", self.step),
+            ("lower_code", self.lower_code),
+            ("reason", self.reason),
+        ):
+            if value is not None:
+                out[key] = value
+        return out
+
+
+def _failed(step: str, result: LowerResult | None = None, code: str = "step_failed") -> _Step:
+    """A failed step; the lower code and reason come from ``result`` (already cut to the lower
+    name pattern by the gateway; checked again here, they go into a stored detail)."""
+    lower_code = reason = None
+    if result is not None:
+        lower = result.failure()
+        lower_code = lower.lower_code if _is_name(lower.lower_code) else None
+        reason = lower.reason if _is_name(lower.reason) else None
+    return _Step(code, step=step, lower_code=lower_code, reason=reason)
+
+
+def _is_name(value: object) -> bool:
+    return isinstance(value, str) and REASON_RE.fullmatch(value) is not None
 
 
 @dataclass
@@ -165,7 +207,8 @@ class StoreRestorer:
           touching anything, so a repeated call is harmless; any other phase raises ``StateError``
           (``state_invalid``) before anything is changed.
         * ``request.release`` is the claim release mode for this restore (``decide(...)`` of the
-          Claim release rules: plain for ticket-work's own crash, transient or retryable causes).
+          Claim release rules: plain for ticket-work's own crash, transient or retryable causes);
+          ``ReleaseMode.NONE`` is refused with ``StateError`` (a restore always ends the claim).
           ``request.cause`` is one of ``apply_failed``, ``outcome_unknown``, ``partial``,
           ``job_key_taken``, ``enqueue_failed``, or ``repair`` (a crashed start found later).
           ``request.error`` is the error envelope body of the failure (``{}`` for ``repair``).
@@ -184,6 +227,8 @@ class StoreRestorer:
         lease = request.lease
         if lease is None or lease.kind != "ticket" or lease.key != request.work_id:
             raise StateError("state_invalid", "a restore needs the ticket lease of its work item")
+        if request.release is ReleaseMode.NONE:
+            raise StateError("state_invalid", "a restore releases the claim: its mode is not none")
         item = workstore.load_item(self.store.conn, request.work_id)
         if item is None:
             raise StateError("state_invalid", "the work item to restore does not exist")
@@ -209,9 +254,13 @@ class StoreRestorer:
             ids=self._decision_ids(item, request),
             board=board,
         )
-        self._cancel_jobs(ctx)  # step 0
-        codes = self._undo(ctx) if self._wants_undo(ctx) else []
-        return self._finish(ctx, codes)
+        failed: list[_Step] = []
+        job_step = self._cancel_jobs(ctx)  # step 0
+        if job_step is not None:
+            failed.append(job_step)
+        if self._wants_undo(ctx):
+            failed += self._undo(ctx)
+        return self._finish(ctx, failed)
 
     def _wants_undo(self, ctx: _Context) -> bool:
         repo = ctx.item["repo"]
@@ -248,15 +297,16 @@ class StoreRestorer:
 
     # --- step 0: jobs ---------------------------------------------------------------------------
 
-    def _cancel_jobs(self, ctx: _Context) -> None:
+    def _cancel_jobs(self, ctx: _Context) -> _Step | None:
         """Cancel the non-terminal job of the item (never the job running this restore, never a
-        job that does not carry the ``owner=ticket-work`` label). ``live`` or any failure to
-        learn or cancel: defer (a runner may be active)."""
+        job that does not carry the ``owner=ticket-work`` label). ``live`` or a transient failure
+        to learn or cancel: defer (a runner may be active). A permanent failure of the lookup is a
+        failed step (the ticket steps still run)."""
         if not self.config.data["jobs"]["enabled"]:
-            return
+            return None
         stored = _json(ctx.item["job"], None)
         if isinstance(stored, dict) and stored.get("foreground") is True:  # pyright: ignore[reportUnknownMemberType]
-            return  # a foreground job is this process or dead: there is no queue job
+            return None  # a foreground job is this process or dead: there is no queue job
         job_id = stored.get("id") if isinstance(stored, dict) else None  # pyright: ignore[reportUnknownMemberType]
         if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
             args = ["show", job_id, "--json"]
@@ -264,16 +314,21 @@ class StoreRestorer:
             args = ["show", f"--unique-key={unique_key(ctx.request.work_id)}", "--json"]
         result, outcome = self._read("jobsctl", args)
         if result.exit_code == 10:
-            return  # no such job: nothing to cancel
+            return None  # no such job: nothing to cancel
+        if not outcome.ok:
+            if outcome.transient:
+                raise _Defer  # the job's state is unknown for now
+            return _failed("job", result)
         data = result.data if isinstance(result.data, dict) else {}
         found = data.get("id")
-        if not outcome.ok or not isinstance(found, str) or not JOB_ID_RE.fullmatch(found):
-            raise _Defer  # the job's state is unknown (or its id is not one to pass on)
-        if data["id"] == self.own_job_id or data.get("status") in TERMINAL_JOB_STATUSES:
-            return
+        if not isinstance(found, str) or not JOB_ID_RE.fullmatch(found):
+            raise _Defer  # an id that is not one to pass on
+        if found == self.own_job_id or data.get("status") in TERMINAL_JOB_STATUSES:
+            return None
         if not ours(data):
-            return
-        self._cancel(ctx, data["id"])
+            return None
+        self._cancel(ctx, found)
+        return None
 
     def _cancel(self, ctx: _Context, job_id: str) -> None:
         args = ["cancel", job_id, "--actor", ctx.request.actor]
@@ -341,9 +396,9 @@ class StoreRestorer:
 
     # --- the live read and the three steps ------------------------------------------------------
 
-    def _undo(self, ctx: _Context) -> list[str]:
-        """Steps 1 to 3 against the live ticket. Returns the ``restore_failed`` codes, in step
-        order (the first one is the attention detail)."""
+    def _undo(self, ctx: _Context) -> list[_Step]:
+        """Steps 1 to 3 against the live ticket. Returns the failed steps, in step order (the
+        first one is the attention detail)."""
         item = ctx.item
         previous = _json(item["previous"], {})
         intent = _json(item["intent"], {})
@@ -354,27 +409,58 @@ class StoreRestorer:
         want_sprint = isinstance(sprint_id, int) and not isinstance(sprint_id, bool)
         if not (want_status or want_assign or want_sprint):
             return []  # the start changed nothing the ticket shows
+        if ctx.board is None:
+            return [_Step("step_failed", step="config")]  # the board left the config: look
         if not self._has_started_rule(ctx):
-            return ["step_failed"]  # the board is gone from the config: a human must look
-        ticket = self._live(ctx)
+            return []  # a board with no ``started.to``: steps 1 to 3 are skipped
+        try:
+            ticket = self._live(ctx)
+        except _Stop as stop:
+            return [stop.step]
         if ticket is None:
-            return ["step_failed"]  # the ticket is gone or hidden: nothing can be compared
-        codes: list[str] = []
+            return [_Step("step_failed", step="read")]  # the ticket is gone or hidden
+        failed: list[_Step] = []
         if want_status:
-            step = self._status_step(ctx, ticket, previous, str(started_status))
+            step = self._compared(
+                ctx, ticket, lambda t: self._status_step(ctx, t, previous, str(started_status))
+            )
             if step.code is not None:
-                codes.append(step.code)
+                failed.append(step)
             if step.code == "status_moved":
-                return codes  # the ticket was moved by someone else: leave assignment and sprint
+                return failed  # the ticket was moved by someone else: leave assignment and sprint
         if want_assign:
-            step = self._assign_step(ctx, ticket)
+            step = self._compared(ctx, ticket, lambda t: self._assign_step(ctx, t))
             if step.code is not None:
-                codes.append(step.code)
+                failed.append(step)
         if want_sprint:
-            step = self._sprint_step(ctx, ticket, previous, int(sprint_id))  # pyright: ignore[reportArgumentType]
+            step = self._compared(
+                ctx,
+                ticket,
+                lambda t: self._sprint_step(ctx, t, previous, int(sprint_id)),  # pyright: ignore[reportArgumentType]
+            )
             if step.code is not None:
-                codes.append(step.code)
-        return codes
+                failed.append(step)
+        return failed
+
+    def _compared(
+        self, ctx: _Context, ticket: dict[str, Any], run: Callable[[dict[str, Any]], _Step]
+    ) -> _Step:
+        """Run one step against ``ticket``. A write refused as stale means the ticket changed
+        after the plan: the live ticket is read and the whole compare made again, once; a plan is
+        never applied to a ticket that was not compared."""
+        step = run(ticket)
+        if not step.stale:
+            return step
+        try:
+            fresh = self._live(ctx)
+        except _Stop as stop:
+            return stop.step
+        if fresh is None:
+            return _Step("step_failed", step="read")
+        step = run(fresh)
+        if step.stale:
+            return _Step("step_failed", step=step.step)
+        return step
 
     def _has_started_rule(self, ctx: _Context) -> bool:
         board = ctx.board
@@ -389,22 +475,24 @@ class StoreRestorer:
         return rule is not None and bool(rule.to)
 
     def _live(self, ctx: _Context) -> dict[str, Any] | None:
-        """The live ticket (``None`` when it is gone or hidden); anything unclear defers."""
+        """The live ticket (``None`` when it is gone or hidden). A transient failure or anything
+        unclear defers; a permanent failure of the read stops the step (``_Stop``)."""
         result, outcome = self._read(
             "ticketctl", ["get", ctx.key, "--site", ctx.site, "--fields", FIELDS, "--json"]
         )
         if result.exit_code == 10:
             return None
         if not outcome.ok:
-            raise _Defer  # a failure that does not say the ticket is gone: compare later
+            if outcome.transient:
+                raise _Defer  # compare later
+            raise _Stop(_failed("read", result))
         ticket = first_ticket(result.data)
         if ticket is None:
             raise _Defer
-        incomplete = ticket.get("incomplete")
-        if isinstance(incomplete, list) and any(
-            isinstance(name, str) and name in FIELDS.split(",")
-            for name in incomplete  # pyright: ignore[reportUnknownVariableType]
-        ):
+        raw = ticket.get("incomplete")
+        unreadable = not isinstance(raw, list) or not all(isinstance(i, str) for i in raw)  # pyright: ignore[reportUnknownVariableType]
+        names = frozenset(i for i in (raw if isinstance(raw, list) else []) if isinstance(i, str))  # pyright: ignore[reportUnknownVariableType]
+        if any(part_incomplete(names, unreadable, part) for part in FIELD_PARTS):
             raise _Defer  # a field of the compare could not be read
         return ticket
 
@@ -413,41 +501,46 @@ class StoreRestorer:
         ctx: _Context,
         args: Sequence[str],
         *,
+        step: str,
+        expected: Callable[[Plan], bool],
         live_status: str | None = None,
     ) -> _Step:
-        """Plan (``--dry-run``), then apply the plan (``--yes --expect-plan``) under an attempt.
-        A stale plan is planned once more; an unknown outcome is re-sent once with the same plan
-        (a landed write answers ``unchanged``)."""
-        for _round in range(2):
-            plan_result, outcome = self._read(
-                "ticketctl", [*self._args(ctx, *args), "--dry-run", "--json"]
-            )
-            if not outcome.ok:
-                return self._failed_step(plan_result, outcome)
-            try:
-                plan = parse_plan(plan_result.data, live_status=live_status)
-            except PlanError:
-                return _Step("step_failed")
-            if plan.empty:
-                return _Step()  # nothing to do
-            apply_args = [
-                *self._args(ctx, *args),
-                "--yes",
-                f"--expect-plan={plan.sha256}",
-                "--json",
-            ]
-            inputs = {"work_id": ctx.request.work_id, "plan_sha256": plan.sha256}
+        """Plan (``--dry-run``), check the plan is the one revert this step means, then apply it
+        (``--yes --expect-plan``) under an attempt. A stale answer ends the pass (the caller
+        compares again); an unknown outcome is re-sent once with the same plan (a landed write
+        answers ``unchanged``)."""
+        plan_result, outcome = self._read(
+            "ticketctl", [*self._args(ctx, *args), "--dry-run", "--json"]
+        )
+        if not outcome.ok:
+            return self._failed_step(plan_result, outcome, step)
+        try:
+            plan = parse_plan(plan_result.data, live_status=live_status)
+        except PlanError:
+            return _Step("step_failed", step=step)
+        if plan.empty:
+            return _Step()  # nothing to do
+        if not expected(plan):
+            return _Step("step_failed", step=step)  # not the revert that was asked for
+        apply_args = [
+            *self._args(ctx, *args),
+            "--yes",
+            f"--expect-plan={plan.sha256}",
+            "--json",
+        ]
+        inputs = {"work_id": ctx.request.work_id, "plan_sha256": plan.sha256}
+        result = self._send(ctx, apply_args, "ticketctl", inputs)
+        if self._unknown(result):
             result = self._send(ctx, apply_args, "ticketctl", inputs)
             if self._unknown(result):
-                result = self._send(ctx, apply_args, "ticketctl", inputs)
-                if self._unknown(result):
-                    raise _Defer  # it may have landed: compare again at the next call
-            if result.exit_code == 0:
-                return _Step(wrote=True)
-            if self._stale(result):
-                continue  # the ticket changed after the plan: plan against the live ticket again
-            return self._failed_step(result, map_lower(result, CallContext(subject=Subject.NAMED)))
-        return _Step("step_failed")
+                raise _Defer  # it may have landed: compare again at the next call
+        if result.exit_code == 0:
+            return _Step()
+        if self._stale(result):
+            return _Step(step=step, stale=True)
+        return self._failed_step(
+            result, map_lower(result, CallContext(subject=Subject.NAMED)), step
+        )
 
     @staticmethod
     def _unknown(result: LowerResult) -> bool:
@@ -460,13 +553,13 @@ class StoreRestorer:
         lower = result.failure()
         return "stale_ticket" in (lower.reason, lower.lower_code)
 
-    def _failed_step(self, result: LowerResult, outcome: LowerOutcome) -> _Step:
+    def _failed_step(self, result: LowerResult, outcome: LowerOutcome, step: str) -> _Step:
         """The failure of a plan or a write: a transient failure is deferred; a closed reason maps
         to its code; anything else is ``step_failed`` (the flow never guesses another route)."""
         if outcome.transient:
             raise _Defer
         reason = result.failure().reason
-        return _Step(_REASON_CODES.get(reason or "", "step_failed"))
+        return _failed(step, result, _REASON_CODES.get(reason or "", "step_failed"))
 
     # --- step 1: status -------------------------------------------------------------------------
 
@@ -482,20 +575,34 @@ class StoreRestorer:
         if live != started:
             return _Step("status_moved")
         if not isinstance(before, str) or not before:
-            return _Step("step_failed")  # nothing safe to go back to
+            return _Step("step_failed", step="status")  # nothing safe to go back to
         return self._plan_and_apply(
             ctx,
             ["transition", ctx.key, "--site", ctx.site, f"--to={before}", f"--if-status={started}"],
+            step="status",
+            expected=lambda p: (
+                p.action == "transition"
+                and p.kinds == ("transition",)
+                and p.target_status == before
+            ),
             live_status=started,
         )
 
     # --- step 2: assignment ---------------------------------------------------------------------
 
     def _me(self, ctx: _Context) -> str:
-        result, outcome = self._read("ticketctl", ["whoami", "--site", ctx.site, "--json"])
+        """The account of the user, read fresh (``whoami --refresh``): a cached account must not
+        decide whose assignment is cleared."""
+        result, outcome = self._read(
+            "ticketctl", ["whoami", "--site", ctx.site, "--refresh", "--json"]
+        )
+        if not outcome.ok:
+            if outcome.transient:
+                raise _Defer
+            raise _Stop(_failed("assign", result))
         data = result.data if isinstance(result.data, dict) else {}
         value = data.get("account_id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        if not outcome.ok or not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value:
             raise _Defer  # who "we" are is unknown: nothing can be undone safely
         return value
 
@@ -506,10 +613,17 @@ class StoreRestorer:
         live = account_id(assignee)
         if live is None:
             return _Step("assignee_changed")
-        if live != self._me(ctx):
+        try:
+            me = self._me(ctx)
+        except _Stop as stop:
+            return stop.step
+        if live != me:
             return _Step("assignee_changed")
         return self._plan_and_apply(
-            ctx, ["update", ctx.key, "--site", ctx.site, "--assign", "none"]
+            ctx,
+            ["update", ctx.key, "--site", ctx.site, "--assign", "none"],
+            step="assign",
+            expected=lambda p: p.action == "update" and p.kinds == ("assign",),
         )
 
     # --- step 3: sprint -------------------------------------------------------------------------
@@ -530,22 +644,30 @@ class StoreRestorer:
         board_args = ["--board", str(sprint_board)] if sprint_board else []
         if not before:
             return self._plan_and_apply(
-                ctx, ["sprint", "remove", ctx.key, "--site", ctx.site, *board_args]
+                ctx,
+                ["sprint", "remove", ctx.key, "--site", ctx.site, *board_args],
+                step="sprint",
+                expected=lambda p: p.action == "sprint_remove" and p.kinds == ("sprint_remove",),
             )
         return self._plan_and_apply(
             ctx,
             ["sprint", "add", ctx.key, "--site", ctx.site, *board_args, f"--sprint={before[0]}"],
+            step="sprint",
+            expected=lambda p: (
+                p.action == "sprint_add" and p.kinds == ("sprint_add",) and p.sprint_id == before[0]
+            ),
         )
 
     # --- step 4: release and record -------------------------------------------------------------
 
-    def _finish(self, ctx: _Context, codes: list[str]) -> RestoreResult:
+    def _finish(self, ctx: _Context, failed: list[_Step]) -> RestoreResult:
         """Release the claim, then store the item ``failed`` with the attention, the resolved
         records and the hook, in one transaction. The release comes last because everything
         before it is a compare or a revert that a rerun can redo; after it the claim is gone."""
         item = ctx.item
+        codes = [str(step.code) for step in failed]
         released = True
-        if item["cleanup_claim"] == "held" and ctx.request.release is not ReleaseMode.NONE:
+        if item["cleanup_claim"] == "held":
             released = self.claims.release(
                 ctx.site, ctx.key, ctx.request.release, work_id=ctx.request.work_id
             ).gone
@@ -565,7 +687,7 @@ class StoreRestorer:
                     conn,
                     ctx.request.work_id,
                     "restore_failed",
-                    codes[0],
+                    failed[0].detail(),
                     actor=ctx.request.actor,
                     state_dir=self.state_dir,
                 )
@@ -580,7 +702,7 @@ class StoreRestorer:
                 key=ctx.key,
                 phase="failed",
                 actor=ctx.request.actor,
-                decision_ids=list(ctx.request.decision_ids),
+                decision_ids=list(ctx.ids),
             )
             enqueue_start_failed(
                 conn, ref, reason=reason, restore_state=state, state_dir=self.state_dir

@@ -5,6 +5,7 @@ and a direct call of the restorer with a ticket lease (the way the Repair step c
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,12 +83,15 @@ def live(
     status: str = "In Progress",
     assignee: str | None = ME,
     sprints: list[dict[str, Any]] | None = None,
+    validate: bool = True,
     **over: Any,
 ) -> None:
     """The ticket the restore reads (the answer of the restore's own ``get``: its ``--fields``
     differ from the start's)."""
     doc = ticket_doc(KEY, status=status, assignee=assignee, sprints=sprints or [], **over)
-    env.fakes.respond("ticketctl", "get", payload=doc, argv_has=(FIELDS,), first=True)
+    env.fakes.respond(
+        "ticketctl", "get", payload=doc, argv_has=(FIELDS,), first=True, validate=validate
+    )
     env.fakes.respond("ticketctl", "whoami", sample="whoami/provider", first=True)
     no_job(env)
 
@@ -95,6 +99,13 @@ def live(
 def no_job(env: StartEnv) -> None:
     """``jobsctl show --unique-key`` finds no job."""
     env.fakes.fail_error("jobsctl", 10, "not_found", "no such job", "show", first=True)
+
+
+def assign_plan(sha: str = SHA_A) -> dict[str, Any]:
+    """The dry-run plan of ``update KEY --assign none``: one assign step."""
+    doc = plan_doc("update", [{"kind": "assign", "account": "none"}], sha)
+    doc["changes"] = [{"name": "assignee", "from": ME, "to": None}]
+    return doc
 
 
 def revert_plans(env: StartEnv, *, first: bool = True) -> None:
@@ -119,7 +130,7 @@ def revert_plans(env: StartEnv, *, first: bool = True) -> None:
     f.respond(
         "ticketctl",
         "update",
-        sample="plan/update",
+        payload=assign_plan(),
         argv_has=("--dry-run",),
         first=first,
     )
@@ -153,6 +164,32 @@ def revert_plans(env: StartEnv, *, first: bool = True) -> None:
 def writes(env: StartEnv, *command: str) -> list[Any]:
     """The ``--yes`` calls of ``command`` that carry no start plan (the revert writes)."""
     return [c for c in env.calls("ticketctl", *command) if "--yes" in c.argv]
+
+
+def tool_calls(env: StartEnv, tool: str) -> list[Any]:
+    """Every call of ``tool`` whatever its command (``StartEnv.calls(tool)`` with no command only
+    matches a call with an empty command line, so it is always empty)."""
+    return env.fakes.calls(tool)
+
+
+def write_calls(env: StartEnv) -> list[Any]:
+    """Every ticket or job write a sibling received: a ``--yes`` call, a job cancel or add (the
+    claim release is a write of ticket-queue and is counted by ``released``)."""
+    return [
+        c
+        for c in env.fakes.calls()
+        if "--yes" in c.argv or c.tool == "jobsctl" and c.command in (("cancel",), ("add",))
+    ]
+
+
+def argv_value(argv: Sequence[str], flag: str) -> str | None:
+    """The value after ``flag`` (``--flag value``), or of ``--flag=value``."""
+    for index, token in enumerate(argv):
+        if token == flag and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith(f"{flag}="):
+            return token.partition("=")[2]
+    return None
 
 
 @dataclass
@@ -218,10 +255,14 @@ __all__ = [
     "SHA_S",
     "SHA_T",
     "live",
+    "argv_value",
+    "assign_plan",
     "no_job",
     "restore_direct",
     "revert_plans",
     "seed_item",
     "sprint",
+    "tool_calls",
+    "write_calls",
     "writes",
 ]

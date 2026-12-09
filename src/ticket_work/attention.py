@@ -27,6 +27,7 @@ Detail shapes (the schemas leave the object open; these are ticket-work's choice
 from __future__ import annotations
 
 import enum
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -70,6 +71,10 @@ RESTORE_FAILED_CODES: Final = (
     "sprint_closed",
     "step_failed",
 )
+# The closed ``step`` of a restore failure (where the flow stopped) and the pattern of the lower
+# code and reason that may accompany it (the pattern of an error code and reason in defs.json).
+RESTORE_FAILED_STEPS: Final = ("job", "read", "config", "status", "assign", "sprint")
+LOWER_NAME_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 TEXT_LIMIT: Final = 128
 MAX_IDS: Final = 64
 
@@ -90,12 +95,18 @@ def check_reason(reason: object) -> str:
 
 # --- details ------------------------------------------------------------------------------------
 
-# reason -> {key: (kind, required)}; kind is ``text``, ``event``, ``restore`` or ``ids``.
+# reason -> {key: (kind, required)}; kind is ``text``, ``reason``, ``event``, ``restore``,
+# ``restore_step``, ``lower_name`` or ``ids``.
 _SHAPES: Final[dict[str, dict[str, tuple[str, bool]]]] = {
     "rule_failed": {"event": ("event", True), "reason": ("reason", True)},
     "candidate_link": {"pr_ids": ("ids", True)},
     "superseded": {"pr_ids": ("ids", False)},
-    "restore_failed": {"code": ("restore", True)},
+    "restore_failed": {
+        "code": ("restore", True),
+        "step": ("restore_step", False),
+        "lower_code": ("lower_name", False),
+        "reason": ("lower_name", False),
+    },
     "teardown_refused": {"code": ("text", False), "holders": ("ids", False)},
     "sync_failed": {"step": ("text", False), "code": ("text", False)},
 }
@@ -125,6 +136,14 @@ def _value(kind: str, value: object) -> object:
     if kind == "restore":
         if not isinstance(value, str) or value not in RESTORE_FAILED_CODES:
             raise AttentionError("invalid_detail", "not a restore failure code")
+        return value
+    if kind == "restore_step":
+        if not isinstance(value, str) or value not in RESTORE_FAILED_STEPS:
+            raise AttentionError("invalid_detail", "not a restore step")
+        return value
+    if kind == "lower_name":
+        if not isinstance(value, str) or LOWER_NAME_RE.fullmatch(value) is None:
+            raise AttentionError("invalid_detail", "not a lower code or reason")
         return value
     if not isinstance(value, (list, tuple, set, frozenset)):
         raise AttentionError("invalid_detail", "a detail id list is not a list")

@@ -79,7 +79,16 @@ WINDOWS = [
     ("after-get", "after", "ticketctl", "get", (FIELDS,), ("In Progress", ME, [7])),
     ("before-status-write", "before", "ticketctl", "transition", REVERT, ("In Progress", ME, [7])),
     ("after-status-write", "after", "ticketctl", "transition", REVERT, ("To Do", ME, [7])),
+    ("before-assign-write", "before", "ticketctl", "update", ("--yes",), ("To Do", ME, [7])),
     ("after-assign-write", "after", "ticketctl", "update", ("--yes",), ("To Do", None, [7])),
+    (
+        "before-sprint-write",
+        "before",
+        "ticketctl",
+        "sprint remove",
+        ("--yes",),
+        ("To Do", None, [7]),
+    ),
     (
         "after-sprint-write",
         "after",
@@ -164,6 +173,31 @@ def test_a_restore_killed_after_the_job_was_canceled_is_finished_by_a_later_proc
     assert result.state == "done"
     # the job was already canceled: it is not canceled again
     assert len([c for c in env.fakes.calls("jobsctl") if c.command == ("cancel",)]) == 1
+
+
+def test_a_restore_killed_before_the_job_was_canceled_is_finished_by_a_later_process(
+    env: StartEnv,
+) -> None:
+    arm(env)
+    job = json.loads(
+        (Path(__file__).parent / "fakebin/samples/jobsctl/show/held.json").read_text("utf-8")
+    )
+    job.update({"id": "jb-aaaaaa22", "unique_key": f"ticket:{WORK_ID}"})
+    env.fakes.respond("jobsctl", "show", payload=job, first=True, validate=False)
+    env.fakes.crash("before", "jobsctl", "cancel", first=True)
+    killed(env.child(f"main:{KEY}"))
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["restore_state"] == "none"
+    assert not [c for c in env.fakes.calls("jobsctl") if c.command == ("cancel",) and c.exit]
+    env.fakes.reset_rules()
+    live(env, assignee=ME, sprints=[sprint(7)])
+    revert_plans(env)
+    env.fakes.respond("jobsctl", "show", payload=job, first=True, validate=False)
+    result = restore_direct(env)
+    assert result.state == "done" and result.codes == ()
+    canceled = [c for c in env.fakes.calls("jobsctl") if c.command == ("cancel",) and c.exit == 0]
+    assert len(canceled) == 1  # the one the kill cut off never ran; the rerun made it once
+    assert len(answered(env, ("transition",), *REVERT)) == 1
 
 
 def test_a_restore_killed_by_a_hook_after_the_record_leaves_the_event_for_delivery(

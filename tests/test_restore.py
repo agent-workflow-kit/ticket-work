@@ -13,14 +13,20 @@ import pytest
 from tests.fakes import FakeTools
 from tests.helpers import validate_against
 from tests.restorefix import (
+    FIELDS,
     OTHER,
+    SHA_A,
+    SHA_P,
     SHA_R,
+    argv_value,
     live,
     no_job,
     restore_direct,
     revert_plans,
     seed_item,
     sprint,
+    tool_calls,
+    write_calls,
     writes,
 )
 from tests.startfix import (
@@ -33,9 +39,13 @@ from tests.startfix import (
     plan_doc,
     result_doc,
     sample,
+    ticket_doc,
 )
 from tests.test_start_apply import SPRINT_STARTED, error_of, first_write_error, unknown_outcome
+from ticket_work import workstore
 from ticket_work.claims import ReleaseMode
+from ticket_work.gateway import Gateway, LowerFailure
+from ticket_work.restore import StoreRestorer
 from ticket_work.startseams import RestoreRequest
 from ticket_work.statedir import StateError
 
@@ -121,9 +131,11 @@ def test_an_unchanged_ticket_is_reverted_and_the_claim_released_last(env: StartE
 
 def test_a_start_that_changed_nothing_the_ticket_shows_only_ends_the_item(env: StartEnv) -> None:
     seed_item(env, started_status=None, intent={"assign": False, "sprint_id": None})
+    no_job(env)
     result = restore_direct(env)
     assert result.state == "done"
-    assert env.calls("ticketctl") == [] and len(released(env)) == 1
+    assert tool_calls(env, "ticketctl") == [] and write_calls(env) == []
+    assert len(released(env)) == 1
     ended(env, "done")
 
 
@@ -144,7 +156,7 @@ def test_a_status_moved_by_someone_else_is_left_and_flagged_and_skips_the_rest(
     revert_plans(env)
     result = restore_direct(env)
     assert result.state == "failed" and result.codes == ("status_moved",)
-    assert [c for c in env.calls("ticketctl") if "--yes" in c.argv] == []  # nothing written
+    assert write_calls(env) == []  # nothing written
     ended(env, "failed")
     assert [(a["reason"], a["detail"]) for a in attention(env)] == [
         ("restore_failed", {"code": "status_moved"})
@@ -249,7 +261,15 @@ def test_a_closed_previous_sprint_cannot_be_restored(env: StartEnv) -> None:
     result = restore_direct(env)
     assert result.codes == ("sprint_closed",)
     assert [(a["reason"], a["detail"]) for a in attention(env)] == [
-        ("restore_failed", {"code": "sprint_closed"})
+        (
+            "restore_failed",
+            {
+                "code": "sprint_closed",
+                "step": "sprint",
+                "lower_code": "sprint_closed",
+                "reason": "sprint_closed",
+            },
+        )
     ]
 
 
@@ -267,8 +287,9 @@ def test_a_gone_or_hidden_ticket_is_flagged_and_nothing_is_written(env: StartEnv
     )
     result = restore_direct(env)
     assert result.state == "failed" and result.codes == ("step_failed",)
-    assert [c for c in env.calls("ticketctl") if "--yes" in c.argv] == []
+    assert write_calls(env) == []
     ended(env, "failed")
+    assert attention(env)[0]["detail"] == {"code": "step_failed", "step": "read"}
 
 
 @pytest.mark.parametrize("incomplete", ["status", "assignee", "sprints"])
@@ -277,7 +298,7 @@ def test_a_field_the_read_could_not_give_defers_the_restore(env: StartEnv, incom
     live(env, sprints=[], incomplete=[incomplete])
     revert_plans(env)
     assert restore_direct(env).state == "deferred"
-    assert [c for c in env.calls("ticketctl") if "--yes" in c.argv] == []
+    assert write_calls(env) == []
     untouched(env)
 
 
@@ -377,6 +398,9 @@ def test_any_other_lower_failure_of_a_step_is_step_failed(
     result = restore_direct(env)
     assert result.codes == ("step_failed",) and result.state == "failed"
     ended(env, "failed")
+    detail: dict[str, Any] = {"code": "step_failed", "step": "status", "lower_code": code}
+    detail.update(extra)
+    assert attention(env)[0]["detail"] == detail
 
 
 def test_an_unknown_outcome_is_resent_once_with_the_same_plan(env: StartEnv) -> None:
@@ -491,7 +515,7 @@ def test_restore_on_failure_false_only_ends_the_item(
     live(env, sprints=[sprint(7)])
     revert_plans(env)
     assert restore_direct(env).state == "done"
-    assert env.calls("ticketctl") == []
+    assert tool_calls(env, "ticketctl") == [] and write_calls(env) == []
     ended(env, "done")
 
 
@@ -504,7 +528,7 @@ def test_a_repository_override_of_restore_on_failure_wins(
     live(env)
     revert_plans(env)
     assert restore_direct(env).state == "done"
-    assert env.calls("ticketctl") == []
+    assert tool_calls(env, "ticketctl") == [] and write_calls(env) == []
 
 
 def test_a_board_that_left_the_config_is_flagged_and_the_ticket_untouched(
@@ -514,7 +538,8 @@ def test_a_board_that_left_the_config_is_flagged_and_the_ticket_untouched(
     live(env)
     revert_plans(env)
     result = restore_direct(env)
-    assert result.codes == ("step_failed",) and env.calls("ticketctl") == []
+    assert result.codes == ("step_failed",) and tool_calls(env, "ticketctl") == []
+    assert attention(env)[0]["detail"] == {"code": "step_failed", "step": "config"}
 
 
 # --- the claim release and the record -----------------------------------------------------------
@@ -592,7 +617,7 @@ def test_a_restore_without_the_ticket_lease_is_refused_before_anything_happens(
     live(env)
     with pytest.raises(StateError):
         restore_direct(env, hold_lease=False)
-    assert env.calls("ticketctl") == [] and env.row()["phase"] == "applying"  # type: ignore[index]
+    assert tool_calls(env, "ticketctl") == [] and env.row()["phase"] == "applying"  # type: ignore[index]
 
 
 def test_a_lease_of_another_ticket_is_refused(env: StartEnv) -> None:
@@ -631,7 +656,7 @@ def test_a_phase_that_is_not_restored_is_refused(env: StartEnv, phase: str) -> N
     live(env)
     with pytest.raises(StateError):
         restore_direct(env)
-    assert env.calls("ticketctl") == [] and released(env) == []
+    assert tool_calls(env, "ticketctl") == [] and released(env) == []
 
 
 def test_a_missing_item_is_refused(env: StartEnv) -> None:
@@ -658,7 +683,7 @@ def test_a_status_name_that_looks_like_a_flag_is_one_argument(env: StartEnv) -> 
         "ticketctl",
         "transition",
         payload=plan_doc(
-            "transition", [{"kind": "transition", "transition_id": "11", "to": "x"}], SHA_R
+            "transition", [{"kind": "transition", "transition_id": "11", "to": hostile}], SHA_R
         ),
         argv_has=("--dry-run", f"--to={hostile}"),
         first=True,
@@ -669,6 +694,7 @@ def test_a_status_name_that_looks_like_a_flag_is_one_argument(env: StartEnv) -> 
     assert restore_direct(env).state == "done"
     sent = writes(env, "transition")[0].argv
     assert f"--to={hostile}" in sent and "--override-escalation" not in sent
+    assert "--yes --override-escalation" not in sent
 
 
 def test_a_hostile_live_status_is_neither_echoed_nor_reverted(env: StartEnv) -> None:
@@ -818,7 +844,7 @@ def test_without_jobsctl_no_job_is_looked_up(
     live(env)
     revert_plans(env)
     assert restore_direct(env).state == "done"
-    assert env.calls("jobsctl") == []
+    assert tool_calls(env, "jobsctl") == []
 
 
 # --- through start's failure paths --------------------------------------------------------------
@@ -949,12 +975,14 @@ def test_a_job_key_clash_after_both_writes_undoes_status_assignment_and_sprint(
     env.fakes.respond("jobsctl", "add", payload=add_answer(other, created=False), nth=2)
     live(env, sprints=[sprint(7)])
     revert_plans(env)
+    show_job(env, job_doc(labels=[]))  # the job under the key does not carry our label
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 20 and error_of(out)["reason"] == "job_key_taken"
     assert error_of(out)["details"]["restore"] == "done"
     assert len(writes(env, "update")) == 1 and len(writes(env, "sprint", "remove")) == 1
     ended(env, "done", hook=False)
     assert len(released(env)) == 1 and "--failed" in released(env)[0].argv
+    assert env.calls("jobsctl", "show")  # it was looked at
     assert cancels(env) == []  # the clashing job has no owner label: not ours to cancel
 
 
@@ -1011,8 +1039,9 @@ def test_the_post_start_failed_hook_is_delivered_with_the_restore_state(
     payload = json.loads(sink.read_text(encoding="utf-8"))
     validate_against("hooks/post-start-failed.json", payload)
     assert payload["restore_state"] == "done" and payload["phase"] == "failed"
-    assert payload["reason"] == "outcome_unknown" or payload["reason"] is not None
-    assert payload["actor"] == "human:t" and "start-by:human:t" not in payload["decision_ids"]
+    assert payload["reason"] == "lower_failed"  # the code of the error that started the restore
+    assert payload["actor"] == "human:t"
+    assert payload["decision_ids"] == ["start-by:human:t"]  # the ids of the restore's writes
 
 
 def test_a_restored_item_is_restartable_at_once(
@@ -1031,3 +1060,724 @@ def test_a_restored_item_is_restartable_at_once(
     assert code == 0 and out["work"]["phase"] == "starting"
     row = env.row()
     assert row is not None and row["restore_state"] == "none"
+
+
+# --- round 1 review: what the assertions above could not see ------------------------------------
+
+
+def test_the_write_helper_sees_a_write_where_a_bare_tool_name_never_did(env: StartEnv) -> None:
+    """Negative control: ``StartEnv.calls(tool)`` with no command never matches, so an assertion
+    built on it could not fail. ``write_calls`` and ``tool_calls`` can."""
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    assert env.calls("ticketctl") == []  # the vacuous form: true although calls were made
+    assert len(tool_calls(env, "ticketctl")) >= 6
+    assert len(write_calls(env)) == 3
+
+
+def test_the_sprint_revert_names_the_previous_sprint_and_the_board(env: StartEnv) -> None:
+    seed_item(
+        env,
+        started_status=None,
+        intent={"assign": False, "sprint_id": 7},
+        previous={"status": "To Do", "sprint_ids": [5]},
+    )
+    live(env, status="To Do", assignee=None, sprints=[sprint(7)])
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    sent = env.calls("ticketctl", "sprint", "add")
+    assert len(sent) == 2  # the plan and the write
+    assert {c for c in ("--dry-run", "--yes") if any(c in s.argv for s in sent)} == {
+        "--dry-run",
+        "--yes",
+    }
+    for call in sent:
+        assert argv_value(call.argv, "--sprint") == "5"
+        assert argv_value(call.argv, "--board") == "sb"
+
+
+def test_the_sprint_removal_names_the_board(env: StartEnv) -> None:
+    seed_item(env, started_status=None, intent={"assign": False, "sprint_id": 7})
+    live(env, status="To Do", assignee=None, sprints=[sprint(7)])
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    sent = env.calls("ticketctl", "sprint", "remove")
+    assert len(sent) == 2
+    assert all(argv_value(c.argv, "--board") == "sb" for c in sent)
+
+
+def test_every_ticketctl_call_names_the_site_of_the_item(env: StartEnv) -> None:
+    seed_item(
+        env, site="other", intent={"assign": True, "sprint_id": 7}, previous={"status": "To Do"}
+    )
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    calls = tool_calls(env, "ticketctl")
+    kinds = {c.command for c in calls}
+    assert {("get",), ("whoami",), ("transition",), ("update",), ("sprint", "remove")} <= kinds
+    assert len(calls) == 8  # get, whoami, three plans and three writes
+    for call in calls:
+        assert argv_value(call.argv, "--site") == "other", call.argv
+
+
+def test_every_plan_and_write_carries_the_actor_and_all_decision_ids(env: StartEnv) -> None:
+    stored = json.dumps({"decision_ids": ["stored-1", "start-by:human:t"]})
+    seed_item(env, intent={"assign": True, "sprint_id": 7}, settings=stored)
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    show_job(env, job_doc())  # a queued job of ours: its cancel is a write too
+    assert restore_direct(env, actor="auto:sync", decision_ids=("req-1",)).state == "done"
+    expected = ["--decision-id=req-1", "--decision-id=stored-1", "--decision-id=start-by:human:t"]
+    sent = [
+        c
+        for c in env.fakes.calls()
+        if "--yes" in c.argv or "--dry-run" in c.argv or c.command == ("cancel",)
+    ]
+    assert len(sent) == 7  # three plans, three writes, the cancel
+    for call in sent:
+        assert argv_value(call.argv, "--actor") == "auto:sync", call.argv
+        assert [a for a in call.argv if a.startswith("--decision-id=")] == expected
+    assert restore_records(env)[0]["decision_id"] == ["req-1", "stored-1", "start-by:human:t"]
+
+
+def test_the_starter_fallback_decision_id_is_added_when_no_starter_is_named(
+    env: StartEnv,
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    assert restore_direct(env, actor="auto:sync", decision_ids=("req-1",)).state == "done"
+    sent = writes(env, "transition")[0].argv
+    assert [a for a in sent if a.startswith("--decision-id=")] == [
+        "--decision-id=req-1",
+        "--decision-id=start-by:auto:sync",
+    ]
+
+
+def test_decision_ids_are_checked_deduplicated_and_capped_at_sixteen(env: StartEnv) -> None:
+    seed_item(
+        env,
+        started_status=None,
+        intent={"assign": False, "sprint_id": None},
+        settings=json.dumps({"decision_ids": ["ok-1", 5, "bad id", "x" * 129]}),
+    )
+    show_job(env, job_doc())
+    ids = ("dup", "dup", "bad id", "x" * 129, *(f"id-{i}" for i in range(20)))
+    assert restore_direct(env, decision_ids=ids).state == "done"
+    got = [a.partition("=")[2] for a in cancels(env)[0].argv if a.startswith("--decision-id=")]
+    assert got == ["dup", *(f"id-{i}" for i in range(15))]
+
+
+def test_the_hook_carries_the_merged_decision_ids_of_the_writes(env: StartEnv) -> None:
+    stored = json.dumps({"decision_ids": ["stored-1"]})
+    seed_item(
+        env, started_status=None, intent={"assign": False, "sprint_id": None}, settings=stored
+    )
+    restore_direct(env, decision_ids=("req-1",))
+    ((_, payload),) = env.outbox()
+    assert payload["decision_ids"] == ["req-1", "stored-1", "start-by:auto:sync"]
+
+
+def test_a_release_mode_of_none_is_refused_before_anything_happens(env: StartEnv) -> None:
+    seed_item(env)
+    live(env)
+    revert_plans(env)
+    with pytest.raises(StateError):
+        restore_direct(env, release=ReleaseMode.NONE)
+    assert tool_calls(env, "ticketctl") == [] and tool_calls(env, "jobsctl") == []
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["cleanup_claim"] == "held"
+    assert released(env) == []
+
+
+# --- a board with no started target; restore_on_failure false -----------------------------------
+
+
+def without_started_rule(env: StartEnv) -> None:
+    """The board stays in the config but its ``status_map`` has no ``started`` rule."""
+    path = Path(env.cfg)
+    text = path.read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if not line.startswith("      started:")]
+    assert len(lines) == len(text.splitlines()) - 1
+    kept = ["    status_map: {}" if line == "    status_map:" else line for line in lines]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+def test_a_board_without_a_started_target_skips_the_reverts_and_still_ends_the_item(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path)
+    without_started_rule(env)
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    result = restore_direct(env)
+    assert result.state == "done" and result.codes == () and result.claim_released
+    assert tool_calls(env, "ticketctl") == [] and write_calls(env) == []
+    ended(env, "done")
+
+
+def test_a_board_without_a_started_target_still_cancels_the_job_and_releases_the_claim(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path)
+    without_started_rule(env)
+    seed_item(env)
+    show_job(env, job_doc())
+    assert restore_direct(env).state == "done"
+    assert len(cancels(env)) == 1 and len(released(env)) == 1
+    assert tool_calls(env, "ticketctl") == []
+
+
+# --- a stale plan: compare again, never apply a plan to a ticket nobody compared ----------------
+
+
+def stale_write(env: StartEnv, command: str) -> None:
+    env.fakes.fail_error(
+        "ticketctl",
+        20,
+        "stale_ticket",
+        "stale",
+        command,
+        reason="stale_ticket",
+        argv_has=("--yes",),
+        first=True,
+    )
+
+
+def second_read(env: StartEnv, **over: Any) -> None:
+    """The answer of the restore's second ``get`` (the re-read after a stale answer)."""
+    doc = ticket_doc(KEY, **over)
+    env.fakes.respond("ticketctl", "get", payload=doc, argv_has=(FIELDS,), nth=2, first=True)
+
+
+def test_a_stale_assignment_whose_ticket_changed_is_not_reverted(env: StartEnv) -> None:
+    seed_item(env, started_status=None, intent={"assign": True, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    stale_write(env, "update")
+    second_read(env, status="In Progress", assignee=OTHER, sprints=[])
+    result = restore_direct(env)
+    assert result.state == "failed" and result.codes == ("assignee_changed",)
+    assert len(writes(env, "update")) == 1  # the stale one only: the second plan is not applied
+    ended(env, "failed")
+
+
+def test_a_stale_sprint_write_whose_sprints_changed_is_not_reverted(env: StartEnv) -> None:
+    seed_item(env, started_status=None, intent={"assign": False, "sprint_id": 7})
+    live(env, status="To Do", assignee=None, sprints=[sprint(7)])
+    revert_plans(env)
+    stale_write(env, "sprint remove")
+    second_read(env, status="To Do", assignee=None, sprints=[sprint(9)])
+    result = restore_direct(env)
+    assert result.codes == ("sprints_changed",) and result.state == "failed"
+    assert len(writes(env, "sprint", "remove")) == 1
+
+
+def test_a_stale_assignment_whose_ticket_is_already_back_is_done(env: StartEnv) -> None:
+    seed_item(env, started_status=None, intent={"assign": True, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    stale_write(env, "update")
+    second_read(env, status="In Progress", assignee=None, sprints=[])
+    assert restore_direct(env).state == "done"
+    assert len(writes(env, "update")) == 1
+
+
+def test_a_stale_status_whose_ticket_was_moved_meanwhile_is_flagged(env: StartEnv) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    stale_write(env, "transition")
+    second_read(env, status="Done", assignee=ME, sprints=[])
+    result = restore_direct(env)
+    assert result.codes == ("status_moved",)
+    assert len(writes(env, "transition")) == 1
+
+
+def test_a_stale_assignment_plan_twice_is_a_flagged_step(env: StartEnv) -> None:
+    seed_item(env, started_status=None, intent={"assign": True, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    stale_write(env, "update")
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",)
+    assert len(writes(env, "update")) == 2  # each plan was compared against a fresh read first
+    assert len(env.calls("ticketctl", "get")) == 2
+
+
+@pytest.mark.parametrize(
+    ("which", "wrong"),
+    [
+        (
+            "status",
+            plan_doc(
+                "transition", [{"kind": "transition", "transition_id": "3", "to": "Done"}], SHA_R
+            ),
+        ),
+        (
+            "status",
+            plan_doc(
+                "transition",
+                [
+                    {"kind": "assign", "account": "me"},
+                    {"kind": "transition", "transition_id": "11", "to": "To Do"},
+                ],
+                SHA_R,
+            ),
+        ),
+        (
+            "assign",
+            plan_doc(
+                "update",
+                [
+                    {"kind": "assign", "account": "none"},
+                    {"kind": "transition", "transition_id": "3", "to": "Done"},
+                ],
+                SHA_A,
+            ),
+        ),
+        (
+            "assign",
+            plan_doc("update", [{"kind": "assign", "account": "none"}], SHA_A)
+            | {"action": "comment"},
+        ),
+        ("sprint_add", plan_doc("sprint_add", [{"kind": "sprint_add", "sprint": "9"}], SHA_P)),
+        (
+            "sprint_remove",
+            plan_doc("sprint_remove", [{"kind": "sprint_add", "sprint": "7"}], SHA_P),
+        ),
+    ],
+    ids=[
+        "status-target",
+        "status-extra-step",
+        "assign-extra-step",
+        "assign-action",
+        "sprint-add-id",
+        "sprint-remove-kind",
+    ],
+)
+def test_a_plan_that_is_not_the_expected_revert_is_never_applied(
+    env: StartEnv, which: str, wrong: dict[str, Any]
+) -> None:
+    previous = {"status": "To Do", "sprint_ids": [5] if which == "sprint_add" else []}
+    seed_item(
+        env,
+        started_status="In Progress" if which == "status" else None,
+        intent={
+            "assign": which == "assign",
+            "sprint_id": 7 if which.startswith("sprint") else None,
+        },
+        previous=previous,
+    )
+    live(env, assignee=ME, sprints=[sprint(7)])
+    revert_plans(env)
+    command = {
+        "status": "transition",
+        "assign": "update",
+        "sprint_add": "sprint add",
+        "sprint_remove": "sprint remove",
+    }[which]
+    env.fakes.respond(
+        "ticketctl", command, payload=wrong, argv_has=("--dry-run",), first=True, validate=False
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and result.state == "failed"
+    assert write_calls(env) == []
+    assert attention(env)[0]["detail"]["step"] == which.split("_")[0]
+
+
+# --- the live read: what counts as incomplete, what counts as permanent -------------------------
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        ["fields.status"],
+        ["fields.assignee"],
+        ["fields.sprints"],
+        ["sprints.state"],
+        ["sprints.truncated"],
+        ["assignee.account_id"],
+        ["status.invalid_id"],
+        ["title", "sprints"],
+        ["status", 5],
+        "status",
+        {"status": True},
+        None,
+    ],
+    ids=lambda v: repr(v),
+)
+def test_every_spelling_of_an_incomplete_compare_field_defers(
+    env: StartEnv, incomplete: Any
+) -> None:
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, sprints=[], incomplete=incomplete, validate=False)
+    revert_plans(env)
+    assert restore_direct(env).state == "deferred"
+    assert write_calls(env) == []
+    untouched(env)
+
+
+@pytest.mark.parametrize("incomplete", [[], ["title"], ["comments.truncated"], ["fields.title"]])
+def test_an_incomplete_part_the_compare_does_not_use_does_not_defer(
+    env: StartEnv, incomplete: list[str]
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env, incomplete=incomplete)
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    assert len(writes(env, "transition")) == 1
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "code", "extra"),
+    [(11, "vetoed", {}), (22, "invalid_request", {"reason": "invalid_value"})],
+)
+def test_a_permanent_failure_of_the_live_read_is_a_flagged_step_not_a_deferral(
+    env: StartEnv, exit_code: int, code: str, extra: dict[str, Any]
+) -> None:
+    seed_item(env)
+    live(env)
+    revert_plans(env)
+    env.fakes.fail_error(
+        "ticketctl", exit_code, code, "no", "get", first=True, argv_has=(FIELDS,), **extra
+    )
+    result = restore_direct(env)
+    assert result.state == "failed" and result.codes == ("step_failed",)
+    assert write_calls(env) == []
+    ended(env, "failed")
+    assert attention(env)[0]["detail"]["step"] == "read"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "code", "extra"),
+    [(11, "vetoed", {}), (22, "invalid_request", {"reason": "invalid_value"})],
+)
+def test_a_permanent_failure_of_whoami_flags_the_assignment_and_the_rest_still_runs(
+    env: StartEnv, exit_code: int, code: str, extra: dict[str, Any]
+) -> None:
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    env.fakes.fail_error("ticketctl", exit_code, code, "no", "whoami", first=True, **extra)
+    result = restore_direct(env)
+    assert result.state == "failed" and result.codes == ("step_failed",)
+    assert len(writes(env, "transition")) == 1 and writes(env, "update") == []
+    assert len(writes(env, "sprint", "remove")) == 1
+    assert attention(env)[0]["detail"]["step"] == "assign"
+
+
+def test_a_permanent_failure_of_the_job_lookup_is_flagged_and_the_ticket_is_still_undone(
+    env: StartEnv,
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    env.fakes.fail_error("jobsctl", 21, "ambiguous", "two jobs", "show", first=True, validate=False)
+    result = restore_direct(env)
+    assert result.state == "failed" and result.codes == ("step_failed",)
+    assert len(writes(env, "transition")) == 1 and cancels(env) == []
+    ended(env, "failed")
+    assert attention(env)[0]["detail"]["step"] == "job"
+
+
+def test_the_whoami_read_is_fresh(env: StartEnv) -> None:
+    """The assignee compare must not rest on a cached account (ticketctl ``whoami --refresh``)."""
+    seed_item(env, intent={"assign": True, "sprint_id": None}, started_status=None)
+    live(env)
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    assert "--refresh" in env.calls("ticketctl", "whoami")[0].argv
+
+
+# --- plans and reads that are not what they should be -------------------------------------------
+
+
+def test_a_garbled_plan_is_a_flagged_step_and_nothing_is_written(env: StartEnv) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    env.fakes.respond(
+        "ticketctl",
+        "transition",
+        payload={"unexpected": True},
+        argv_has=("--dry-run",),
+        first=True,
+        validate=False,
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and write_calls(env) == []
+    ended(env, "failed")
+
+
+def test_an_empty_plan_is_nothing_to_do(env: StartEnv) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    env.fakes.respond(
+        "ticketctl",
+        "transition",
+        payload=plan_doc("transition", [], SHA_R),
+        argv_has=("--dry-run",),
+        first=True,
+    )
+    result = restore_direct(env)
+    assert result.state == "done" and write_calls(env) == []
+    ended(env, "done")
+
+
+def test_a_transient_failure_of_a_plan_defers_everything(env: StartEnv) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        12,
+        "timeout",
+        "slow",
+        "transition",
+        first=True,
+        argv_has=("--dry-run",),
+        retryable=True,
+    )
+    assert restore_direct(env).state == "deferred"
+    assert write_calls(env) == []
+    untouched(env)
+
+
+def test_a_read_that_names_no_ticket_defers(env: StartEnv) -> None:
+    seed_item(env)
+    live(env)
+    revert_plans(env)
+    env.fakes.respond(
+        "ticketctl",
+        "get",
+        payload={"tickets": [], "errors": []},
+        argv_has=(FIELDS,),
+        first=True,
+        validate=False,
+    )
+    assert restore_direct(env).state == "deferred"
+    assert write_calls(env) == []
+    untouched(env)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [{"sprint_ids": []}, {"status": 5, "sprint_ids": []}, {"status": "", "sprint_ids": []}, {}],
+    ids=["missing", "number", "empty", "no-previous"],
+)
+def test_a_stored_previous_status_that_is_not_a_name_is_never_reverted_to(
+    env: StartEnv, previous: dict[str, Any]
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    # ``seed_item`` replaces an empty previous by its default: write the column directly
+    env.store.conn.execute(
+        "UPDATE work_items SET previous = ? WHERE id = ?", (json.dumps(previous), WORK_ID)
+    )
+    env.store.conn.commit()
+    live(env)
+    revert_plans(env)
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",) and result.state == "failed"
+    assert write_calls(env) == []
+    assert attention(env)[0]["detail"]["step"] == "status"
+
+
+def test_two_failed_steps_report_the_first_in_step_order(env: StartEnv) -> None:
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    live(env, assignee=OTHER, sprints=[sprint(9)])
+    revert_plans(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        20,
+        "no_such_transition",
+        "no way back",
+        "transition",
+        reason="no_such_transition",
+        first=True,
+        argv_has=("--dry-run", "--to=To Do"),
+    )
+    result = restore_direct(env)
+    assert result.codes == ("no_such_transition", "assignee_changed", "sprints_changed")
+    assert [a["detail"]["code"] for a in attention(env)] == ["no_such_transition"]
+
+
+# --- the audit of a write ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_reason", "recorded"),
+    [("Bad\n; rm -rf /<script>", "invalid_request"), ("invalid_value", "invalid_value")],
+)
+def test_the_audit_of_a_failed_write_keeps_only_a_clean_reason(
+    env: StartEnv, raw_reason: str, recorded: str
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        22,
+        "invalid_request",
+        "no",
+        "transition",
+        first=True,
+        argv_has=("--yes", "--to=To Do"),
+        reason=raw_reason,
+        validate=False,
+    )
+    result = restore_direct(env)
+    assert result.codes == ("step_failed",)
+    failed = [r for r in restore_records(env) if r["result"] == "failed"]
+    assert len(failed) == 1 and failed[0]["reason"] == recorded and failed[0]["changed"] is False
+    text = (env.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    text += json.dumps(attention(env)) + json.dumps(env.outbox())
+    assert "rm -rf" not in text and "<script>" not in text
+
+
+def test_a_write_that_answers_unchanged_is_recorded_as_not_changing_anything(
+    env: StartEnv,
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    env.fakes.respond(
+        "ticketctl",
+        "transition",
+        payload=result_doc("transition", result="unchanged"),
+        argv_has=("--yes", "--to=To Do"),
+        first=True,
+    )
+    assert restore_direct(env).state == "done"
+    done = [r for r in restore_records(env) if r["result"] == "ok"]
+    assert len(done) == 1 and done[0]["changed"] is False
+
+
+def lower_failure_on_writes(monkeypatch: pytest.MonkeyPatch, *, transient: bool) -> None:
+    real = Gateway.call
+
+    def call(self: Gateway, tool: str, args: Any, **kwargs: Any) -> Any:
+        if "--yes" in args:
+            raise LowerFailure(
+                code="lower_failed", message="cut", tool=tool, details={}, transient=transient
+            )
+        return real(self, tool, args, **kwargs)
+
+    monkeypatch.setattr(Gateway, "call", call)
+
+
+@pytest.mark.parametrize(("transient", "result"), [(True, "unknown"), (False, "failed")])
+def test_a_lower_failure_that_stops_a_write_is_recorded_and_defers(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch, transient: bool, result: str
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    lower_failure_on_writes(monkeypatch, transient=transient)
+    assert restore_direct(env).state == "deferred"
+    assert [r["result"] for r in restore_records(env)] == ["attempted", result]
+    untouched(env)
+
+
+def test_an_item_that_left_its_phase_during_the_restore_is_not_ended(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_item(env, started_status=None, intent={"assign": False, "sprint_id": None})
+
+    def stop(self: StoreRestorer, ctx: Any) -> None:
+        with self.store.transaction(ctx.lease) as conn:
+            workstore.update_item(conn, ctx.request.work_id, phase="stopped")
+
+    monkeypatch.setattr(StoreRestorer, "_cancel_jobs", stop)
+    with pytest.raises(StateError):
+        restore_direct(env)
+    row = env.row()
+    assert row is not None and row["phase"] == "stopped" and row["restore_state"] == "none"
+    assert env.outbox() == [] and attention(env) == []
+
+
+def test_a_failure_inside_the_final_transaction_rolls_everything_back_and_a_rerun_converges(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_item(env, intent={"assign": False, "sprint_id": None})
+    live(env)
+    revert_plans(env)
+    import ticket_work.restore as restore_module
+
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the transaction dies before it commits")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_module, "enqueue_start_failed", boom)
+        with pytest.raises(RuntimeError):
+            restore_direct(env)
+    row = env.row()
+    assert row is not None and row["phase"] == "applying" and row["restore_state"] == "none"
+    assert env.outbox() == [] and len(writes(env, "transition")) == 1
+    # the ticket is back now: the rerun finds nothing to revert
+    env.fakes.reset_rules()
+    live(env, status="To Do")
+    revert_plans(env)
+    assert restore_direct(env).state == "done"
+    assert len(writes(env, "transition")) == 1  # no second revert
+    ended(env, "done")
+
+
+# --- the Repair contract: a confirmed start record under an applying item -----------------------
+
+
+def test_a_confirmed_start_record_with_an_applying_item_is_undone_and_stays_confirmed(
+    env: StartEnv,
+) -> None:
+    from tests.storefix import add_pending
+
+    seed_item(env, intent={"assign": True, "sprint_id": 7})
+    add_pending(env.store, WORK_ID, "pd-aaaaaaaa", action="start", status="confirmed")
+    env.store.conn.commit()
+    live(env, sprints=[sprint(7)])
+    revert_plans(env)
+    show_job(env, job_doc())  # a queued job of ours under the unique key
+    result = restore_direct(env, cause="repair")
+    assert result.state == "done" and result.codes == ()
+    assert len(writes(env, "transition")) == 1 and len(writes(env, "update")) == 1
+    assert len(writes(env, "sprint", "remove")) == 1
+    assert len(cancels(env)) == 1  # the queued job is canceled, never adopted
+    assert env.calls("jobsctl", "add") == []  # and nothing is enqueued
+    assert {p["id"]: p["status"] for p in env.pending()} == {"pd-aaaaaaaa": "confirmed"}
+    ended(env, "done")
+
+
+# --- more of the job step ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_id", ["--force", "jb-AAAAAAAA", "jb-aaaaaa2", "../x"])
+def test_a_stored_job_id_that_is_not_an_id_never_reaches_argv(env: StartEnv, bad_id: str) -> None:
+    seed_item(
+        env,
+        phase="starting",
+        job={"id": bad_id, "status": "queued", "foreground": False},
+        intent={"assign": False, "sprint_id": None},
+    )
+    live(env)
+    revert_plans(env)
+    show_job(env, job_doc())
+    assert restore_direct(env).state == "done"
+    shown = env.calls("jobsctl", "show")[0].argv
+    assert f"--unique-key=ticket:{WORK_ID}" in shown
+    assert all(bad_id not in c.argv for c in tool_calls(env, "jobsctl"))
+
+
+def test_a_foreground_job_has_no_queue_job_to_look_up(env: StartEnv) -> None:
+    seed_item(
+        env,
+        phase="starting",
+        job={"foreground": True},
+        intent={"assign": False, "sprint_id": None},
+    )
+    live(env)
+    revert_plans(env)
+    show_job(env, job_doc())
+    assert restore_direct(env).state == "done"
+    assert tool_calls(env, "jobsctl") == []
