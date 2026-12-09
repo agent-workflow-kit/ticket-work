@@ -33,6 +33,7 @@ from ticket_work import start as start_module
 from ticket_work.startseams import (
     BasicConfirmation,
     ConfirmRequest,
+    DeferredRestore,
     RestoreRequest,
     RestoreResult,
     Verdict,
@@ -804,10 +805,13 @@ def test_an_unknown_outcome_twice_runs_the_restore_flow_and_exits_12(
     assert released(env) == []  # the restore flow releases
 
 
-def test_the_default_restorer_leaves_the_item_for_the_repair_step(
-    env: StartEnv, capsys: pytest.CaptureFixture[str]
+def test_the_deferred_restorer_leaves_the_item_for_the_repair_step(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The seam's safe default (a ``Services`` built by hand); ``new_services`` installs the
+    real restorer (``test_restore.py``)."""
     env.prime()
+    env.customize(monkeypatch, restorer=DeferredRestore())
     unknown_outcome(env.fakes, "transition")
     code, out = env.start(capsys, f"main:{KEY}")
     golden("restore_deferred", out)

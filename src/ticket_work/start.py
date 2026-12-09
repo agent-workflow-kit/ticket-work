@@ -65,6 +65,7 @@ from .jobspec import JobSpec, JobSpecError, build_spec, job_matches, ours
 from .leases import Lease, Leases
 from .readside import CommandError, find_work_ids, parse_typed_key
 from .readside import work_item as render_work_item
+from .restore import StoreRestorer, enqueue_start_failed
 from .sanitize import sanitize_text
 from .startseams import (
     BasicConfirmation,
@@ -114,7 +115,6 @@ ACTIVE_ITEM_PHASES: Final = frozenset({"pending", "applying", "starting", "worki
 DRY_RUN_STORE_ID: Final = "a" * 26
 # ticketctl warning codes that are also start result warnings (schemas/defs.json ``warning``).
 PASS_THROUGH_WARNINGS: Final = frozenset({"assign_skipped", "label_skipped", "lookup_incomplete"})
-FAILED_REASON_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 # --- results and failures -----------------------------------------------------------------------
@@ -2148,17 +2148,13 @@ class Start:
     def _enqueue_start_failed(
         self, conn: sqlite3.Connection, prep: Prepared, reason: str, restore_state: str
     ) -> None:
-        seq = conn.execute(
-            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'outbox'), 0) + 1"
-        ).fetchone()[0]
-        payload = build_payload(
-            "post-start-failed",
+        enqueue_start_failed(
+            conn,
             self._ref(prep, "failed"),
-            reason=reason if FAILED_REASON_RE.fullmatch(reason) else None,
+            reason=reason,
             restore_state=restore_state,
-            dedupe_key=f"{prep.cand.work_id}:start_failed:{seq}",
+            state_dir=self.svc.state_dir,
         )
-        outbox.enqueue(conn, "post-start-failed", payload, state_dir=self.svc.state_dir)
 
     def _restore(self, prep: Prepared, cause: str, failure: Failure) -> Failure:
         """A failure after a write landed (or may have): the restore flow (seam, #27)."""
@@ -2177,6 +2173,7 @@ class Start:
                 release=decision.mode,
                 actor=self.svc.actor,
                 decision_ids=tuple(self.decision_ids),
+                lease=self.lease,
             )
         )
         failure.body["details"] = {**failure.body["details"], "restore": result.state}
@@ -2502,9 +2499,13 @@ def new_services(
     the store)."""
     leases = Leases(store) if store is not None else None
     claims = None
+    restorer: Restorer = DeferredRestore()
     if store is not None:
         claims = Claims.from_config(config, gateway, state_dir, store.holder, actor=actor)
         claims.decision_ids = list(decision_ids)
+        restorer = StoreRestorer(
+            config=config, gateway=gateway, store=store, claims=claims, state_dir=state_dir
+        )
     return Services(
         config=config,
         gateway=gateway,
@@ -2518,6 +2519,7 @@ def new_services(
         decision_ids=list(decision_ids),
         executable=executable,
         confirmation=TtyConfirmation(),
+        restorer=restorer,
     )
 
 
