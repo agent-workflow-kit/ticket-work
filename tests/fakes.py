@@ -90,6 +90,9 @@ class FakeTools:
         crash: str | None = None,
         first: bool = False,
     ) -> None:
+        """Add a rule. ``nth`` counts, over the whole call log (by rule index), the calls that
+        match the rule's tool, command and ``argv_has``: it never restarts, not even after
+        ``reset_rules()``."""
         rule: dict[str, Any] = {
             "tool": tool,
             "command": command.split() if command else None,
@@ -194,7 +197,12 @@ class FakeTools:
         self._add(tool, command, None, nth=nth, argv_has=argv_has, crash=when, first=first)
 
     def reset_rules(self) -> None:
-        """Forget every injected answer and fault (the call log stays)."""
+        """Forget every injected answer and fault (the call log stays).
+
+        ``nth`` of a rule counts the calls of the whole call log that match the rule's filters
+        (by rule index), not the calls since the rule was armed: after ``reset_rules()`` a rule
+        armed again does not restart its count, so a second arming must continue the numbers
+        (or answer by ``argv_has`` instead)."""
         self._rules.clear()
         self._write_rules()
 

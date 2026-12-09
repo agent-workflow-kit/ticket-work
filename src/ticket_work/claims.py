@@ -505,7 +505,9 @@ class Claims:
             return self._claim_result(call)
         entry, trusted = self._find(site, key)
         if entry is not None:
-            return ClaimResult("held", call, _entry_claim(entry), None, None, recovered=True)
+            return ClaimResult(
+                "held", call, _entry_claim(entry, self.holder), None, None, recovered=True
+            )
         return ClaimResult("failed", call, reason=None, recovered=trusted)
 
     def next_claim(
@@ -567,7 +569,9 @@ class Claims:
             # an entry whose age cannot be told might be this call's claim: never drop it silently
             return ClaimResult("failed", call, ambiguous=(*fresh, *undated))
         if len(fresh) == 1:
-            return ClaimResult("held", call, _entry_claim(fresh[0]), None, recovered=True)
+            return ClaimResult(
+                "held", call, _entry_claim(fresh[0], self.holder), None, recovered=True
+            )
         if not fresh:
             return ClaimResult("failed", call, recovered=True)
         return ClaimResult("failed", call, ambiguous=fresh)
@@ -629,7 +633,7 @@ class Claims:
         return ReleaseResult("failed", mode, call)
 
 
-def _entry_claim(entry: Entry) -> dict[str, Any]:
+def _entry_claim(entry: Entry, holder: str) -> dict[str, Any]:
     """A claim object rebuilt from a listing entry (a recovered claim has no answer to copy)."""
 
     def ts(moment: datetime | None) -> str | None:
@@ -639,7 +643,7 @@ def _entry_claim(entry: Entry) -> dict[str, Any]:
         "key": entry.key,
         "site": entry.site,
         "requested_keys": list(entry.requested_keys),
-        "holder": entry.holder,
+        "holder": entry.holder or holder,
         "claimed_at": ts(entry.claimed_at),
         "renewed_at": ts(entry.renewed_at),
         "expires_at": ts(entry.expires_at),
@@ -890,7 +894,7 @@ def _renew_or_retake(
         key = entry.key
         due = entry.state == "moved" or needs_renewal(entry, claims.renew_below, durations.now())
         if not due:
-            _held_again(store, lease, item, _entry_claim(entry), active)
+            _held_again(store, lease, item, _entry_claim(entry, claims.holder), active)
             return
         result = claims.claim(entry.site, key, renew=True, work_id=item.id)
         if result.held:
