@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from tests.claimfix import claim_answer
 from tests.fakes import FakeTools
 from tests.jobfix import JOB, add_job_item, job_object, show_doc
 from tests.repairfix import (
@@ -23,13 +24,15 @@ from tests.repairfix import (
     meta,
     no_agent,
     own_pid_and_start,
+    retried_answer,
     run_repair,
     seed_applying,
     stored_agent,
 )
 from tests.restorefix import live, revert_plans, tool_calls, write_calls
-from tests.startfix import INSTANCE, WORK_ID, StartEnv, make_env
+from tests.startfix import INSTANCE, KEY, WORK_ID, StartEnv, make_env
 from tests.storefix import add_pending
+from ticket_work import attention_store, repair
 from ticket_work.leases import Leases
 from ticket_work.repair import DEFERRAL_LIMIT, DEFERRAL_META
 from ticket_work.store import Store
@@ -250,6 +253,161 @@ def test_a_deferred_item_is_retried_on_every_run(env: StartEnv) -> None:
     assert len(tool_calls(env, "ticketctl")) >= 2  # each run read the ticket again
 
 
+def stale_deferral(env: StartEnv, *, phase: str) -> None:
+    arm(env)
+    env.store.conn.execute("UPDATE work_items SET phase = ?", (phase,))
+    env.store.conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, '2')", (DEFERRAL_META + WORK_ID,)
+    )
+    env.store.conn.commit()
+
+
+@pytest.mark.parametrize("phase", ["failed", "stopped", "working", "merged"])
+def test_a_deferral_count_of_an_item_that_left_applying_is_swept(env: StartEnv, phase: str) -> None:
+    stale_deferral(env, phase=phase)
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + WORK_ID) is None
+
+
+def test_a_deferral_count_of_a_missing_item_is_swept(env: StartEnv) -> None:
+    env.store.conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, '2')", (DEFERRAL_META + "s:GONE-1",)
+    )
+    env.store.conn.commit()
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + "s:GONE-1") is None
+
+
+def test_the_deferral_count_of_an_item_that_is_still_applying_is_kept(env: StartEnv) -> None:
+    arm(env)
+    env.store.conn.execute("UPDATE work_items SET updated = ?", (YOUNG,))
+    env.store.conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, '2')", (DEFERRAL_META + WORK_ID,)
+    )
+    env.store.conn.commit()
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + WORK_ID) == "2"
+
+
+def test_a_repair_mark_of_an_item_that_is_no_longer_applying_is_swept(env: StartEnv) -> None:
+    stale_deferral(env, phase="failed")
+    with env.store.transaction() as conn:
+        attention_store.set_attention(
+            conn,
+            WORK_ID,
+            "sync_failed",
+            {"step": "repair", "code": "agent_unknown"},
+            actor="auto:t",
+            state_dir=env.state_dir,
+        )
+    run_repair(env)
+    assert "sync_failed" not in attention_of(env)
+
+
+def test_the_sweep_leaves_the_mark_of_another_step_alone(env: StartEnv) -> None:
+    stale_deferral(env, phase="failed")
+    other = {"step": "jobs", "code": "job_unreadable"}
+    with env.store.transaction() as conn:
+        attention_store.set_attention(
+            conn, WORK_ID, "sync_failed", other, actor="auto:t", state_dir=env.state_dir
+        )
+    run_repair(env)
+    assert attention_of(env) == {"sync_failed": other}
+
+
+# --- a restore that failed, a mark that must go, an item that blows up ------------------------
+
+
+def test_a_restore_that_failed_is_reported_as_failed_not_restored(env: StartEnv) -> None:
+    from tests.jobfix import RecordingRestorer
+
+    arm(env)
+    restorer = RecordingRestorer("failed")
+    report = run_repair(env, restorer=restorer)
+    assert report.failed == [WORK_ID] and report.restored == []
+    assert [r.cause for r in restorer.requests] == ["repair"]
+    assert meta(env, DEFERRAL_META + WORK_ID) is None  # the restore ended: nothing to count
+
+
+def test_an_agent_unknown_mark_does_not_survive_the_restore_of_a_later_run(
+    env: StartEnv,
+) -> None:
+    seed_applying(env)
+    live(env)
+    revert_plans(env)
+    env.fakes.fail_error("agent-spawn", 12, "internal", "x", "list", first=True, validate=False)
+    run_repair(env)
+    assert attention_of(env) == {"sync_failed": {"step": "repair", "code": "agent_unknown"}}
+    env.fakes.reset_rules()
+    live(env)
+    revert_plans(env)
+    no_agent(env)
+    assert run_repair(env).restored == [WORK_ID]
+    restored(env)
+    assert "sync_failed" not in attention_of(env)
+
+
+def test_an_agent_ran_mark_is_cleared_when_the_restore_ends(env: StartEnv) -> None:
+    seed_applying(env, agent=json.dumps(stored_agent()))
+    live(env)
+    revert_plans(env)
+    agent_ran(env)
+    run_repair(env)
+    assert attention_of(env) == {"sync_failed": {"step": "repair", "code": "agent_ran"}}
+    env.fakes.reset_rules()
+    live(env)
+    revert_plans(env)
+    env.fakes.respond("agent-spawn", "show", payload=show_doc())
+    assert run_repair(env).restored == [WORK_ID]
+    assert "sync_failed" not in attention_of(env)
+
+
+def test_a_restore_that_ends_leaves_an_unrelated_sync_failed_alone(env: StartEnv) -> None:
+    arm(env)
+    other = {"step": "jobs", "code": "job_unreadable"}
+    with env.store.transaction() as conn:
+        attention_store.set_attention(
+            conn, WORK_ID, "sync_failed", other, actor="auto:t", state_dir=env.state_dir
+        )
+        conn.execute("UPDATE work_items SET updated = ?", (OLD,))  # still due
+    assert run_repair(env).restored == [WORK_ID]
+    assert attention_of(env).get("sync_failed") == other
+
+
+def test_an_item_that_raises_does_not_stop_the_others(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm(env)
+    env.store.conn.execute(
+        "INSERT INTO work_items SELECT 'other:DEMO-2', 'other', key, requested_keys, board, "
+        "title, phase, repo, branch, base, claim, previous, intent, start_assignee, "
+        "started_status, last_written_status, run_started_at, steps, job, agent, attention, "
+        "cleanup_teardown, cleanup_claim, restore_state, last_report, last_artifact, "
+        "rejected_claims, merge_wait, settings, run_token, pending_answer, store_id, created, "
+        "updated, plan_sha256, launch_sha256 FROM work_items WHERE id = ?",
+        (WORK_ID,),
+    )
+    env.store.conn.commit()
+    real = repair.agent_state
+
+    def explode(gateway: Any, item: Any, agent_id: Any) -> str:
+        if item["id"] == "other:DEMO-2":
+            raise KeyError("boom")
+        return real(gateway, item, agent_id)
+
+    monkeypatch.setattr(repair, "agent_state", explode)
+    report = run_repair(env)
+    assert report.restored == [WORK_ID]
+    assert [(e["work_id"], e["code"]) for e in report.errors] == [("other:DEMO-2", "repair_failed")]
+    assert "boom" not in json.dumps(report.errors)
+    other_row = env.store.conn.execute(
+        "SELECT phase FROM work_items WHERE id = 'other:DEMO-2'"
+    ).fetchone()
+    assert other_row[0] == "applying"
+    with Leases(env.store).acquire("ticket", "other:DEMO-2", timeout=0):  # the lease was released
+        pass
+
+
 # --- a foreground run whose process is gone -----------------------------------------------------
 
 
@@ -317,6 +475,7 @@ def test_a_dead_foreground_run_whose_agent_ran_is_not_restored(env: StartEnv) ->
     assert write_calls(env) == [] and released(env) == []
     row = env.row()
     assert row is not None and row["phase"] == "starting"
+    assert attention_of(env) == {}  # the Jobs step of sync owns the attention of a dead run
 
 
 def test_a_dead_foreground_run_with_an_unreadable_agent_state_is_not_restored(
@@ -326,6 +485,16 @@ def test_a_dead_foreground_run_with_an_unreadable_agent_state_is_not_restored(
     env.fakes.fail_error("agent-spawn", 12, "internal", "x", "list", first=True, validate=False)
     report = run_repair(env)
     assert report.restored == [] and write_calls(env) == [] and released(env) == []
+    assert report.left == [WORK_ID] and attention_of(env) == {}
+
+
+def test_a_marker_without_a_start_time_and_a_live_pid_is_left_alone(env: StartEnv) -> None:
+    pid, _ = own_pid_and_start(env)
+    foreground(env, foreground_marker(pid, None))
+    no_agent(env)
+    report = run_repair(env)
+    assert report.restored == [] and report.left == [WORK_ID]
+    assert write_calls(env) == [] and released(env) == []
 
 
 def test_a_queue_job_item_in_starting_is_not_a_foreground_item(env: StartEnv) -> None:
@@ -363,9 +532,17 @@ def confirmed_launch(env: StartEnv, *, attempt: int = 2, **details: Any) -> None
             conn, WORK_ID, "job_held", "launch_escalated", actor="auto:t", state_dir=env.state_dir
         )
     held(env)
+    renewable(env)
 
 
-def held(env: StartEnv, *, status: str = "held", attempt: int = 2) -> None:
+def renewable(env: StartEnv) -> None:
+    """The claim of the item is ours and the renewal answers."""
+    env.fakes.respond(
+        "ticket-queue", "claim", payload=claim_answer(KEY, holder=env.holder, renewed=True)
+    )
+
+
+def held(env: StartEnv, *, status: str = "held", attempt: Any = 2) -> None:
     env.fakes.respond(
         "jobsctl",
         "show",
@@ -373,9 +550,7 @@ def held(env: StartEnv, *, status: str = "held", attempt: int = 2) -> None:
         first=True,
         validate=False,
     )
-    env.fakes.respond(
-        "jobsctl", "retry", payload=job_object("queued", attempt=attempt + 1), validate=False
-    )
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(3))
 
 
 def retries(env: StartEnv) -> list[Any]:
@@ -441,6 +616,16 @@ def test_a_record_without_an_attempt_is_not_retried(env: StartEnv) -> None:
     assert retries(env) == []
 
 
+@pytest.mark.parametrize("attempt", [True, "2"], ids=["bool", "string"])
+def test_a_record_whose_attempt_is_not_an_integer_is_not_retried_even_if_the_job_agrees(
+    env: StartEnv, attempt: Any
+) -> None:
+    confirmed_launch(env, attempt=attempt)
+    held(env, attempt=attempt)  # the job reports the very same (non-integer) attempt
+    report = run_repair(env)
+    assert retries(env) == [] and report.retried == []
+
+
 def test_a_newer_open_launch_record_decides_instead(env: StartEnv) -> None:
     confirmed_launch(env)
     add_pending(
@@ -473,15 +658,93 @@ def test_a_job_without_the_owner_label_is_not_retried(env: StartEnv) -> None:
     assert retries(env) == []
 
 
-def test_a_refused_retry_is_reported_and_leaves_record_and_attention(env: StartEnv) -> None:
+def test_a_retry_jobsctl_refuses_is_reported_and_leaves_record_and_attention(
+    env: StartEnv,
+) -> None:
+    """``attempt_mismatch``: the recorded attempt is above the job's last one."""
     confirmed_launch(env)
     env.fakes.fail_error(
-        "jobsctl", 20, "refused", "stale", "retry", first=True, validate=False, reason="stale"
+        "jobsctl",
+        20,
+        "refused",
+        "attempt",
+        "retry",
+        first=True,
+        validate=False,
+        reason="attempt_mismatch",
     )
     report = run_repair(env)
     assert report.retried == [] and [e["code"] for e in report.errors] == ["retry_failed"]
     assert [p["status"] for p in env.pending()] == ["confirmed"]
     assert "job_held" in attention_of(env)
+
+
+def test_a_retry_that_already_landed_is_changed_false_and_is_not_an_error(env: StartEnv) -> None:
+    """jobsctl answers a retry of a stale attempt with exit 0 and ``changed: false``."""
+    confirmed_launch(env)
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(3, changed=False), first=True)
+    report = run_repair(env)
+    assert len(retries(env)) == 1
+    assert report.retried == [] and report.errors == []
+    assert [r["result"] for r in env.audit() if r["action"] == "pending_confirm"] == [
+        "attempted",
+        "ok",
+    ]
+
+
+# --- the claim of a held job's item ---------------------------------------------------------------
+
+
+def claims_made(env: StartEnv) -> list[Any]:
+    return env.calls("ticket-queue", "claim")
+
+
+def test_the_claim_is_renewed_before_a_held_job_is_retried(env: StartEnv) -> None:
+    confirmed_launch(env)
+    report = run_repair(env)
+    (renew,) = claims_made(env)
+    assert "--renew" in renew.argv and report.retried == [WORK_ID]
+    assert renew.seq < retries(env)[0].seq
+
+
+def test_a_lost_claim_means_no_retry_and_the_record_stays_confirmed(env: StartEnv) -> None:
+    confirmed_launch(env)
+    env.fakes.fail_error(
+        "ticket-queue",
+        20,
+        "refused",
+        "not held",
+        "claim",
+        first=True,
+        reason="not_held",
+        validate=False,
+    )
+    report = run_repair(env)
+    assert retries(env) == [] and report.retried == []
+    assert report.claim_lost == [WORK_ID] and report.errors == []
+    assert [p["status"] for p in env.pending()] == ["confirmed"]
+    assert "job_held" in attention_of(env)
+    assert released(env) == []  # the claim is not ours: nothing to release
+
+
+def test_a_diverged_ticket_means_no_retry_and_no_claim_call(env: StartEnv) -> None:
+    confirmed_launch(env)
+    with env.store.transaction() as conn:
+        attention_store.set_attention(
+            conn, WORK_ID, "ticket_diverged", None, actor="auto:t", state_dir=env.state_dir
+        )
+    report = run_repair(env)
+    assert retries(env) == [] and claims_made(env) == []
+    assert report.ticket_diverged == [WORK_ID] and report.retried == []
+    assert [p["status"] for p in env.pending()] == ["confirmed"]
+
+
+def test_an_unanswered_claim_renewal_is_reported_and_nothing_is_retried(env: StartEnv) -> None:
+    confirmed_launch(env)
+    env.fakes.fail_error("ticket-queue", 12, "internal", "x", "claim", first=True, validate=False)
+    report = run_repair(env)
+    assert retries(env) == [] and report.retried == []
+    assert [e["code"] for e in report.errors] == ["claim_unresolved"]
 
 
 def test_an_unreadable_job_is_reported_not_retried(env: StartEnv) -> None:

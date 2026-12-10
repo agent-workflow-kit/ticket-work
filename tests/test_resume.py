@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,11 +30,12 @@ from tests.jobfix import (
     run_entry,
     show_doc,
 )
-from tests.repairfix import build
+from tests.repairfix import build, retried_answer
 from tests.startfix import KEY, WORK_ID, StartEnv, ticket_doc
 from tests.storefix import add_pending
 from ticket_work import attention_store, resume
 from ticket_work.cli import main
+from ticket_work.readside import CommandError
 from ticket_work.resume import Resume, ResumeRequest
 from ticket_work.start import Failure, StartOutput
 from ticket_work.store import Store
@@ -72,6 +74,17 @@ def arm(
         job={"id": JOB, "status": "running", "foreground": False},
         **fields,
     )
+    prime(env, runs=runs, job_status=job_status, claim=claim)
+
+
+def prime(
+    env: StartEnv,
+    *,
+    runs: list[dict[str, Any]] | None = None,
+    job_status: str | None = "failed",
+    claim: bool = True,
+) -> None:
+    """The answers of the siblings for a resume of a parked agent."""
     f = env.fakes
     f.respond(
         "agent-spawn",
@@ -267,6 +280,18 @@ def test_an_unattended_resume_checks_the_reporter_live_and_refuses_a_stranger(
     assert snapshot_of(env) == before
 
 
+def test_a_running_job_is_live_even_when_the_reporter_is_not_trusted(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The order of refusals (interface.md, resume (1)): the stored job before the reporter."""
+    arm(env, job_status="running")
+    env.fakes.respond("ticketctl", "get", payload=ticket_doc(KEY, reporter=STRANGER), first=True)
+    code, out = resume_cli(env, capsys, actor="auto:cron")
+    assert code == 20 and error_of(out)["reason"] == "live"
+    assert env.calls("ticketctl", "get") == []  # the reporter was never read
+    nothing_written(env)
+
+
 def test_an_attended_resume_makes_no_reporter_check(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -359,6 +384,7 @@ def test_a_live_agent_is_refused(
     )
     code, out = resume_cli(env, capsys)
     assert code == 20 and error_of(out)["reason"] == "live"
+    assert error_of(out)["details"] == {"agent_id": AGENT, "job_id": JOB}
     nothing_written(env)
 
 
@@ -521,7 +547,7 @@ def test_a_job_held_with_exit_13_is_retried_with_its_attempt_under_the_same_id(
         first=True,
         validate=False,
     )
-    env.fakes.respond("jobsctl", "retry", payload=job_object("queued", attempt=4), validate=False)
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(4))
     code, out = resume_cli(env, capsys, "--mode", "interactive")
     assert code == 0 and out["job"]["id"] == JOB
     (retry,) = env.calls("jobsctl", "retry")
@@ -556,6 +582,7 @@ def test_a_running_job_is_refused_as_live(
     arm(env, job_status="running")
     code, out = resume_cli(env, capsys)
     assert code == 20 and error_of(out)["reason"] == "live"
+    assert error_of(out)["details"] == {"agent_id": AGENT, "job_id": JOB, "job_status": "running"}
     nothing_written(env)
 
 
@@ -614,6 +641,297 @@ def test_an_identical_existing_job_is_accepted_with_a_warning(
     code, out = resume_cli(env, capsys)
     assert code == 0 and out["job"]["id"] == "jb-existing"
     assert [w["code"] for w in out["warnings"]] == ["existing_job"]
+
+
+def existing_job(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], *, status: str = "queued", **over: Any
+) -> dict[str, Any]:
+    """Make the next ``jobsctl add`` answer ``created: false`` with the job the very same flags
+    create (taken from a real call), changed by ``over``; ``status`` is its status."""
+    from tests.startfix import add_answer, job_for
+
+    code, _ = resume_cli(env, capsys)
+    assert code == 0
+    (real,) = adds(env)
+    job = job_for(real.argv, job_id="jb-existing", status=status)
+    job.update(over)
+    env.fakes.respond(
+        "jobsctl",
+        "add",
+        payload=add_answer(job, created=False),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("jobsctl", "show", payload=job_object("failed"), first=True, validate=False)
+    return job
+
+
+@pytest.mark.parametrize("status", ["running", "starting"])
+def test_an_identical_existing_job_that_is_running_is_live_and_nothing_is_stored(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    arm(env)
+    existing_job(env, capsys, status=status)
+    before = snapshot_of(env)
+    code, out = resume_cli(env, capsys)
+    assert code == 20 and error_of(out)["reason"] == "live"
+    assert error_of(out)["details"] == {
+        "agent_id": AGENT,
+        "job_id": "jb-existing",
+        "job_status": status,
+    }
+    assert snapshot_of(env) == before
+
+
+def test_an_identical_existing_job_held_with_exit_13_is_retried_at_its_attempt(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A crash between ``add`` and the store leaves the job; the next ``resume`` must not dead-end
+    on a job that later became held."""
+    arm(env)
+    existing_job(env, capsys, status="held", hold_reason="exit_13", attempt=3)
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(4))
+    code, out = resume_cli(env, capsys)
+    assert code == 0 and out["job"]["id"] == "jb-existing"
+    (retry,) = env.calls("jobsctl", "retry")
+    assert retry.argv[:4] == ("retry", "jb-existing", "--attempt", "3")
+    assert json.loads(row(env)["job"])["id"] == "jb-existing"
+    assert [w["code"] for w in out["warnings"]] == []
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"status": "held", "hold_reason": "manual", "attempt": 1},
+        {"status": "held", "hold_reason": "escalated", "attempt": 1},
+        {"status": "held", "hold_reason": "exit_13", "attempt": True},
+        {"status": "held", "hold_reason": "exit_13", "attempt": "3"},
+        {"status": "failed"},
+        {"status": "done"},
+    ],
+    ids=["manual", "escalated", "bool-attempt", "str-attempt", "failed", "done"],
+)
+def test_any_other_status_of_an_existing_job_is_job_key_taken(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], over: dict[str, Any]
+) -> None:
+    arm(env)
+    existing_job(env, capsys, **over)
+    before = snapshot_of(env)
+    code, out = resume_cli(env, capsys)
+    assert code == 20 and error_of(out)["reason"] == "job_key_taken"
+    assert env.calls("jobsctl", "retry") == []
+    assert snapshot_of(env) == before
+
+
+def test_an_ours_labeled_existing_job_whose_spec_differs_is_job_key_taken(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arm(env)
+    existing_job(env, capsys, cwd="/somewhere/else")
+    before = snapshot_of(env)
+    code, out = resume_cli(env, capsys)
+    assert code == 20 and error_of(out)["reason"] == "job_key_taken"
+    assert snapshot_of(env) == before
+
+
+def test_an_existing_job_with_the_matching_spec_but_no_owner_label_is_job_key_taken(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arm(env)
+    job = existing_job(env, capsys)
+    labels = [label for label in job["labels"] if label != "owner=ticket-work"]
+    assert labels != job["labels"]
+    from tests.startfix import add_answer
+
+    env.fakes.respond(
+        "jobsctl",
+        "add",
+        payload=add_answer({**job, "labels": labels}, created=False),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("jobsctl", "show", payload=job_object("failed"), first=True, validate=False)
+    before = snapshot_of(env)
+    code, out = resume_cli(env, capsys)
+    assert code == 20 and error_of(out)["reason"] == "job_key_taken"
+    assert snapshot_of(env) == before
+
+
+# --- the retry stores before it calls ----------------------------------------------------------
+
+
+def held_exit_13(env: StartEnv) -> None:
+    env.fakes.respond(
+        "jobsctl",
+        "show",
+        payload=job_object("held", attempt=3, hold_reason="exit_13"),
+        first=True,
+        validate=False,
+    )
+
+
+def test_the_retry_of_a_held_job_stores_the_snapshot_and_the_answer_first(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """The retried job reads the snapshot and the answer from the store: a retry that fails (and
+    is repeated by the next ``resume``) must still find them there."""
+    arm(env, job_status=None, settings={"mode": "headless", "actor": "auto:cron"})
+    held_exit_13(env)
+    env.fakes.fail_error("jobsctl", 12, "internal", "x", "retry", first=True, validate=False)
+    code, _ = resume_cli(
+        env,
+        capsys,
+        "--mode",
+        "interactive",
+        "--prompt-file",
+        str(write(tmp_path, ANSWER.encode("utf-8"))),
+        schema=False,
+    )
+    assert code == 12
+    snap = settings(env)
+    assert snap["actor"] == "human:t" and snap["mode"] == "interactive"
+    assert row(env)["pending_answer"] == ANSWER
+    assert json.loads(row(env)["job"]) == {"id": JOB, "status": "queued", "foreground": False}
+    assert row(env)["run_started_at"] == "2026-12-07T12:00:00Z"
+    assert len(env.calls("jobsctl", "retry")) == 1
+    # the next resume repeats the retry and finds the answer it did not have to be given again
+    held_exit_13(env)
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(4), first=True)
+    assert resume_cli(env, capsys)[0] == 0
+    assert row(env)["pending_answer"] == ANSWER
+
+
+# --- crash windows: a kill, then a second run converges -------------------------------------------
+
+
+def resume_child(env: StartEnv, *, kill_in: str | None = None) -> Any:
+    """``ticket-work resume`` as a child process. ``kill_in`` is ``before:<Resume method>`` or
+    ``after:<Resume method>``: the child SIGKILLs itself there (the fakes arm the other faults)."""
+    from tests.jobfix import child_cli
+
+    if kill_in is None:
+        return child_cli(env, "resume", KEY, actor="human:t")
+    when, _, method = kill_in.partition(":")
+    code = (
+        "import os, signal, sys\n"
+        "from ticket_work import resume\n"
+        f"original = resume.Resume.{method}\n"
+        "def wrapped(self, *a, **k):\n"
+        f"    if {when == 'before'!r}:\n"
+        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    out = original(self, *a, **k)\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    return out\n"
+        f"resume.Resume.{method} = wrapped\n"
+        "from ticket_work.cli import main\n"
+        "sys.exit(main())\n"
+    )
+    import subprocess
+
+    from tests.jobfix import child_environ
+
+    argv = ["--json", "--config", env.cfg, "--actor", "human:t", "resume", KEY]
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *argv],
+        env=child_environ(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def killed_child(child: Any) -> None:
+    try:
+        assert child.wait(timeout=90) == -signal.SIGKILL, child.stderr.read()[-500:]
+    finally:
+        for stream in (child.stdout, child.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def test_a_resume_killed_after_the_claim_is_repeated_by_the_next_one(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arm(env)
+    env.fakes.crash("after", "ticket-queue", "claim", first=True)
+    killed_child(resume_child(env))
+    assert adds(env) == [] and json.loads(row(env)["job"])["id"] == JOB  # nothing was stored
+    env.fakes.reset_rules()
+    prime(env)
+    code, out = resume_cli(env, capsys)
+    assert code == 0 and len(adds(env)) == 1
+    assert json.loads(row(env)["job"])["id"] == out["job"]["id"] != JOB
+
+
+def test_a_resume_killed_after_the_job_was_added_and_before_the_store_converges(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The accepted window (interface.md, resume (5)): the job exists, the store does not say so.
+    The next ``resume`` accepts the identical queued job and stores it; a third changes nothing."""
+    from tests.startfix import add_answer, job_for
+
+    arm(env, run_started_at="2026-12-07T09:00:00Z")
+    env.fakes.crash("after", "jobsctl", "add", first=True)
+    killed_child(resume_child(env))
+    (sent,) = adds(env)
+    assert json.loads(row(env)["job"])["id"] == JOB
+    assert row(env)["run_started_at"] == "2026-12-07T09:00:00Z"  # nothing was stored
+    env.fakes.reset_rules()
+    prime(env)
+    existing = job_for(sent.argv, job_id="jb-ddddeeee", status="queued")
+    env.fakes.respond(
+        "jobsctl",
+        "add",
+        payload=add_answer(existing, created=False),
+        first=True,
+        validate=False,  # built from the argv of a child process: not worth the schema
+    )
+    code, out = resume_cli(env, capsys)
+    assert code == 0 and out["job"]["id"] == "jb-ddddeeee"
+    assert [w["code"] for w in out["warnings"]] == ["existing_job"]
+    assert json.loads(row(env)["job"])["id"] == "jb-ddddeeee"
+    # a second run: the stored job is the queued one and ``add`` finds it again; nothing changes
+    env.fakes.respond(
+        "jobsctl",
+        "show",
+        payload=job_object("queued", job_id="jb-ddddeeee"),
+        first=True,
+        validate=False,
+    )
+    again, out = resume_cli(env, capsys)
+    assert again == 0, out
+    assert out["job"]["id"] == "jb-ddddeeee"
+    stored = json.loads(row(env)["job"])
+    assert stored == {"id": "jb-ddddeeee", "status": "queued", "foreground": False}
+
+
+def test_a_resume_killed_after_the_store_is_idempotent_when_run_again(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.startfix import add_answer, job_for
+
+    arm(env)
+    killed_child(resume_child(env, kill_in="after:_enqueue"))
+    (sent,) = adds(env)
+    stored = json.loads(row(env)["job"])
+    assert stored["foreground"] is False and stored["id"] != JOB  # the store is complete
+    first_snapshot = snapshot_of(env)
+    existing = job_for(sent.argv, job_id=stored["id"], status="queued")
+    env.fakes.respond("jobsctl", "add", payload=add_answer(existing, created=False), first=True)
+    env.fakes.respond(
+        "jobsctl",
+        "show",
+        payload=job_object("queued", job_id=stored["id"]),
+        first=True,
+        validate=False,
+    )
+    code, out = resume_cli(env, capsys)
+    assert code == 0 and out["job"]["id"] == stored["id"]
+    assert json.loads(row(env)["job"]) == stored
+    assert row(env)["settings"] == first_snapshot[0]  # the same snapshot, recomputed
+    assert row(env)["agent"] == first_snapshot[2]
 
 
 # --- without jobsctl: the foreground run -------------------------------------------------------
@@ -683,6 +1001,21 @@ def test_without_jobsctl_an_automatic_actor_is_refused_before_anything_is_stored
     runner = Runner(0)
     output = run_api(env, actor="auto:cron", runner=runner)
     assert isinstance(output, Failure) and output.exit_code == 2
+    assert runner.seen == [] and snapshot_of(env) == before
+
+
+def test_without_jobsctl_an_automatic_actor_is_invalid_combination_before_the_reporter_check(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = make_job_env(monkeypatch, fakes, tmp_path, extra="jobs: {enabled: false}\n")
+    arm(env)
+    env.fakes.respond("ticketctl", "get", payload=ticket_doc(KEY, reporter=STRANGER), first=True)
+    before = snapshot_of(env)
+    runner = Runner(0)
+    output = run_api(env, actor="auto:cron", runner=runner)
+    assert isinstance(output, Failure) and output.exit_code == 2
+    assert output.reason == "invalid_combination"
+    assert env.calls("ticketctl", "get") == []
     assert runner.seen == [] and snapshot_of(env) == before
 
 
@@ -778,6 +1111,50 @@ def test_a_missing_file_a_directory_and_a_symlink_are_refused(
         code, out = resume_cli(env, capsys, "--prompt-file", str(path))
         assert code == 2 and error_of(out)["reason"] == "prompt_file", path
     assert env.fakes.calls() == []
+
+
+def test_an_empty_fifo_with_a_live_writer_is_refused_not_a_crash(tmp_path: Path) -> None:
+    """A non-blocking read of a FIFO nobody has written to returns ``None``, not bytes."""
+    fifo = tmp_path / "answer.fifo"
+    os.mkfifo(fifo)
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # keeps a writer open: the read gets None
+    try:
+        with pytest.raises(CommandError) as caught:
+            resume.read_answer(str(fifo))
+    finally:
+        os.close(writer)
+    assert caught.value.exit_code == 2 and caught.value.reason == "prompt_file"
+
+
+def test_a_fifo_that_holds_an_answer_is_read(tmp_path: Path) -> None:
+    fifo = tmp_path / "answer.fifo"
+    os.mkfifo(fifo)
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(writer, b"from a pipe")
+        assert resume.read_answer(str(fifo)) == "from a pipe"
+    finally:
+        os.close(writer)
+
+
+def test_standard_input_that_is_closed_is_a_refused_answer_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", None)
+    with pytest.raises(CommandError) as caught:
+        resume.read_answer("-")
+    assert caught.value.exit_code == 2 and caught.value.reason == "prompt_file"
+
+
+def test_standard_input_that_is_a_closed_file_is_a_refused_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = io.TextIOWrapper(io.BytesIO(b"x"))
+    stream.close()
+    monkeypatch.setattr(sys, "stdin", stream)
+    with pytest.raises(CommandError) as caught:
+        resume.read_answer("-")
+    assert caught.value.exit_code == 2 and caught.value.reason == "prompt_file"
 
 
 def test_the_answer_is_checked_even_for_a_dry_run(

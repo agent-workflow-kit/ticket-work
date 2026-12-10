@@ -447,7 +447,7 @@
         },
         "details": {
           "type": "object",
-          "description": "Open object. Shapes by reason: precondition_failed {rules, current_status, unknown}; not_linkable {why}; live {agent_id, job_id}; already_started {phase}; unmapped {why}; untrusted_reporter {reporter}; not_active {phase, cleanup?, hold_reason?}; claim_lost {lower_reason}; stale_plan {new_pending}; job_key_taken {job_id}; busy {}; candidates (ambiguous_key); errors (partial_results); problems (validate); lower_error; status (torn_down)."
+          "description": "Open object. Shapes by reason: precondition_failed {rules, current_status, unknown}; not_linkable {why}; live {agent_id, job_id?, job_status?}; already_started {phase}; unmapped {why}; untrusted_reporter {reporter}; not_active {phase, cleanup?, hold_reason?}; claim_lost {lower_reason}; stale_plan {new_pending}; job_key_taken {job_id}; busy {}; candidates (ambiguous_key); errors (partial_results); problems (validate); lower_error; status (torn_down)."
         },
         "tool": {
           "oneOf": [

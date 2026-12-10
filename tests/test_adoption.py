@@ -78,16 +78,49 @@ def test_a_candidate_created_exactly_at_the_run_start_is_accepted(env: StartEnv)
         {"created": "2026-12-07T11:59:59Z"},  # before run_started_at
         {"repo": "host.example/org/other"},
         {"kind": "review"},
-        {"created": None},
         {"agent_id": "not-an-agent-id"},
-        {"worktree": None},
-        {"worktree": {"record_id": "bad", "path": "/w", "owned": True}},
     ],
 )
 def test_a_candidate_that_misses_a_filter_is_not_adopted(
     env: StartEnv, over: dict[str, Any]
 ) -> None:
     candidates(env, agent_object(**over))
+    assert found(env) == Adoption("none")
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"created": None},
+        {"created": "yesterday"},
+        {"created": "2026-12-07T12:00:30"},  # no zone: not comparable with the run start
+        {"worktree": None},
+        {"worktree": {"record_id": "bad", "path": "/w", "owned": True}},
+    ],
+)
+def test_a_candidate_with_our_labels_and_an_unusable_fact_makes_adoption_unknown(
+    env: StartEnv, over: dict[str, Any]
+) -> None:
+    """It may be the agent of this run: never skipped to ``none`` (which licenses a restore)."""
+    candidates(env, agent_object(**over))
+    assert found(env) == Adoption("unknown")
+
+
+def test_a_naive_created_never_raises(env: StartEnv) -> None:
+    candidates(env, agent_object(created="2026-12-07T12:00:30"))
+    assert found(env).result == "unknown"
+
+
+def test_a_naive_run_start_is_unknown(env: StartEnv) -> None:
+    with env.store.transaction() as conn:
+        workstore.update_item(conn, WORK_ID, run_started_at="2026-12-07T12:00:00")
+    assert found(env) == Adoption("unknown")
+
+
+def test_a_candidate_without_our_labels_and_an_unusable_fact_is_still_skipped(
+    env: StartEnv,
+) -> None:
+    candidates(env, agent_object(labels=["ticket=DEMO-2"], created=None, worktree=None))
     assert found(env) == Adoption("none")
 
 
@@ -148,6 +181,58 @@ def test_an_unreadable_worktree_record_is_unknown_not_none(env: StartEnv) -> Non
     env.fakes.respond("agent-spawn", "list", payload={"agents": [agent_object()]}, first=True)
     env.fakes.fail_exit("wtctl", 12, "show")
     assert found(env) == Adoption("unknown")
+
+
+def lists(env: StartEnv) -> list[Any]:
+    return env.calls("agent-spawn", "list")
+
+
+def test_the_first_query_of_an_item_with_a_job_carries_the_job_label(env: StartEnv) -> None:
+    candidates(env, agent_object())
+    assert found(env) == Adoption("adopted", AGENT)
+    first = lists(env)[0].argv
+    assert "job=jb-aaaaaaaa" in first and "ticket=DEMO-2" in first and "owner=ticket-work" in first
+
+
+def test_the_unlabeled_query_is_the_fallback_for_an_agent_of_another_job(env: StartEnv) -> None:
+    """The narrow (job-scoped) query is empty; the fallback finds an agent of an earlier job."""
+    other = agent_object(labels=["ticket=DEMO-2", "owner=ticket-work", "job=jb-bbbbbbbb"])
+    env.fakes.respond(
+        "agent-spawn",
+        "list",
+        payload={"agents": [other]},
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond(
+        "agent-spawn",
+        "list",
+        payload={"agents": []},
+        argv_has=("job=jb-aaaaaaaa",),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("wtctl", "show", payload={**sample("wtctl/show/default"), "branch": BRANCH})
+    assert found(env) == Adoption("adopted", AGENT)
+    assert len(lists(env)) == 2 and "job=jb-aaaaaaaa" not in lists(env)[1].argv
+
+
+def test_an_agent_without_the_job_label_is_not_accepted_by_the_narrow_query(
+    env: StartEnv,
+) -> None:
+    """The narrow query returns an agent that lacks the label it asked for (a lookalike): it is
+    not a candidate; the fallback query finds nothing, so the result is ``none``."""
+    bare = agent_object(labels=["ticket=DEMO-2", "owner=ticket-work"])
+    env.fakes.respond(
+        "agent-spawn",
+        "list",
+        payload={"agents": [bare]},
+        argv_has=("job=jb-aaaaaaaa",),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("wtctl", "show", payload={**sample("wtctl/show/default"), "branch": BRANCH})
+    assert found(env) == Adoption("none")
 
 
 def test_a_failed_list_is_unknown(env: StartEnv) -> None:
@@ -231,3 +316,55 @@ def test_no_stored_id_adopts_then_reads_the_adopted_agent(env: StartEnv) -> None
     candidates(env, agent_object())
     env.fakes.respond("agent-spawn", "show", payload=show_doc(runs=[run_entry(session_phase())]))
     assert state(env, None) == "ran"
+
+
+# --- torn-down agents ----------------------------------------------------------------------------
+
+
+def torn_down_calls(env: StartEnv) -> list[Any]:
+    return [c for c in lists(env) if "--status" in c.argv and "torn_down" in c.argv]
+
+
+def test_none_is_decided_only_after_the_torn_down_agents_were_asked(env: StartEnv) -> None:
+    """``agent-spawn list`` leaves torn-down agents out unless ``--status`` is given."""
+    assert found(env) == Adoption("none")
+    assert len(torn_down_calls(env)) == 1
+    argv = torn_down_calls(env)[0].argv
+    assert "ticket=DEMO-2" in argv and "owner=ticket-work" in argv
+
+
+def test_a_matching_torn_down_agent_makes_adoption_unknown_not_none(env: StartEnv) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "list",
+        payload={"agents": [agent_object(status="torn_down")]},
+        argv_has=("torn_down",),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("wtctl", "show", payload={**sample("wtctl/show/default"), "branch": BRANCH})
+    assert found(env) == Adoption("unknown")
+
+
+def test_a_torn_down_agent_of_another_branch_does_not_block_none(env: StartEnv) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "list",
+        payload={"agents": [agent_object(status="torn_down")]},
+        argv_has=("torn_down",),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond("wtctl", "show", payload={**sample("wtctl/show/default"), "branch": "x"})
+    assert found(env) == Adoption("none")
+
+
+def test_a_failed_torn_down_query_is_unknown(env: StartEnv) -> None:
+    env.fakes.fail_exit("agent-spawn", 12, "list", argv_has=("torn_down",), first=True)
+    assert found(env) == Adoption("unknown")
+
+
+def test_an_adopted_agent_needs_no_torn_down_query(env: StartEnv) -> None:
+    candidates(env, agent_object())
+    assert found(env) == Adoption("adopted", AGENT)
+    assert torn_down_calls(env) == []

@@ -4,6 +4,7 @@ job) and a child process that runs the step with a crash fault armed."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -11,9 +12,9 @@ import sys
 from typing import Any
 
 from tests.helpers import isolated_env
-from tests.jobfix import AGENT, JOB, show_doc
+from tests.jobfix import AGENT, JOB, agent_result, run_entry, show_doc
 from tests.restorefix import REPO, seed_item
-from tests.startfix import INSTANCE, WORK_ID, StartEnv
+from tests.startfix import INSTANCE, WORK_ID, StartEnv, sample
 from ticket_work.config import load_config
 from ticket_work.gateway import Gateway
 from ticket_work.hooks import Hooks
@@ -70,32 +71,26 @@ def no_agent(env: StartEnv) -> None:
 
 def agent_ran(env: StartEnv) -> None:
     """The stored agent has a run that left the launch phase."""
-    outcome = {"phase": "run", "status": "done"}
+    outcome = {**agent_result()["run"], "phase": "session"}  # past the launch phase
     env.fakes.respond(
         "agent-spawn",
         "show",
         payload=show_doc(
-            runs=[
-                {
-                    "run": 1,
-                    "csession_id": "cs-abcdefgh",
-                    "run_kind": "implement",
-                    "mode": "interactive",
-                    "promoted": False,
-                    "auto_resumed": False,
-                    "adopted_at": None,
-                    "ended_at": None,
-                    "first_working_at": None,
-                    "window": None,
-                    "outcome": outcome,
-                }
-            ],
+            runs=[run_entry(outcome)],
             park_reason="done",
             csession_id="cs-abcdefgh",
             attention=None,
         ),
-        validate=False,
     )
+
+
+def retried_answer(attempt: int, *, changed: bool = True) -> dict[str, Any]:
+    """The answer of ``jobsctl retry`` (``schemas/cli/change.json``)."""
+    job = copy.deepcopy(sample("jobsctl/add/default")["job"])
+    job.update(
+        {"id": JOB, "status": "queued", "attempt": attempt, "unique_key": f"ticket:{WORK_ID}"}
+    )
+    return {"changed": changed, "dry_run": False, "job": job}
 
 
 def stored_agent() -> dict[str, Any]:
@@ -125,6 +120,7 @@ from ticket_work.start import new_services
 from ticket_work.statedir import state_dir_path
 from ticket_work.store import Store
 
+{prelude}
 durations.now = lambda: datetime.fromisoformat({now!r})
 config = load_config({cfg!r})
 gateway = Gateway.from_config(config.data)
@@ -147,10 +143,13 @@ print("finished")
 
 
 def repair_child(
-    env: StartEnv, now: str, *, timeout: float = 90
+    env: StartEnv, now: str, *, timeout: float = 90, prelude: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    """The Repair step in a child process with the crash fault armed (``env.fakes.crash``)."""
-    script = CHILD_SCRIPT.format(now=now, cfg=env.cfg, instance=INSTANCE, actor=SYNC_ACTOR)
+    """The Repair step in a child process with the crash fault armed (``env.fakes.crash``) or
+    with ``prelude`` (Python source run before the step, to arm a fault inside ticket-work)."""
+    script = CHILD_SCRIPT.format(
+        now=now, cfg=env.cfg, instance=INSTANCE, actor=SYNC_ACTOR, prelude=prelude
+    )
     child_env = {
         **isolated_env(env.tmp_path),
         "PATH": str(env.fakes.bin),
@@ -204,6 +203,7 @@ __all__ = [
     "no_agent",
     "own_pid_and_start",
     "repair_child",
+    "retried_answer",
     "run_repair",
     "seed_applying",
     "stored_agent",

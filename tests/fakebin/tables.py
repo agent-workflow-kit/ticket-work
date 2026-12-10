@@ -294,7 +294,14 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
             (1, 1), "--attempt --unique-key", "--no-output", alt=("--unique-key", (0, 0), None)
         ),
         ("cancel",): C((0, 1), "--wait-timeout", "--force --all", write=True, open_flags=True),
-        ("retry",): C((0, 1), write=True, open_flags=True),
+        # jobsctl docs/interface.md, ``retry``: ``retry <id> [--top] [--attempt N] [--timeout D]
+        # [--max-retries N] [--kill-grace D]``
+        ("retry",): C(
+            (1, 1),
+            value="--attempt --timeout --max-retries --kill-grace",
+            switch="--top",
+            write=True,
+        ),
         ("resolve",): C((0, 1), write=True, open_flags=True),
         ("capacity",): C(value="--queue"),
     },

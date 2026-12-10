@@ -154,7 +154,8 @@ def agent_object(
             "kind": "implement",
             "created": CREATED,
             "worktree": {"record_id": RECORD, "path": "/work/wt", "owned": True},
-            "labels": [f"ticket={KEY}", "owner=ticket-work"],
+            # the labels agent-spawn gets from the job command (``job=`` is the queue job's id)
+            "labels": [f"ticket={KEY}", "owner=ticket-work", f"job={JOB}"],
         }
     )
     agent.update(over)

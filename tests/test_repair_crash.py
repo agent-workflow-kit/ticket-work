@@ -13,18 +13,24 @@ from typing import Any
 
 import pytest
 
+from tests.claimfix import claim_answer
 from tests.fakes import FakeTools
 from tests.jobfix import JOB, add_job_item, child_cli, job_object
 from tests.repairfix import (
     OLD,
+    YOUNG,
     attention_of,
+    dead_pid,
+    foreground_marker,
+    meta,
     no_agent,
     repair_child,
+    retried_answer,
     run_repair,
     seed_applying,
 )
 from tests.restorefix import FIELDS, live, revert_plans
-from tests.startfix import ME, NOW, WORK_ID, StartEnv, make_env
+from tests.startfix import KEY, ME, NOW, WORK_ID, StartEnv, make_env
 from tests.storefix import add_pending
 from ticket_work import attention_store, workstore
 
@@ -154,10 +160,129 @@ def test_a_repair_killed_after_a_deferral_was_counted_keeps_counting(env: StartE
     assert meta(env, DEFERRAL_META + WORK_ID) is None
 
 
+def renewable(env: StartEnv) -> None:
+    env.fakes.respond(
+        "ticket-queue", "claim", payload=claim_answer(KEY, holder=env.holder, renewed=True)
+    )
+
+
 def arm_calls(env: StartEnv) -> None:
     live(env)
     revert_plans(env)
     no_agent(env)
+
+
+def test_a_foreground_repair_killed_after_the_status_write_is_finished_by_a_later_run(
+    env: StartEnv,
+) -> None:
+    """The PID-gone path: the marker's process is dead, the agent never ran, the revert is cut in
+    two by a kill; the next run finishes it without repeating the write that landed."""
+    seed_applying(env, phase="starting", job=foreground_marker(dead_pid(), "1"), updated=YOUNG)
+    live(env)
+    revert_plans(env)
+    no_agent(env)
+    env.fakes.crash("after", "ticketctl", "transition", argv_has=REVERT, first=True)
+    killed(repair_child(env, NOW.isoformat()))
+    row = env.row()
+    assert row is not None and row["phase"] == "starting" and row["restore_state"] == "none"
+    env.fakes.reset_rules()
+    live(env, status="To Do")
+    revert_plans(env)
+    no_agent(env)
+    report = run_repair(env)
+    assert report.errors == [] and report.restored == [WORK_ID]
+    row = env.row()
+    assert row is not None and row["phase"] == "failed" and row["restore_state"] == "done"
+    assert len(answered(env, "ticketctl", ("transition",), *REVERT)) == 1
+    before = len(env.fakes.calls())
+    assert run_repair(env).restored == [] and len(env.fakes.calls()) == before
+
+
+# --- the transactions of Repair itself: a kill inside one leaves the store as it was ------------
+
+KILL_IN_ATTENTION = """
+import os, signal, sys
+from ticket_work import attention_store
+original = attention_store.{name}
+def wrapped(*args, **kwargs):
+    out = original(*args, **kwargs)
+    if sys._getframe(1).f_code.co_name == {caller!r}:
+        os.kill(os.getpid(), signal.SIGKILL)  # inside the transaction: nothing is committed
+    return out
+attention_store.{name} = wrapped
+"""
+
+
+def test_a_repair_killed_inside_the_mark_transaction_sets_it_at_the_next_run(env: StartEnv) -> None:
+    seed_applying(env)
+    live(env)
+    revert_plans(env)
+    env.fakes.fail_error("agent-spawn", 12, "internal", "x", "list", first=True, validate=False)
+    killed(
+        repair_child(
+            env,
+            NOW.isoformat(),
+            prelude=KILL_IN_ATTENTION.format(name="set_attention", caller="_mark"),
+        )
+    )
+    assert attention_of(env) == {}
+    run_repair(env)
+    assert attention_of(env) == {"sync_failed": {"step": "repair", "code": "agent_unknown"}}
+    before = len(env.fakes.calls())
+    run_repair(env)  # the mark is set again with the same detail: no new hook rows, no more calls
+    assert attention_of(env) == {"sync_failed": {"step": "repair", "code": "agent_unknown"}}
+    assert len(env.fakes.calls()) > before  # the item is still due (the agent is asked again)
+
+
+def test_a_repair_killed_inside_the_deferral_transaction_counts_it_again(env: StartEnv) -> None:
+    from ticket_work.repair import DEFERRAL_META
+
+    arm(env)
+    env.fakes.fail_error("ticketctl", 12, "timeout", "slow", "get", first=True, retryable=True)
+    run_repair(env)
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + WORK_ID) == "2"
+    killed(
+        repair_child(
+            env,
+            NOW.isoformat(),
+            prelude=KILL_IN_ATTENTION.format(name="set_attention", caller="_deferred"),
+        )
+    )
+    assert meta(env, DEFERRAL_META + WORK_ID) == "2" and attention_of(env) == {}  # rolled back
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + WORK_ID) == "3"
+    assert attention_of(env) == {"sync_failed": {"step": "repair", "code": "restore_deferred"}}
+
+
+def test_a_repair_killed_inside_the_settled_transaction_is_swept_by_the_next_run(
+    env: StartEnv,
+) -> None:
+    from ticket_work.repair import DEFERRAL_LIMIT, DEFERRAL_META
+
+    arm(env)
+    env.fakes.fail_error("ticketctl", 12, "timeout", "slow", "get", first=True, retryable=True)
+    for _ in range(DEFERRAL_LIMIT):
+        run_repair(env)
+    assert attention_of(env) != {}
+    env.fakes.reset_rules()
+    arm_calls(env)
+    killed(
+        repair_child(
+            env,
+            NOW.isoformat(),
+            prelude=KILL_IN_ATTENTION.format(name="clear_attention", caller="_clear_marks"),
+        )
+    )
+    row = env.row()
+    assert row is not None and row["phase"] == "failed"  # the restore landed
+    assert meta(env, DEFERRAL_META + WORK_ID) is not None  # the cleanup did not
+    report = run_repair(env)
+    assert report.errors == [] and report.restored == []
+    assert meta(env, DEFERRAL_META + WORK_ID) is None
+    assert "sync_failed" not in attention_of(env)
+    before = len(env.fakes.calls())
+    assert run_repair(env).errors == [] and len(env.fakes.calls()) == before
 
 
 # --- a confirmed launch record whose retry never ran ---------------------------------------------
@@ -196,9 +321,8 @@ def test_a_confirm_killed_before_the_retry_is_finished_by_the_repair_step(env: S
             if stream is not None:
                 stream.close()
     assert [p["status"] for p in env.pending()] == ["confirmed"]
-    env.fakes.respond(
-        "jobsctl", "retry", payload=job_object("queued", attempt=3), first=True, validate=False
-    )
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(3), first=True)
+    renewable(env)
     report = run_repair(env)
     assert report.retried == [WORK_ID] and report.errors == []
     retries = [c for c in env.fakes.calls("jobsctl") if c.command == ("retry",) and c.exit == 0]
@@ -233,6 +357,7 @@ def test_a_repair_killed_during_the_retry_never_retries_a_stale_attempt(env: Sta
     )
     env.store.conn.commit()
     env.fakes.respond("jobsctl", "show", payload=job_object("held", attempt=2), validate=False)
+    renewable(env)
     env.fakes.crash("after", "jobsctl", "retry", first=True)
     killed(repair_child(env, NOW.isoformat()))
     env.fakes.reset_rules()

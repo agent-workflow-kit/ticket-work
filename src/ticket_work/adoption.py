@@ -40,12 +40,15 @@ class Adoption:
 
 
 def _moment(value: object) -> datetime | None:
+    """An ISO timestamp with a time zone; anything else (also a naive one, which cannot be
+    compared with the zoned run start) is ``None``."""
     if not isinstance(value, str) or len(value) > 40:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return moment if moment.tzinfo is not None else None
 
 
 def _keys_of(item: sqlite3.Row) -> list[str]:
@@ -83,21 +86,10 @@ def adopt(gateway: Gateway, item: sqlite3.Row) -> Adoption:
         queries = ([f"job={job_id}"] if job_id else []) + [None]
         for extra in queries:
             labels = [f"ticket={key}", "owner=ticket-work"] + ([extra] if extra else [])
-            args = ["list"]
-            for label in labels:
-                args += ["--label", label]
-            args.append("--json")
-            try:
-                result = gateway.call("agent-spawn", args, check=False)
-            except LowerFailure:
+            agents = _list(gateway, labels)
+            if agents is None:
                 return Adoption("unknown")
-            if not map_lower(result, CallContext(subject=Subject.OTHER)).ok:
-                return Adoption("unknown")
-            data = result.data
-            agents = data.get("agents") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            if not isinstance(agents, list):
-                return Adoption("unknown")
-            found = _accept(gateway, item, started, agents[:MAX_CANDIDATES], branches, labels)  # pyright: ignore[reportUnknownArgumentType]
+            found = _accept(gateway, item, started, agents, branches, labels)
             if found is None:
                 complete = False
                 continue
@@ -110,7 +102,41 @@ def adopt(gateway: Gateway, item: sqlite3.Row) -> Adoption:
         return Adoption("unknown", ambiguous=True)
     if len(accepted) == 1:
         return Adoption("adopted", accepted[0])
-    return Adoption("none") if complete else Adoption("unknown")
+    if not complete:
+        return Adoption("unknown")
+    # ``agent-spawn list`` leaves torn-down agents out unless a status is given: a torn-down
+    # agent of this run would look like no agent, and ``none`` licenses a restore
+    for key in keys:
+        labels = [f"ticket={key}", "owner=ticket-work"]
+        agents = _list(gateway, labels, status="torn_down")
+        if agents is None:
+            return Adoption("unknown")
+        found = _accept(gateway, item, started, agents, branches, labels)
+        if found is None or found:
+            return Adoption("unknown")
+    return Adoption("none")
+
+
+def _list(gateway: Gateway, labels: list[str], status: str | None = None) -> list[Any] | None:
+    """The first ``MAX_CANDIDATES`` agents of one ``agent-spawn list``, or ``None`` when the call
+    failed or printed something else (the caller then cannot decide)."""
+    args = ["list"]
+    for label in labels:
+        args += ["--label", label]
+    if status is not None:
+        args += ["--status", status]
+    args.append("--json")
+    try:
+        result = gateway.call("agent-spawn", args, check=False)
+    except LowerFailure:
+        return None
+    if not map_lower(result, CallContext(subject=Subject.OTHER)).ok:
+        return None
+    data = result.data
+    agents = data.get("agents") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if not isinstance(agents, list):
+        return None
+    return agents[:MAX_CANDIDATES]  # pyright: ignore[reportUnknownVariableType]
 
 
 def _accept(
@@ -121,10 +147,11 @@ def _accept(
     branches: dict[str, str | None],
     required: list[str],
 ) -> list[str] | None:
-    """The accepted candidates of one answer, or ``None`` when a wtctl read failed (so the
-    absence of a candidate proves nothing). A candidate must itself carry every label of the query
-    (verbatim, as whole ``key=value`` strings): the lookup only finds candidates, and a lookalike
-    from another store (a label that merely contains ours, another job's label) is not one."""
+    """The accepted candidates of one answer, or ``None`` when a wtctl read failed or a candidate
+    with our labels cannot be judged (so the absence of a candidate proves nothing). A candidate
+    must itself carry every label of the query (verbatim, as whole ``key=value`` strings): the
+    lookup only finds candidates, and a lookalike from another store (a label that merely contains
+    ours, another job's label) is not one."""
     out: list[str] = []
     readable = True
     for agent in agents:
@@ -139,11 +166,17 @@ def _accept(
             continue
         if not _carries(entry.get("labels"), required):
             continue
-        if created is None or created < started:
+        # a candidate that carries our labels but cannot be judged may be this run's agent: the
+        # absence of an agent is then not proven (never skipped to ``none``)
+        if created is None:
+            readable = False
+            continue
+        if created < started:
             continue
         worktree = entry.get("worktree")
         record = worktree.get("record_id") if isinstance(worktree, Mapping) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if not (isinstance(record, str) and RECORD_ID_RE.fullmatch(record)):
+            readable = False
             continue
         if record not in branches:
             branches[record] = _branch_of(gateway, record)

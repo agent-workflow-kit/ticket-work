@@ -11,14 +11,16 @@ Order, and why:
 
 1. Everything that can be refused is refused before anything is written: the answer file, the
    lookup, the phase, ``ticket_diverged``, an open ``launch`` record, the agent (a stored id is
-   shown, otherwise adopted: ``none`` or ``unknown`` is ``not_active``), the held job, and for an
-   unattended run the live reporter check. Adoption never replaces a stored id.
+   shown, otherwise adopted: ``none`` or ``unknown`` is ``not_active``), the held job, the
+   foreground check (no jobsctl: a human actor only) and, for an unattended run, the live reporter
+   check. Adoption never replaces a stored id.
 2. The claim (a refused renewal tries a new ``claim``; a refusal of that is ``claim_lost``).
 3. The job. ``retry`` of a held job stores the snapshot and the answer first (the retried job
    reads them, and a failed retry is repeated by the next ``resume``); ``add`` stores the job id,
    the snapshot, the answer and ``run_started_at`` in one transaction after the job exists (a
-   crash in between leaves a queued job that is not the stored one: it refuses itself as
-   ``not_current_job`` and the next ``resume`` accepts an identical queued job as it is).
+   crash in between leaves a job that is not the stored one: a queued one refuses itself as
+   ``not_current_job`` and the next ``resume`` accepts it as it is, a held one is retried at its
+   attempt; the answer of that run is lost and needs ``--prompt-file`` again).
 
 The answer of ``--prompt-file`` is untrusted text: it is read once (at most 64 KiB, UTF-8, no NUL),
 stored in ``pending_answer`` and never put in argv or an environment variable; ``_job`` fences it
@@ -50,7 +52,7 @@ from .readside import work_item as render_work_item
 from .repair import stored_agent_id
 from .restore import JOB_ID_RE
 from .sanitize import sanitize_text
-from .start import Failure, Services, Start, StartOutput
+from .start import Failure, Services, StartOutput, foreground_code, guarded_foreground
 from .statedir import StateError
 from .ticketops import account_id
 
@@ -75,17 +77,22 @@ def read_answer(path: str | None, stdin: Callable[[], bytes] | None = None) -> s
     UTF-8 without NUL. Anything else is exit 2 (``invalid_argument``); the text is never echoed."""
     if path is None:
         return None
+    raw: bytes | None
     try:
         if path == "-":
-            raw = stdin() if stdin is not None else sys.stdin.buffer.read(MAX_ANSWER_BYTES + 1)
+            raw = stdin() if stdin is not None else _read_stdin()
         else:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as handle:
                 raw = handle.read(MAX_ANSWER_BYTES + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a closed standard input
         raise CommandError(
             2, "invalid_argument", "the answer file cannot be read", reason="prompt_file"
         ) from exc
+    if raw is None:  # a non-blocking read of a pipe that has a writer and no data yet
+        raise CommandError(
+            2, "invalid_argument", "the answer file has no data to read", reason="prompt_file"
+        )
     if len(raw) > MAX_ANSWER_BYTES:
         raise CommandError(
             2, "invalid_argument", "the answer is longer than 64 KiB", reason="prompt_file"
@@ -103,6 +110,14 @@ def read_answer(path: str | None, stdin: Callable[[], bytes] | None = None) -> s
     return text
 
 
+def _read_stdin() -> bytes:
+    stream = sys.stdin
+    buffer = getattr(stream, "buffer", None)  # None: standard input is closed
+    if buffer is None:
+        raise OSError("standard input is not available")
+    return buffer.read(MAX_ANSWER_BYTES + 1)
+
+
 def _not_active(
     phase: str, hint: str | None = None, **details: Any
 ) -> Failure:  # exit 20 ``not_active``
@@ -112,6 +127,18 @@ def _not_active(
     return Failure.own(
         20, "refused", "the work item cannot be resumed", reason="not_active", details=body
     )
+
+
+def _live(agent_id: str, job_id: object, job_status: str | None = None) -> Failure:
+    """Exit 20 ``live``: ``details`` are ``agent_id`` and ``job_id`` where known, and
+    ``job_status`` when the live thing is a job."""
+    details: dict[str, Any] = {"agent_id": agent_id}
+    if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
+        details["job_id"] = job_id
+    if job_status is not None:
+        details["job_status"] = job_status
+    message = "a job of this item is running" if job_status else "the agent is live"
+    return Failure.own(20, "refused", message, reason="live", details=details)
 
 
 class Resume:
@@ -201,13 +228,13 @@ class Resume:
             raise CommandError(10, "not_found", "no such work item")
         self._check_item(item)
         agent_id, adopted = self._find_agent(item)
+        held_job = self._stored_job_check(item, agent_id)
+        if not self.data["jobs"]["enabled"]:
+            self._check_foreground()
         mode = self._mode(item, agent_id)
         snapshot, unattended = self._snapshot(item, mode)
         if unattended:
             self._check_reporter(item)
-        held_job = self._stored_job_check(item)
-        if not self.data["jobs"]["enabled"]:
-            self._check_foreground()
         if self.req.dry_run:
             return self._output(item, mode, None, dry_run=True)
         assert self.lease is not None
@@ -261,13 +288,7 @@ class Resume:
         status = agent.get("status") if isinstance(agent, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self._runs: Any = data.get("runs")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if status in ("live", "launching"):
-            raise Failure.own(
-                20,
-                "refused",
-                "the agent is live",
-                reason="live",
-                details={"agent_id": agent_id, "status": status},
-            )
+            raise _live(agent_id, _stored_job(item).get("id"))
         if status != "parked":
             raise _not_active(phase, "sync", agent_status=sanitize_text(str(status), limit=64))
         return agent_id, adopted
@@ -332,7 +353,7 @@ class Resume:
                 },
             )
 
-    def _stored_job_check(self, item: sqlite3.Row) -> dict[str, Any] | None:
+    def _stored_job_check(self, item: sqlite3.Row, agent_id: str) -> dict[str, Any] | None:
         """The stored queue job, when it is held with ``exit_13`` (returned: it is retried). A
         job held for another reason is ``not_active``; a running job is ``live``; no job, a
         terminal one or a pruned one (exit 10) is ``None`` (a new job is added)."""
@@ -377,13 +398,7 @@ class Resume:
                 )
             return {"id": job_id, "attempt": attempt}
         if status == "running":
-            raise Failure.own(
-                20,
-                "refused",
-                "a job of this item is running",
-                reason="live",
-                details={"job_id": job_id, "status": "running"},
-            )
+            raise _live(agent_id, job_id, "running")
         return None
 
     # --- the claim ------------------------------------------------------------------------------
@@ -532,17 +547,9 @@ class Resume:
         created = data.get("created") is True  # pyright: ignore[reportUnknownMemberType]
         _finish(audit, "ok", created)
         if not created:
-            if not (ours(job) and job_matches(job, spec)):  # pyright: ignore[reportUnknownArgumentType]
-                raise Failure.own(
-                    20,
-                    "refused",
-                    "another job holds the unique key of this ticket",
-                    reason="job_key_taken",
-                    details={"job_id": sanitize_text(str(job.get("id")), limit=128)},  # pyright: ignore[reportUnknownMemberType]
-                )
-            self.warnings.append(
-                {"code": "existing_job", "message": "an identical job already existed"}
-            )
+            held = self._existing(item, job, spec, agent_id)  # pyright: ignore[reportUnknownArgumentType]
+            if held is not None:
+                return self._retry(item, held, snapshot, agent_id, adopted)
         status = job.get("status")  # pyright: ignore[reportUnknownMemberType]
         stored = {
             "id": job["id"],
@@ -551,6 +558,42 @@ class Resume:
         }
         self._store(item, self._fields(snapshot, agent_id, adopted, stored), job_added=True)
         return stored
+
+    def _existing(
+        self, item: sqlite3.Row, job: dict[str, Any], spec: Any, agent_id: str
+    ) -> dict[str, Any] | None:
+        """A job ``jobsctl add`` found under the unique key (``created: false``). It must be this
+        item's and equal to the one these flags create; then by status: ``queued`` is accepted
+        (warning ``existing_job``); ``running`` and ``starting`` are ``live``; ``held`` with
+        ``exit_13`` is returned to be retried at its attempt (a crash between ``add`` and the
+        store must not dead-end); anything else is ``job_key_taken``."""
+        job_id = job.get("id")
+        status = job.get("status")
+        if ours(job) and job_matches(job, spec):
+            if status == "queued":
+                self.warnings.append(
+                    {"code": "existing_job", "message": "an identical job already existed"}
+                )
+                return None
+            if status in ("running", "starting"):
+                raise _live(agent_id, job_id, str(status))
+            attempt = job.get("attempt")
+            if (
+                status == "held"
+                and job.get("hold_reason") == "exit_13"
+                and isinstance(job_id, str)
+                and JOB_ID_RE.fullmatch(job_id)
+                and isinstance(attempt, int)
+                and not isinstance(attempt, bool)
+            ):
+                return {"id": job_id, "attempt": attempt}
+        raise Failure.own(
+            20,
+            "refused",
+            "another job holds the unique key of this ticket",
+            reason="job_key_taken",
+            details={"job_id": sanitize_text(str(job_id), limit=128)},
+        )
 
     def _audit(self, item: sqlite3.Row, step: str) -> Attempt:
         _ = step
@@ -597,9 +640,9 @@ class Resume:
         }
         self._store(item, self._fields(snapshot, agent_id, adopted, job), job_added=True)
         work_id = str(item["id"])
-        Start._guarded_foreground(self._deliver_now)  # pyright: ignore[reportPrivateUsage]
-        Start._guarded_foreground(self._drop_lease)  # pyright: ignore[reportPrivateUsage]
-        code = Start._foreground_code(runner, work_id)  # pyright: ignore[reportPrivateUsage]
+        guarded_foreground(self._deliver_now)
+        guarded_foreground(self._drop_lease)
+        code = foreground_code(runner, work_id)
         shown = {"id": None, "foreground": True, "exit_code": code}
         return self._output(item, mode, shown, dry_run=False, exit_code=code)
 

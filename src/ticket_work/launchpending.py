@@ -203,8 +203,10 @@ def retry_held_job(
     # A crash between marking the record ``confirmed`` here and ``jobsctl retry`` below leaves a
     # confirmed record and a held job: ``repair.Repair`` (the Repair step of ``sync``) retries that
     # job at the recorded attempt. A retry that failed with an unknown outcome opens the record
-    # again (below), so a later confirm may retry a job that was in fact retried: jobsctl refuses a
-    # stale attempt, so the worst case is a refused retry, never a second run of the same attempt.
+    # again (below), so a later confirm may retry a job that was in fact retried: jobsctl answers a
+    # retry of an attempt the job has moved past with exit 0 and ``changed: false`` (and refuses an
+    # attempt above the job's own, ``attempt_mismatch``), so the worst case is a no-op retry, never
+    # a second run of the same attempt.
     with env.store.transaction(lease) as txn:
         workstore.update_pending(
             txn,

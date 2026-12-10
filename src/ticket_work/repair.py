@@ -22,14 +22,19 @@ live process skips the item until the next ``sync``; the lease of a dead process
    of ``sync``.
 3. A ``confirmed`` ``launch`` record whose held job was never retried (``confirm`` marks the record
    before ``jobsctl retry``, so a crash in between leaves the pair): ``jobsctl retry <id>
-   --attempt N`` with the attempt the record stored. jobsctl refuses a stale attempt, so a retry
-   that did land (the attempt moved on) is never repeated.
+   --attempt N`` with the attempt the record stored, after the claim was renewed and with no
+   ``ticket_diverged``. A retry that did land (the attempt moved on) is not repeated: the job is
+   not held at that attempt any more, and jobsctl answers a stale ``--attempt`` with ``changed:
+   false``. A lost claim or a diverged ticket retries nothing (``claim_lost``,
+   ``ticket_diverged`` in the report): ``sync`` and ``stop`` decide.
 
 The orphan sweep for keyless claims (a hard kill or a signal between ``next --claim`` and the stored
 item) is ``claims.run_step``: it is the only thing that releases such a claim, and ``sync`` runs it
 as step 4.
 
-After every item the outbox is delivered while the lease is still held.
+Every run first sweeps what a crash or another exit left behind: the deferral counts, and the
+``repair`` marks, of items that are no longer ``applying`` or ``starting``. After every item the
+outbox is delivered while the lease is still held.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from . import attention_store, durations, outbox, workstore
 from .adoption import AGENT_ID_RE, agent_state
 from .attention import AttentionError
 from .audit import Attempt
-from .claims import ClaimError, Outcome, decide, parse_ts
+from .claims import ClaimError, Outcome, decide, parse_ts, store_claim
 from .exits import CallContext, Subject, map_lower
 from .gateway import LowerFailure
 from .launchpending import LAUNCH_PHASES
@@ -58,6 +63,15 @@ from .statedir import StateError
 DEFERRAL_LIMIT: Final = 3
 DEFERRAL_META: Final = "repair_deferrals:"
 DEFERRED_DETAIL: Final = {"step": "repair", "code": "restore_deferred"}
+LIVE_PHASES: Final = frozenset({"applying", "starting"})  # where a count or a mark can be due
+
+
+def _is_repair_detail(detail: Any) -> bool:
+    return isinstance(detail, dict) and detail.get("step") == "repair"  # pyright: ignore[reportUnknownMemberType]
+
+
+def _has_repair_mark(raw: Any) -> bool:
+    return isinstance(raw, str) and '"repair"' in raw
 
 
 @dataclass
@@ -66,10 +80,13 @@ class RepairReport:
     does not stop the others."""
 
     restored: list[str] = field(default_factory=lambda: [])
+    failed: list[str] = field(default_factory=lambda: [])  # the restore ran and ended ``failed``
     deferred: list[str] = field(default_factory=lambda: [])
     escalated: list[str] = field(default_factory=lambda: [])
     retried: list[str] = field(default_factory=lambda: [])
     left: list[str] = field(default_factory=lambda: [])
+    claim_lost: list[str] = field(default_factory=lambda: [])  # a held job not retried: its claim
+    ticket_diverged: list[str] = field(default_factory=lambda: [])  # ... or its ticket diverged
     busy: list[str] = field(default_factory=lambda: [])
     errors: list[dict[str, str]] = field(default_factory=lambda: [])
 
@@ -112,9 +129,62 @@ class Repair:
     def run(self, work_id: str | None = None) -> RepairReport:
         """Repair every candidate (or only ``work_id``). Safe to run any number of times: a second
         run over a repaired store changes nothing."""
+        self._sweep()
         for candidate in self._candidates(work_id):
             self._item(candidate)
         return self.report
+
+    def _sweep(self) -> None:
+        """Remove the deferral counts and the ``repair`` marks of items that are not ``applying``
+        or ``starting`` (any more): the restore ended another way, or a crash came between the
+        restore and its cleanup. Each item is taken under its lease without waiting."""
+        conn = self.store.conn
+        stale: list[str] = []
+        for (key,) in conn.execute(
+            "SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+            (len(DEFERRAL_META), DEFERRAL_META),
+        ).fetchall():
+            work_id = str(key)[len(DEFERRAL_META) :]
+            row = conn.execute("SELECT phase FROM work_items WHERE id = ?", (work_id,)).fetchone()
+            if row is None or row[0] not in LIVE_PHASES:
+                stale.append(work_id)
+        for work_id, phase, raw in conn.execute(
+            "SELECT id, phase, attention FROM work_items WHERE attention LIKE '%sync_failed%'"
+        ).fetchall():
+            if phase not in LIVE_PHASES and _has_repair_mark(raw) and work_id not in stale:
+                stale.append(str(work_id))
+        for work_id in stale:
+            try:
+                lease = self.leases.acquire("ticket", work_id, timeout=0.0)
+            except StateError:
+                continue  # busy or unreadable: the next run looks again
+            with lease:
+                try:
+                    self._forget(work_id, lease)
+                except (StateError, AttentionError) as exc:
+                    self.report.error(work_id, _code(exc), str(exc))
+                finally:
+                    self._deliver(work_id, lease)
+
+    def _forget(self, work_id: str, lease: Lease) -> None:
+        item = workstore.load_item(self.store.conn, work_id)
+        if item is not None and item["phase"] in LIVE_PHASES:
+            return  # it came back to work under us
+        with self.store.transaction(lease) as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (DEFERRAL_META + work_id,))
+            if item is not None:
+                self._clear_marks(conn, work_id)
+
+    @staticmethod
+    def _clear_marks(conn: sqlite3.Connection, work_id: str) -> None:
+        """Clear the ``sync_failed`` attention of the step ``repair`` (never another step's)."""
+        marked = [
+            e
+            for e in attention_store.read(conn, work_id)
+            if e["reason"] == "sync_failed" and _is_repair_detail(e["detail"])
+        ]
+        if marked:
+            attention_store.clear_attention(conn, work_id, "sync_failed")
 
     def _candidates(self, work_id: str | None) -> list[str]:
         sql = (
@@ -146,6 +216,10 @@ class Repair:
                 self.report.error(work_id, _code(exc), "a lower tool failed")
             except (StateError, AttentionError, ClaimError) as exc:
                 self.report.error(work_id, _code(exc), str(exc))
+            except Exception as exc:  # one item must not stop the others
+                self.report.error(
+                    work_id, "repair_failed", f"the repair raised {type(exc).__name__}"
+                )
             finally:
                 self._deliver(work_id, lease)
 
@@ -224,7 +298,9 @@ class Repair:
         if result.state == "deferred":
             self._deferred(work_id, lease)
         else:
-            self.report.restored.append(work_id)
+            (self.report.failed if result.state == "failed" else self.report.restored).append(
+                work_id
+            )
             self._settled(work_id, lease)
 
     @staticmethod
@@ -282,16 +358,11 @@ class Repair:
                     self.report.escalated.append(work_id)
 
     def _settled(self, work_id: str, lease: Lease) -> None:
-        """The restore ended: forget the deferrals and clear the mark they set."""
+        """The restore ended: forget the deferrals and clear the marks Repair set (a deferral, an
+        agent that ran or whose state was unknown)."""
         with self.store.transaction(lease) as conn:
             conn.execute("DELETE FROM meta WHERE key = ?", (DEFERRAL_META + work_id,))
-            marked = [
-                e
-                for e in attention_store.read(conn, work_id)
-                if e["reason"] == "sync_failed" and e["detail"] == DEFERRED_DETAIL
-            ]
-            if marked:
-                attention_store.clear_attention(conn, work_id, "sync_failed")
+            self._clear_marks(conn, work_id)
 
     # --- a confirmed launch record and a held job ------------------------------------------------
 
@@ -339,7 +410,39 @@ class Repair:
             or "owner=ticket-work" not in labels  # pyright: ignore[reportUnknownVariableType]
         ):
             return  # not held at that attempt: the retry landed, or the job moved on
+        if self._claim_blocks(item, lease):
+            return
         self._retry(item, lease, str(row[0]), job_id, recorded)
+
+    def _claim_blocks(self, item: sqlite3.Row, lease: Lease) -> bool:
+        """The claim must be ours and renewable, and the ticket must not have diverged, before a
+        held job is retried (``confirm`` checks both before its own retry). A refusal of the
+        renewal is ``claim_lost`` and Repair never takes a new claim; a diverged ticket, a lost
+        claim and an unanswered renewal retry nothing and leave the record ``confirmed``."""
+        work_id = str(item["id"])
+        if any(
+            e.get("reason") == "ticket_diverged"
+            for e in attention_store.read(self.store.conn, work_id)
+        ):
+            self.report.ticket_diverged.append(work_id)
+            return True
+        assert self.svc.claims is not None
+        try:
+            result = self.svc.claims.claim(
+                str(item["site"]), str(item["key"]), renew=True, work_id=work_id
+            )
+        except ClaimError as exc:
+            self.report.error(work_id, "claim_failed", str(exc))
+            return True
+        if result.status == "refused":
+            self.report.claim_lost.append(work_id)
+            return True
+        if not result.held or result.claim is None:
+            self.report.error(work_id, "claim_unresolved", "the claim could not be confirmed")
+            return True
+        with self.store.transaction(lease) as conn:
+            store_claim(conn, work_id, result.claim)
+        return False
 
     def _retry(
         self, item: sqlite3.Row, lease: Lease, pending_id: str, job_id: str, attempt_no: int
@@ -363,10 +466,15 @@ class Repair:
             raise
         outcome = map_lower(result, CallContext(subject=Subject.STORED_JOB))
         if not outcome.ok:
-            # a refusal (a stale attempt, say) means the job is not ours to retry any more; a
-            # transient failure may have been sent: either way the next sync looks again
+            # a refusal (``attempt_mismatch``, ``not_terminal``, ``duplicate_key``) means the job is
+            # not ours to retry; a transient failure may have been sent: either way the next sync
+            # looks again
             _finish(audit, "unknown" if outcome.transient else "failed")
             self.report.error(work_id, "retry_failed", "the held job could not be retried")
+            return
+        data = result.data if isinstance(result.data, dict) else {}
+        if data.get("changed") is False:  # the attempt moved on: that retry already landed
+            _finish(audit, "ok", changed=False)
             return
         _finish(audit, "ok")
         self.report.retried.append(work_id)
@@ -374,9 +482,11 @@ class Repair:
             attention_store.clear_attention(conn, work_id, "job_held")
 
 
-def _finish(attempt: Attempt, result: str) -> None:
+def _finish(attempt: Attempt, result: str, *, changed: bool | None = None) -> None:
+    if changed is None:
+        changed = None if result == "unknown" else result == "ok"
     try:
-        attempt.finish(result, changed=None if result == "unknown" else result == "ok")
+        attempt.finish(result, changed=changed)
     except StateError:
         pass  # a failed finish is a warning: the change stands
 
