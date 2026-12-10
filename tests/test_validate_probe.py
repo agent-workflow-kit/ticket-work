@@ -696,12 +696,13 @@ def test_a_version_call_that_fails_warns_for_every_tool(
 
 
 class ShortWhoamiGateway(Gateway):
-    """Only the call that is meant to hang gets the short timeout; every healthy call (each is a
-    fresh interpreter, so slow on a loaded machine) keeps a generous one."""
+    """Only the call that is meant to hang gets the short timeout (2 s: the hanging fake logs its
+    start only after interpreter start-up, which can be slow on a loaded machine); every healthy
+    call (each is a fresh interpreter) keeps a generous one."""
 
     def call(self, tool: str, args: Any, **kwargs: Any) -> Any:
         if tool == "ticketctl" and command_of(tool, list(args)) == ("whoami",):
-            kwargs["timeout"] = 0.5
+            kwargs["timeout"] = 2.0
         return super().call(tool, args, **kwargs)
 
 
@@ -716,7 +717,9 @@ def test_a_timeout_skips_the_rest_of_that_tools_calls_with_one_warning(
     )
     payload = probe_with(tmp_path, TWO_BOARDS, gw)
     whoami = [c for c in fakes.calls("ticketctl") if c.command == ("whoami",)]
-    assert len(whoami) == 1
+    # site_check_failed == 1 and probe_calls_skipped == 1 below prove whoami was called and the
+    # tool then skipped; the fake may be killed before it logs its start, so 0 is possible
+    assert len(whoami) <= 1
     assert codes(payload["warnings"]).count("site_check_failed") == 1
     (skipped,) = [w for w in payload["warnings"] if w["code"] == "probe_calls_skipped"]
     assert skipped["tool"] == "ticketctl" and "1" in skipped["message"]
