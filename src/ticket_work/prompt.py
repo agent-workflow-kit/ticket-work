@@ -330,6 +330,9 @@ class Facts:
     mode: str
     actor: str
     draft_pr: bool = True
+    # the flag stored at start (``start --auto`` with a human actor is unattended); ``None`` means
+    # decide from mode and actor. A stored ``False`` never weakens that definition.
+    unattended: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -447,9 +450,7 @@ def build_prompt(
     ``PromptTooLarge`` when the prompt exceeds 1 MiB (comments excluded, they are capped apart).
     """
     _check_facts(facts)
-    # todo(#29): read the stored item.unattended flag (start --auto with a human actor stores
-    # unattended: true)
-    unattended = is_unattended(facts.mode, facts.actor)
+    unattended = facts.unattended is True or is_unattended(facts.mode, facts.actor)
     explicit = nonce is not None
     for _ in range(1 if explicit else 4):
         n = nonce if nonce is not None else new_nonce()

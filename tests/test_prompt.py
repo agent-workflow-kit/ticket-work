@@ -761,6 +761,20 @@ def test_unattended_is_decided_by_preconditions_definition() -> None:
         assert "Unattended run rules" in built.prompt
 
 
+def test_a_stored_unattended_flag_makes_a_human_interactive_run_unattended() -> None:
+    # start --auto with a human actor stores unattended: true
+    facts = Facts(**{**FACTS.__dict__, "unattended": True})
+    built = build_prompt(ticket(), facts, nonce=NONCE)
+    assert "Unattended run rules" in built.prompt and "- Run mode: unattended" in built.prompt
+
+
+def test_a_stored_false_flag_never_weakens_the_definition() -> None:
+    facts = Facts(**{**HEADLESS.__dict__, "unattended": False})
+    assert "Unattended run rules" in build_prompt(ticket(), facts, nonce=NONCE).prompt
+    plain = Facts(**{**FACTS.__dict__, "unattended": False})
+    assert "Unattended run rules" not in build_prompt(ticket(), plain, nonce=NONCE).prompt
+
+
 # ---------------------------------------------------------------- comment trust
 
 

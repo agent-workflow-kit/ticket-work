@@ -510,7 +510,7 @@ class Start:
                 "--board is not a configured board",
                 reason="invalid_combination",
             )
-        if not req.dry_run and not self.data["jobs"]["enabled"]:
+        if not self.data["jobs"]["enabled"]:
             if not self.svc.human:
                 raise Failure.own(
                     2,
@@ -518,8 +518,9 @@ class Start:
                     "a start without jobs runs in the foreground and needs a human actor",
                     reason="invalid_combination",
                 )
-            if self.svc.foreground is None:
-                raise _not_implemented("the foreground start (jobs.enabled: false)", 29)
+            # TODO(#30): the job command supplies the runner; until then nothing is changed
+            if not req.dry_run and self.svc.foreground is None:
+                raise _not_implemented("the foreground start (jobs.enabled: false)", 30)
 
     # --- lower calls ----------------------------------------------------------------------------
 
@@ -2537,7 +2538,7 @@ class Start:
         assert runner is not None
         self._deliver_now()
         self._drop_lease()
-        code = runner.run(cand.work_id)
+        code = self._foreground_code(runner, cand.work_id)
         job = {"id": None, "foreground": True, "exit_code": code}
         output = self._output(
             prep,
@@ -2551,6 +2552,34 @@ class Start:
             warnings=warnings,
         )
         return output
+
+    @staticmethod
+    def _foreground_code(runner: ForegroundRunner, work_id: str) -> int:
+        """The job's exit code. An interrupt that reaches here is exit 130; a ``Failure`` or a
+        store error keeps its own exit and envelope; any other exception is an internal error
+        that does not quote its text; a value that is no process exit status (0 to 255, not a
+        bool) is an internal error too, never passed on as the start's exit code."""
+        try:
+            code = runner.run(work_id)
+        except KeyboardInterrupt:
+            return 130
+        except (CommandError, StateError, ConfigError):
+            raise
+        except Exception as exc:
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground job failed unexpectedly",
+                reason="foreground_failed",
+            ) from exc
+        if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground job returned no valid exit status",
+                reason="foreground_exit",
+            )
+        return code
 
     def _deliver_now(self) -> None:
         """Deliver the outbox rows before a foreground run (which may last as long as the agent)."""
