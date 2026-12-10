@@ -1746,8 +1746,11 @@ class Start:
                 key=prep.key,
                 phase=phase,
                 restore_state="none",
+                pending_answer=None,  # an answer of ``resume`` for a job that never ran
                 **fields,
             )
+            # a confirmed launch record approved a run that is over: it approves no later one
+            workstore.consume_confirmed_launches(conn, cand.work_id, "restart")
             workstore.clear_attention_reasons(
                 conn, cand.work_id, ("restore_failed", "pending_expired", "job_failed")
             )

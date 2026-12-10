@@ -772,7 +772,9 @@ def test_a_lost_claim_means_no_retry_and_the_record_stays_confirmed(env: StartEn
     assert released(env) == []  # the claim is not ours: nothing to release
 
 
-def test_a_diverged_ticket_means_no_retry_and_no_claim_call(env: StartEnv) -> None:
+def test_a_diverged_ticket_cancels_the_held_job_and_rejects_the_record(env: StartEnv) -> None:
+    """The ticket was changed by somebody else: the claim is provably not ours (the held job must
+    not run against it). Nothing is retried, nothing is released, no claim call is made."""
     confirmed_launch(env)
     with env.store.transaction() as conn:
         attention_store.set_attention(
@@ -781,6 +783,52 @@ def test_a_diverged_ticket_means_no_retry_and_no_claim_call(env: StartEnv) -> No
     report = run_repair(env)
     assert retries(env) == [] and claims_made(env) == []
     assert report.ticket_diverged == [WORK_ID] and report.retried == []
+    assert report.canceled == [WORK_ID] and report.errors == []
+    assert [c.argv[1] for c in env.calls("jobsctl", "cancel")] == [JOB]
+    (record,) = env.pending()
+    assert record["status"] == "rejected"
+    details = json.loads(record["details"])
+    assert details["rejected_by"] == "confirm_recheck" and details["reason"] == "claim_lost"
+    assert released(env) == []
+
+
+@pytest.mark.parametrize("reason", ["claimed", "done", "gone", "skipped", "hidden"])
+def test_a_claim_that_is_provably_not_ours_cancels_the_held_job(env: StartEnv, reason: str) -> None:
+    confirmed_launch(env)
+    env.fakes.fail_error(
+        "ticket-queue",
+        20,
+        "refused",
+        "not ours",
+        "claim",
+        first=True,
+        reason=reason,
+        validate=False,
+    )
+    report = run_repair(env)
+    assert retries(env) == [] and report.claim_lost == [WORK_ID] and report.canceled == [WORK_ID]
+    assert [p["status"] for p in env.pending()] == ["rejected"]
+    assert released(env) == []
+    assert len(env.calls("ticket-queue", "claim")) == 1  # Repair never takes a new claim
+
+
+def test_a_failed_cancel_leaves_the_record_confirmed_for_the_next_run(env: StartEnv) -> None:
+    confirmed_launch(env)
+    env.fakes.fail_error(
+        "ticket-queue", 20, "refused", "not ours", "claim", first=True, reason="claimed",
+        validate=False,
+    )  # fmt: skip
+    env.fakes.fail_exit("jobsctl", 12, "cancel", first=True)
+    report = run_repair(env)
+    assert (
+        report.canceled == []
+        and [e["code"] for e in report.errors][-1]
+        in (
+            "lower_failed",
+            "job_not_canceled",
+        )
+        or report.errors
+    )
     assert [p["status"] for p in env.pending()] == ["confirmed"]
 
 

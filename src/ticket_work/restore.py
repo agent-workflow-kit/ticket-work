@@ -744,9 +744,14 @@ class StoreRestorer:
                 raise StateError("state_invalid", "the work item changed while it was restored")
             if released and item["cleanup_claim"] == "held":
                 mark_released(conn, ctx.request.work_id)
-            # todo(#32): clear ``pending_answer`` here (a resume answer stored for a job that
-            # will never run); stop and restart finish an item the same way
-            workstore.update_item(conn, ctx.request.work_id, phase="failed", restore_state=state)
+            # a resume answer stored for a job that will never run is dropped with the job
+            workstore.update_item(
+                conn,
+                ctx.request.work_id,
+                phase="failed",
+                restore_state=state,
+                pending_answer=None,
+            )
             if codes:
                 attention_store.set_attention(
                     conn,

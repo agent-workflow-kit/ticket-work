@@ -173,16 +173,16 @@ def test_reject_closes_a_transition_record_without_touching_the_item(
     assert env.calls("ticket-queue", "release") == []
 
 
-def test_confirm_of_a_transition_record_is_not_implemented_yet(
+def test_confirm_of_a_transition_record_whose_rule_is_gone_rejects_it(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """A ``transition`` record is confirmed through the rule write (``rulewrite``): the board of
+    this environment has no ``pr_merged`` rule, so the record no longer applies."""
     env.start(capsys, "--yes", f"main:{WORK_ID.split(':')[1]}")
-    for action, todo in (("transition", "#32"),):
-        record = add_record(env, action, event="pr_merged" if action == "transition" else None)
-        code, out = run(env, capsys, "confirm", "--yes", record)
-        assert code == 1 and out["error"]["reason"] == "not_implemented"
-        assert out["error"]["details"] == {"todo": todo}
-        assert [p["status"] for p in env.pending() if p["id"] == record] == ["open"]
+    record = add_record(env, "transition", event="pr_merged")
+    code, out = run(env, capsys, "confirm", "--yes", record)
+    assert code == 20 and out["error"]["reason"] == "precondition_failed"
+    assert [p["status"] for p in env.pending() if p["id"] == record] == ["rejected"]
 
 
 def test_a_launch_record_is_rejected_by_canceling_the_held_job(
