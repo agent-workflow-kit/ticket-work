@@ -43,7 +43,7 @@ from .start import (
     StartRequest,
     _not_implemented,  # pyright: ignore[reportPrivateUsage]
 )
-from .startseams import Verdict
+from .startseams import Verdict, matrix_row
 from .statedir import StateError
 from .ticketops import step_entries
 
@@ -244,6 +244,7 @@ class Confirm(_Command):
             phase = None if item is None else str(item["phase"])
             if phase not in ACTIVE and not (row["event"] == "stopped" and phase == "stopped"):
                 raise _refusal("not_pending", "the item is not active", {"phase": phase})
+            # todo(#32): after a dialog yes this record must run self._renew_claim first
             # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
             raise _not_implemented("confirming a transition or comment record", 32)
         if item is None or item["phase"] != "starting":
@@ -252,6 +253,7 @@ class Confirm(_Command):
                 "the item is not in phase starting",
                 {"phase": None if item is None else str(item["phase"])},
             )
+        # todo(#30): after a dialog yes this record must run self._renew_claim first
         # TODO(#30): re-run the other pre- hooks and continue the held job (jobsctl retry)
         raise _not_implemented("confirming a launch record", 30)
 
@@ -349,6 +351,13 @@ class Confirm(_Command):
                 )
             if verdict is Verdict.DECLINED:
                 raise Failure.own(20, "refused", "the confirmation was declined", reason="declined")
+            if matrix_row(req) == 7:  # the dialog said yes and held the lease for a while
+                try:
+                    self._renew_claim(start, cand)
+                except Failure as exc:
+                    # a lost claim is not ours; any other permanent reason releases plainly
+                    self._recheck_failed(row, exc, release=exc.reason != "claim_lost")
+                    raise
         return self._apply(row, prep, cand, start)
 
     def _renew_claim(self, start: Start, cand: Candidate) -> None:
@@ -372,19 +381,23 @@ class Confirm(_Command):
                     raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
         except ClaimError as exc:
             raise Failure.own(2, "invalid_argument", str(exc), reason="invalid_argument") from exc
+        if result.claim is None:
+            raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
         cand.claim = result.claim
         assert self.svc.store is not None
         with self.svc.store.transaction(self.lease) as conn:
             store_claim(conn, cand.work_id, result.claim)
 
-    def _recheck_failed(self, row: sqlite3.Row, failure: Failure) -> None:
+    def _recheck_failed(self, row: sqlite3.Row, failure: Failure, *, release: bool = True) -> None:
         """A permanent refusal of a live re-check (exit 20 with a reason of ``PERMANENT_REASONS``)
         rejects the record and ends the item (``failed``, claim released plainly); any other
         failure leaves everything as it is."""
         if self.args.dry_run or failure.exit_code != 20 or failure.reason not in PERMANENT_REASONS:
             return
         extra: dict[str, Any] = {"rejected_by": "confirm_recheck", "reason": failure.reason}
-        end_start(env_of(self.svc), self.lease, row, status="rejected", extra=extra)
+        end_start(
+            env_of(self.svc), self.lease, row, status="rejected", extra=extra, release=release
+        )
 
     # --- compare, apply -------------------------------------------------------------------------
 
