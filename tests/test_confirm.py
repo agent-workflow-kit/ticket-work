@@ -197,19 +197,24 @@ def test_silence_times_out_as_a_no() -> None:
 
 def test_an_interrupt_is_a_no() -> None:
     with person([None]) as who:
-        done = threading.Event()
+        main_thread = threading.main_thread().ident
+        assert main_thread is not None
 
         def interrupt_once_asked() -> None:
-            # only after the person has seen the prompt, so an early signal cannot reach pytest
-            if wait_until(lambda: who.prompts >= 1, 5) and not done.is_set():
-                os.kill(os.getpid(), signal.SIGINT)
+            # only after the person has seen the prompt, so an early signal cannot reach pytest;
+            # the brief pause lets the main thread park in select()
+            if wait_until(lambda: who.prompts >= 1, 4):
+                threading.Event().wait(0.05)
+                # pthread_kill targets the main thread; a process-directed os.kill may be handed
+                # to this thread, whose handler would not wake the main thread's select()
+                signal.pthread_kill(main_thread, signal.SIGINT)
 
         thread = threading.Thread(target=interrupt_once_asked)
         thread.start()
         try:
-            assert ask(who.path, timeout=10) is confirm.Answer.INTERRUPT
+            # short, so a lost signal fails fast as TIMEOUT instead of hanging the suite
+            assert ask(who.path, timeout=5) is confirm.Answer.INTERRUPT
         finally:
-            done.set()
             thread.join(10)
 
 

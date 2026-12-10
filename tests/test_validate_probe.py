@@ -695,13 +695,26 @@ def test_a_version_call_that_fails_warns_for_every_tool(
 # 4: a failing tool is not called again
 
 
+class ShortWhoamiGateway(Gateway):
+    """Only the call that is meant to hang gets the short timeout; every healthy call (each is a
+    fresh interpreter, so slow on a loaded machine) keeps a generous one."""
+
+    def call(self, tool: str, args: Any, **kwargs: Any) -> Any:
+        if tool == "ticketctl" and command_of(tool, list(args)) == ("whoami",):
+            kwargs["timeout"] = 0.5
+        return super().call(tool, args, **kwargs)
+
+
 def test_a_timeout_skips_the_rest_of_that_tools_calls_with_one_warning(
     tmp_path: Path, fakes: FakeTools
 ) -> None:
     fakes.hang("ticketctl", "whoami")
-    payload = probe_with(
-        tmp_path, TWO_BOARDS, fake_gateway(fakes, call_timeout=0.5, stop_grace=0.5)
+    gw = ShortWhoamiGateway(
+        env={**isolated_env(fakes.bin.parent), "PATH": str(fakes.bin)},
+        call_timeout=5.0,
+        stop_grace=0.5,
     )
+    payload = probe_with(tmp_path, TWO_BOARDS, gw)
     whoami = [c for c in fakes.calls("ticketctl") if c.command == ("whoami",)]
     assert len(whoami) == 1
     assert codes(payload["warnings"]).count("site_check_failed") == 1
