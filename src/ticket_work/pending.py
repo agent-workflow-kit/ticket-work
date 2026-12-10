@@ -73,9 +73,11 @@ def end_start(
     *,
     status: str,
     extra: dict[str, Any] | None = None,
+    release: bool = True,
 ) -> bool:
     """End an open ``start`` record as ``rejected`` or ``expired``. Returns whether this call
-    released the claim.
+    released the claim. ``release`` off (a claim that was lost, so is not ours) sends no release
+    and only records that this store holds no claim.
 
     The claim is released plainly (a rejected or expired pending start; failure to release leaves
     ``cleanup.claim: held`` for the claim sweep, which releases the claim of a ``failed`` item).
@@ -97,7 +99,8 @@ def end_start(
     )
     released = False
     try:
-        if owns and item is not None and item["cleanup_claim"] == "held" and env.claims:
+        held = owns and item is not None and item["cleanup_claim"] == "held"
+        if item is not None and held and release and env.claims:
             decision = decide(Outcome.HUMAN_BEFORE_APPLY)
             released = env.claims.release(
                 item["site"], item["key"], decision.mode, work_id=work_id
@@ -110,7 +113,7 @@ def end_start(
             )
             if owns and item is not None:
                 workstore.update_item(txn, work_id, phase="failed", restore_state="done", steps=[])
-                if released:
+                if released or (held and not release):
                     mark_released(txn, work_id)
                 if status == "expired":
                     attention_store.set_attention(

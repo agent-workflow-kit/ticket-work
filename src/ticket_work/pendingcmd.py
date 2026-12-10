@@ -43,7 +43,7 @@ from .start import (
     StartRequest,
     _not_implemented,  # pyright: ignore[reportPrivateUsage]
 )
-from .startseams import Verdict
+from .startseams import Verdict, matrix_row
 from .statedir import StateError
 from .ticketops import step_entries
 
@@ -349,6 +349,12 @@ class Confirm(_Command):
                 )
             if verdict is Verdict.DECLINED:
                 raise Failure.own(20, "refused", "the confirmation was declined", reason="declined")
+            if matrix_row(req) == 7:  # the dialog said yes and held the lease for a while
+                try:
+                    self._renew_claim(start, cand)
+                except Failure as exc:
+                    self._recheck_failed(row, exc, release=False)  # a lost claim is not ours
+                    raise
         return self._apply(row, prep, cand, start)
 
     def _renew_claim(self, start: Start, cand: Candidate) -> None:
@@ -377,14 +383,16 @@ class Confirm(_Command):
         with self.svc.store.transaction(self.lease) as conn:
             store_claim(conn, cand.work_id, result.claim)
 
-    def _recheck_failed(self, row: sqlite3.Row, failure: Failure) -> None:
+    def _recheck_failed(self, row: sqlite3.Row, failure: Failure, *, release: bool = True) -> None:
         """A permanent refusal of a live re-check (exit 20 with a reason of ``PERMANENT_REASONS``)
         rejects the record and ends the item (``failed``, claim released plainly); any other
         failure leaves everything as it is."""
         if self.args.dry_run or failure.exit_code != 20 or failure.reason not in PERMANENT_REASONS:
             return
         extra: dict[str, Any] = {"rejected_by": "confirm_recheck", "reason": failure.reason}
-        end_start(env_of(self.svc), self.lease, row, status="rejected", extra=extra)
+        end_start(
+            env_of(self.svc), self.lease, row, status="rejected", extra=extra, release=release
+        )
 
     # --- compare, apply -------------------------------------------------------------------------
 
