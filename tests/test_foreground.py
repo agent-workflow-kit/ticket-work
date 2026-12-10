@@ -319,6 +319,7 @@ def test_without_a_runner_the_start_refuses_before_any_call(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = make_env(monkeypatch, fakes, tmp_path, extra=FOREGROUND)
+    env.customize(monkeypatch, foreground=None)  # services built by hand have no runner
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 1 and error_of(out)["reason"] == "not_implemented"
     assert error_of(out)["details"] == {"todo": "#30"}

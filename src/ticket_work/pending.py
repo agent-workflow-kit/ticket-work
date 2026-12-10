@@ -10,8 +10,9 @@ is repaired by running the same command again).
 The expiry sweep of ``sync`` (#33, #36) calls ``expire_due``: it takes the ticket lease of each
 item without waiting and skips an item whose lease is held. ``expire_record`` is the same for one
 record under a lease the caller holds (``confirm`` and ``reject`` use it for an expired record).
-A ``launch`` record is the job's (#30): its expiry and rejection cancel the job there; here it is
-left open and reported as skipped.
+A ``launch`` record (the job command's, #30) is ended by ``launchpending``: its expiry and
+rejection cancel the job and restore the start when the agent never ran. An ``env`` built
+without a gateway and a restorer leaves it open and reports it as skipped.
 """
 
 from __future__ import annotations
@@ -26,9 +27,11 @@ from typing import Any
 from . import attention_store, durations, outbox, readside, workstore
 from .audit import Attempt
 from .claims import ClaimError, Claims, Outcome, decide, mark_released
+from .gateway import Gateway
 from .hook_payloads import WorkRef, build_payload
 from .leases import Lease, Leases
 from .sanitize import sanitize_text
+from .startseams import Restorer
 from .statedir import StateError
 from .store import Store
 
@@ -47,6 +50,10 @@ class PendingEnv:
     state_dir: Path
     actor: str
     decision_ids: Sequence[str] = ()
+    # what ending a ``launch`` record needs (cancel the job, restore the start): a caller that
+    # leaves them out leaves such a record open
+    gateway: Gateway | None = None
+    restorer: Restorer | None = None
 
 
 @dataclass
@@ -214,9 +221,11 @@ def expire_record(env: PendingEnv, lease: Lease, pending_id: str) -> str:
     elif row["action"] in ("transition", "comment"):
         drop_record(env, lease, row, status="expired", extra=None)
     else:
-        # TODO(#30): a launch record's expiry cancels the held job (jobsctl cancel) and runs the
-        # restore flow when the agent never ran
-        return "skipped_launch"
+        from . import launchpending  # a late import: launchpending needs this module's names
+
+        if not launchpending.ready(env):
+            return "skipped_launch"
+        launchpending.end_launch(env, lease, row, status="expired")
     return "expired"
 
 

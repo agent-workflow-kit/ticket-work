@@ -603,6 +603,10 @@ def grammar_problem(tool: str, command: tuple[str, ...], argv: list[str]) -> str
         else:
             positionals.append(arg)
         i += 1
+    if tool == "agent-spawn" and command in (("launch",), ("resume",)):
+        problem = tables.spawn_problem(command, _flag_pairs(argv, values))
+        if problem is not None:
+            return problem
     pos, pairs_from = spec.pos, spec.pairs_from
     if spec.alt is not None and spec.alt[0] in present:
         _, pos, pairs_from = spec.alt
@@ -618,6 +622,27 @@ def grammar_problem(tool: str, command: tuple[str, ...], argv: list[str]) -> str
     if {"--verbose", "--quiet"} <= present:
         return "--verbose with --quiet"
     return _flag_rule_problem(spec, present)
+
+
+def _flag_pairs(argv: list[str], values: frozenset[str]) -> list[tuple[str, str | None]]:
+    """Every flag of ``argv`` with its value (``None`` for a switch), up to ``--``."""
+    out: list[tuple[str, str | None]] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg.startswith("-") and len(arg) > 1:
+            name, equals, value = arg.partition("=")
+            if name in values:
+                if not equals:
+                    i += 1
+                    value = argv[i] if i < len(argv) else ""
+                out.append((name, value))
+            else:
+                out.append((name, None))
+        i += 1
+    return out
 
 
 def _flag_rule_problem(spec: tables.Cmd, present: set[str]) -> str | None:

@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env
+from tests.jobfix import RecordingRestorer
 from tests.pendfix import (
     SHA_NEW,
     ask_env,
@@ -208,17 +209,19 @@ def test_any_other_exit_20_of_the_recheck_leaves_everything_as_it_is(
 # --- item 7: an expired launch record ------------------------------------------------------------
 
 
-def test_confirm_and_reject_of_an_expired_launch_record_are_not_implemented(
+def test_confirm_of_an_expired_launch_record_expires_it_and_cancels_the_job(
     monkeypatch: pytest.MonkeyPatch, env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.start(capsys, "--yes", f"main:{KEY}")
+    env.customize(monkeypatch, restorer=RecordingRestorer())
     record = add_record(env, "launch")
     later(monkeypatch, days=8)
-    for command in (confirm, reject):
-        code, out = command(env, capsys, record)
-        assert code == 1 and out["error"]["reason"] == "not_implemented"
-        assert out["error"]["details"] == {"todo": "#30"}
-        assert [p["status"] for p in env.pending() if p["id"] == record] == ["open"]
+    code, out = confirm(env, capsys, record)
+    assert code == 20 and out["error"]["reason"] == "expired"
+    assert [p["status"] for p in env.pending() if p["id"] == record] == ["expired"]
+    assert len(env.calls("jobsctl", "cancel")) == 1
+    code, out = reject(env, capsys, record)  # a second call finds it closed
+    assert code == 20 and out["error"]["reason"] == "not_pending"
 
 
 # --- item 10: a --yes confirm never applies a re-plan the human did not see ----------------------

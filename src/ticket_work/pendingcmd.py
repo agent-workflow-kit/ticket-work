@@ -25,9 +25,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import durations, outbox, workstore
+from . import durations, launchpending, outbox, workstore
 from .audit import Attempt
 from .claims import ClaimError, store_claim
+from .job import parse_snapshot
 from .pending import PendingEnv, drop_record, end_start, expire_record, is_past
 from .readside import pending_record
 from .sanitize import sanitize_text
@@ -43,7 +44,7 @@ from .start import (
     StartRequest,
     _not_implemented,  # pyright: ignore[reportPrivateUsage]
 )
-from .startseams import Verdict, matrix_row
+from .startseams import ConfirmRequest, Verdict, matrix_row
 from .statedir import StateError
 from .ticketops import step_entries
 
@@ -88,7 +89,15 @@ def _refusal(reason: str, message: str, details: Mapping[str, Any] | None = None
 
 def env_of(svc: Services) -> PendingEnv:
     assert svc.store is not None
-    return PendingEnv(svc.store, svc.claims, svc.state_dir, svc.actor, tuple(svc.decision_ids))
+    return PendingEnv(
+        svc.store,
+        svc.claims,
+        svc.state_dir,
+        svc.actor,
+        tuple(svc.decision_ids),
+        gateway=svc.gateway,
+        restorer=svc.restorer,
+    )
 
 
 class _Command:
@@ -172,8 +181,7 @@ class _Command:
         if is_past(row["expires"], row["created"], workstore.now_ts()):
             if not self.args.dry_run:
                 result = expire_record(env_of(self.svc), self.lease, str(row["id"]))
-                if result == "skipped_launch":
-                    # TODO(#30): a launch record's expiry cancels the held job
+                if result == "skipped_launch":  # no gateway or restorer: only a hand-built env
                     raise _not_implemented("expiring a launch confirmation", 30)
             raise _refusal(
                 "expired",
@@ -211,10 +219,17 @@ class Reject(_Command):
         elif action in ("transition", "comment"):
             if not self.args.dry_run:
                 drop_record(env_of(self.svc), self.lease, row, status="rejected", extra=None)
-        else:
-            # TODO(#30): rejecting a launch record cancels the held job (jobsctl cancel) and runs
-            # the restore flow when the agent never ran
-            raise _not_implemented("rejecting a launch confirmation", 30)
+        else:  # a launch record: cancel the held job, restore the start when the agent never ran
+            if item is None or item["phase"] not in launchpending.LAUNCH_PHASES:
+                raise _refusal(
+                    "not_pending",
+                    "the item is not in a phase a job runs in",
+                    {"phase": None if item is None else str(item["phase"])},
+                )
+            if not self.args.dry_run:
+                released = launchpending.end_launch(
+                    env_of(self.svc), self.lease, row, status="rejected"
+                )
         record = self.record_object(str(row["id"]))
         if self.args.dry_run:
             record = {**record, "status": "open"}
@@ -247,15 +262,86 @@ class Confirm(_Command):
             # todo(#32): after a dialog yes this record must run self._renew_claim first
             # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
             raise _not_implemented("confirming a transition or comment record", 32)
-        if item is None or item["phase"] != "starting":
+        if item is None or item["phase"] not in launchpending.LAUNCH_PHASES:
             raise _refusal(
                 "not_pending",
-                "the item is not in phase starting",
+                "the item is not in a phase a job runs in",
                 {"phase": None if item is None else str(item["phase"])},
             )
-        # todo(#30): after a dialog yes this record must run self._renew_claim first
-        # TODO(#30): re-run the other pre- hooks and continue the held job (jobsctl retry)
-        raise _not_implemented("confirming a launch record", 30)
+        return self._confirm_launch(row, item)
+
+    # --- a launch record ------------------------------------------------------------------------
+
+    def _confirm_launch(self, row: sqlite3.Row, item: sqlite3.Row) -> StartOutput:
+        """Continue a held job. No other ``pre-`` hook applies to a launch (the ``pre-launch`` hook
+        that escalated is the one this record approves: the job skips it once), so the steps are
+        the dialog (or ``--yes``), the claim check after a "yes" and ``jobsctl retry``."""
+        svc = self.svc
+        work_id = str(row["work_id"])
+        if self.args.dry_run:
+            lines = [sanitize_text(f"would confirm {row['id']} for {work_id}")]
+            return self._output(row, None, [], None, 0, lines, keep_open=True)
+        svc.decision_ids = self._decision_ids(row)
+        start = Start(
+            svc,
+            StartRequest(
+                key=work_id.partition(":")[2], yes=self.args.yes, config_path=self.args.config_path
+            ),
+        )
+        start.lease = self.lease
+        self.start = start
+        settings = parse_snapshot(item["settings"])
+        request = ConfirmRequest(
+            work_id=work_id,
+            key=str(item["key"]),
+            title=str(item["title"] or ""),
+            actor=svc.actor,
+            human=svc.human,
+            tty=svc.tty,
+            yes=self.args.yes,
+            rule_confirm="ask",
+            gate_allows=False,
+            empty_plan=False,
+            queue_full=False,
+            repo=str(item["repo"]),
+            branch=str(item["branch"]),
+            base=str(item["base"]),
+            mode=settings.mode,
+            sandbox=settings.sandbox,
+            setting_sources=list(settings.setting_sources),
+            reporter_account_id=None,
+            reporter_display_name=None,
+            reporter_trusted=False,
+        )
+        verdict = svc.confirmation.decide(request)
+        if verdict is Verdict.PENDING:
+            raise Failure.own(
+                2,
+                "invalid_argument",
+                "confirm needs a terminal to ask on, or --yes with a human actor",
+                reason="human_only",
+            )
+        if verdict is Verdict.DECLINED:
+            raise Failure.own(20, "refused", "the confirmation was declined", reason="declined")
+        if matrix_row(request) == 7:  # the dialog said yes and held the lease for a while
+            cand = Candidate(
+                site=str(item["site"]),
+                key=str(item["key"]),
+                work_id=work_id,
+                claim=None,
+                renewed=None,
+                item=item,
+                restart=False,
+            )
+            try:
+                self._renew_claim(start, cand)
+            except Failure as exc:
+                if exc.reason == "claim_lost":  # the claim is not ours: nothing is released
+                    launchpending.reject_lost_claim(env_of(svc), self.lease, row, item)
+                raise
+        job = launchpending.retry_held_job(env_of(svc), self.lease, row, item)
+        lines = [f"confirmed {row['id']} for {work_id}"]
+        return self._output(row, None, [], job, 0, lines)
 
     # --- a pending start ------------------------------------------------------------------------
 

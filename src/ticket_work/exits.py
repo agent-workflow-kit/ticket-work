@@ -253,8 +253,8 @@ def _exit_10(result: LowerResult, fail: LowerFailure, ctx: CallContext) -> Lower
         )
     attention: Attention | None = None
     if ctx.subject is Subject.STORED_AGENT:
-        # todo(#30): the Job step 3 split on details.status (tearing_down -> job_failed, exit 20
-        # not_active) is the caller's; map_lower returns the table row.
+        # The Job step 3 split on details.status (tearing_down -> job_failed, exit 20 not_active)
+        # is the caller's (``job.JobCommand._find_agent``); map_lower returns the table row.
         attention = Attention("agent_missing")
     elif ctx.subject is Subject.STORED_JOB:
         attention = Attention("job_failed", "job_missing")

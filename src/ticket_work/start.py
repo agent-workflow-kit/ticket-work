@@ -521,7 +521,8 @@ class Start:
                     "a start without jobs runs in the foreground and needs a human actor",
                     reason="invalid_combination",
                 )
-            # TODO(#30): the job command supplies the runner; until then nothing is changed
+            # the CLI installs ``job.ForegroundJob``; a ``Services`` built by hand has no runner
+            # and refuses before anything is changed
             if not req.dry_run and self.svc.foreground is None:
                 raise _not_implemented("the foreground start (jobs.enabled: false)", 30)
 
