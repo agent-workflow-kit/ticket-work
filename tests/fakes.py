@@ -189,12 +189,19 @@ class FakeTools:
         nth: int | None = None,
         argv_has: tuple[str, ...] = (),
         first: bool = False,
+        payload: Any = None,
     ) -> None:
         """SIGKILL the caller of the matching call, ``"before"`` it has any effect or ``"after"``
-        it answered. The caller must carry ``child_env()``."""
+        it answered (with ``payload``, unvalidated, when given). The caller must carry
+        ``child_env()``."""
         assert when in ("before", "after")
         (self.control / "crash_token").write_text(self._token, encoding="utf-8")
-        self._add(tool, command, None, nth=nth, argv_has=argv_has, crash=when, first=first)
+        action = (
+            None
+            if payload is None
+            else {"kind": "output", "code": 0, "validate": False, "payload": payload}
+        )
+        self._add(tool, command, action, nth=nth, argv_has=argv_has, crash=when, first=first)
 
     def reset_rules(self) -> None:
         """Forget every injected answer and fault (the call log stays).

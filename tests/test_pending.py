@@ -591,7 +591,7 @@ def test_confirm_dry_run_says_when_the_plan_changed(
     assert [p["status"] for p in env.pending()] == ["open"]
 
 
-def test_a_start_without_jobs_is_not_implemented_and_changes_nothing(
+def test_a_start_without_jobs_and_without_a_runner_changes_nothing(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,
     tmp_path: Path,
@@ -603,6 +603,7 @@ def test_a_start_without_jobs_is_not_implemented_and_changes_nothing(
     config.write_text(
         config.read_text(encoding="utf-8") + "jobs: {enabled: false}\n", encoding="utf-8"
     )
+    env.customize(monkeypatch, foreground=None)  # services built by hand have no runner
     code, out = confirm(env, capsys, pid)
     assert code == 1 and out["error"]["reason"] == "not_implemented"
     assert out["error"]["details"] == {"todo": "#30"}

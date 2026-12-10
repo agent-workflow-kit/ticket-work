@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes import FakeTools
 from tests.helpers import isolated_env
+from tests.jobfix import RecordingRestorer
 from tests.pendfix import ask_env, make_pending, reject, run
 from tests.startfix import NOW, WORK_ID, StartEnv
 from ticket_work import durations, pending, workstore
@@ -172,11 +173,11 @@ def test_reject_closes_a_transition_record_without_touching_the_item(
     assert env.calls("ticket-queue", "release") == []
 
 
-def test_confirm_of_a_transition_or_launch_record_is_not_implemented_yet(
+def test_confirm_of_a_transition_record_is_not_implemented_yet(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.start(capsys, "--yes", f"main:{WORK_ID.split(':')[1]}")
-    for action, todo in (("transition", "#32"), ("launch", "#30")):
+    for action, todo in (("transition", "#32"),):
         record = add_record(env, action, event="pr_merged" if action == "transition" else None)
         code, out = run(env, capsys, "confirm", "--yes", record)
         assert code == 1 and out["error"]["reason"] == "not_implemented"
@@ -184,13 +185,15 @@ def test_confirm_of_a_transition_or_launch_record_is_not_implemented_yet(
         assert [p["status"] for p in env.pending() if p["id"] == record] == ["open"]
 
 
-def test_a_launch_record_cannot_be_rejected_yet(
-    env: StartEnv, capsys: pytest.CaptureFixture[str]
+def test_a_launch_record_is_rejected_by_canceling_the_held_job(
+    monkeypatch: pytest.MonkeyPatch, env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.start(capsys, "--yes", f"main:{WORK_ID.split(':')[1]}")
+    env.customize(monkeypatch, restorer=RecordingRestorer())
     record = add_record(env, "launch")
     code, out = reject(env, capsys, record)
-    assert code == 1 and out["error"]["details"] == {"todo": "#30"}
+    assert code == 0 and out["pending"]["status"] == "rejected"
+    assert len(env.calls("jobsctl", "cancel")) == 1
 
 
 def test_a_hostile_summary_is_sanitized_in_the_text_listing(

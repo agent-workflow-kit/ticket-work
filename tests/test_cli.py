@@ -143,6 +143,9 @@ def test_every_documented_form_parses(
     if argv[0] in ("pending", "confirm", "reject"):  # implemented (#26): see test_pending*
         assert parse_arguments(argv).command == argv[0]
         return
+    if argv[0] == "_job":  # implemented (#30): see test_job*
+        assert parse_arguments(argv).command == "_job"
+        return
     code = main(["--json", *argv])
     out = capsys.readouterr().out
     assert code == 1

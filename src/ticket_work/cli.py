@@ -17,7 +17,7 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__, autoscan, jobspec, pending, pendingcmd, prune, readside, start
+from . import __version__, autoscan, job, jobspec, pending, pendingcmd, prune, readside, start
 from .config import ConfigError
 from .context import Context, ContextError, build_context
 from .hooks import Hooks
@@ -465,7 +465,7 @@ def build_start_services(
     hooks = Hooks(
         context.gateway, context.config.data, cli_hooks=args.hook or [], state_dir=state_dir
     )
-    return start.new_services(
+    services = start.new_services(
         config=context.config,
         gateway=context.gateway,
         hooks=hooks,
@@ -476,6 +476,9 @@ def build_start_services(
         decision_ids=args.decision_id or [],
         executable=jobspec.executable_argv(sys.argv[0]),
     )
+    # a start without jobsctl runs the job command in its own process (Start order step 11)
+    services.foreground = job.ForegroundJob(services)
+    return services
 
 
 def _start(args: argparse.Namespace) -> int:
@@ -549,6 +552,48 @@ def _print_start(output: start.StartOutput, args: argparse.Namespace) -> int:
 
 
 HANDLERS["start"] = _start
+
+
+def _job_command(args: argparse.Namespace) -> int:
+    """``_job WORK_ID``: what a jobsctl job runs (output is not a contract)."""
+    services = build_start_services(args, args.context, create=False)
+    try:
+        if services.store is None:
+            return _print_failure(
+                start.Failure.own(
+                    20,
+                    "refused",
+                    "there is no work item store: this is not a current job",
+                    reason="not_current_job",
+                ),
+                as_json=args.json,
+            )
+        command = job.JobCommand(services, args.work_id)
+        with _stop_children_on_signal():
+            try:
+                code = command.run()
+            except readside.CommandError as exc:
+                return _print_failure(exc, as_json=args.json)
+            except ConfigError as exc:
+                return _fail(
+                    EXIT_USAGE,
+                    "invalid_argument",
+                    str(exc),
+                    reason="invalid_config",
+                    details=exc.details(),
+                    as_json=args.json,
+                )
+        if args.json:
+            print(json.dumps({"job": {"exit_code": code, "outcome": command.outcome}}))
+        elif not args.quiet:
+            print(sanitize_text(f"job {args.work_id} ended: {command.outcome}"))
+        return code
+    finally:
+        if services.store is not None:
+            services.store.close()
+
+
+HANDLERS["_job"] = _job_command
 
 
 def _pending_command(
