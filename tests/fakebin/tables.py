@@ -80,6 +80,108 @@ WRITE_GLOBALS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 
 _TICKETCTL_YES = ("--expect-plan",)
 
+# agent-spawn, Launch flags (the pass-throughs to claude-session and agent-spawn's own flags) and
+# Resume order step 1 (usage checks): resume refuses ``--repo``, the worktree flags and
+# ``--ephemeral``, which are therefore not in its list.
+_PASS_THROUGH_VALUES = (
+    "--kind --mode --skill --plugin-dir --model --timeout --max-turns --permission-profile"
+    " --sandbox --setting-sources --env-allow --env-allowlist-only"
+)
+_PASS_THROUGH_SWITCHES = (
+    "--reads-third-party --auto-exit --no-auto-exit --implicit-done --no-implicit-done"
+)
+_COMMON_VALUES = (
+    "--prompt --prompt-file --input-file --placement --term-placement --name --label"
+    " --wait-timeout --result-file --hook --cwd"
+)
+LAUNCH_VALUES = (
+    f"{_PASS_THROUGH_VALUES} {_COMMON_VALUES} --repo --worktree --branch --base --ref"
+    " --worktree-name"
+)
+LAUNCH_SWITCHES = (
+    f"{_PASS_THROUGH_SWITCHES} --detach --no-bootstrap --copy-env --promote --no-promote"
+    " --ephemeral --wait --override-escalation"
+)
+RESUME_VALUES = f"{_PASS_THROUGH_VALUES} {_COMMON_VALUES} --select --reset"
+RESUME_SWITCHES = (
+    f"{_PASS_THROUGH_SWITCHES} --fork --allow-tainted --promote --no-promote --wait"
+    " --override-escalation"
+)
+WORKTREE_ONLY_FLAGS = (
+    "--branch",
+    "--base",
+    "--ref",
+    "--detach",
+    "--worktree-name",
+    "--no-bootstrap",
+    "--copy-env",
+)
+MODES = frozenset({"interactive", "headless"})
+SANDBOXES = frozenset({"required", "preferred", "off"})
+SETTING_SOURCES = frozenset({"user", "project", "local"})
+DURATION = re.compile(r"(?=.*[1-9])[0-9]+(\.[0-9]+)?(ms|s|m|h|d)?")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+RESERVED_LABEL_KEYS = frozenset({"agent", "kind"})
+
+
+def spawn_problem(command: tuple[str, ...], pairs: list[tuple[str, str | None]]) -> str | None:
+    """The value rules of ``agent-spawn launch`` and ``resume`` that the sibling answers with a
+    usage error (exit 2): enumerated values, durations, the worktree rules and the exclusive
+    flags. ``pairs`` is every flag of the call with its value (``None`` for a switch)."""
+    given = {name for name, _ in pairs}
+    values: dict[str, list[str]] = {}
+    for name, value in pairs:
+        if value is not None:
+            values.setdefault(name, []).append(value)
+    for value in values.get("--mode", []):
+        if value not in MODES:
+            return f"--mode {value!r} is not interactive or headless"
+    for value in values.get("--sandbox", []):
+        if value not in SANDBOXES:
+            return f"--sandbox {value!r} is not required, preferred or off"
+    for value in values.get("--setting-sources", []):
+        if value != "" and not set(value.split(",")) <= SETTING_SOURCES:
+            return f"--setting-sources {value!r} is not a comma list of user, project, local"
+    for flag in ("--timeout", "--wait-timeout"):
+        for value in values.get(flag, []):
+            ok = len(value) <= 32 and (
+                DURATION.fullmatch(value) is not None or (flag == "--timeout" and value == "none")
+            )
+            if not ok:
+                return f"{flag} {value!r} is not a positive duration"
+    for value in values.get("--model", []):
+        if value.startswith("-") or not value:
+            return "--model must not start with '-'"
+    for flag in ("--env-allow", "--env-allowlist-only"):
+        for value in values.get(flag, []):
+            if ENV_NAME.fullmatch(value) is None and not (
+                flag == "--env-allowlist-only" and not value
+            ):
+                return f"{flag} {value!r} is not a variable name"
+    for value in values.get("--label", []):
+        key = value.partition("=")[0]
+        if "=" not in value or not key or key in RESERVED_LABEL_KEYS:
+            return f"--label {value!r} is not key=value with a free key"
+    if "--prompt" in given and "--prompt-file" in given:
+        return "--prompt with --prompt-file"
+    if command == ("launch",):
+        mode = (values.get("--worktree") or [None])[-1]
+        if mode is not None and mode not in ("new", "none") and not mode.startswith("/"):
+            return "--worktree must be new, none or an absolute path"
+        if mode == "new" and "--repo" not in given:
+            return "--worktree new needs --repo"
+        if mode != "new":
+            for flag in WORKTREE_ONLY_FLAGS:
+                if flag in given:
+                    return f"{flag} only goes with --worktree new"
+    if command == ("resume",):
+        if "--cwd" in given and "--fork" not in given:
+            return "--cwd only goes with --fork"
+        if any(v.startswith("pre-launch=") for v in values.get("--hook", [])):
+            return "--hook pre-launch is refused on a resume"
+    return None
+
+
 GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
     "ticketctl": {
         ("get",): C((1, 50), "--fields --comments", "--include-adf"),
@@ -154,8 +256,15 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
         ("snapshot",): C((1, 1), switch="--no-bodies"),
     },
     "agent-spawn": {
-        ("launch",): C(write=True, open_flags=True),
-        ("resume",): C((0, 1), write=True, open_flags=True),
+        ("launch",): C(value=LAUNCH_VALUES, switch=LAUNCH_SWITCHES, write=True),
+        # ``resume (<agent_id> | --select k=v...)``: exactly one of the two forms
+        ("resume",): C(
+            (1, 1),
+            RESUME_VALUES,
+            RESUME_SWITCHES,
+            write=True,
+            alt=("--select", (0, 0), None),
+        ),
         ("wait",): C((1, 1), "--timeout --result-file"),
         ("list",): C(
             value="--label --status --session-state --kind --repo --mode --forked-from --since",

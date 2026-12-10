@@ -28,11 +28,11 @@ from tests.jobfix import (
     agent_result,
     attention_of,
     child_job,
-    flag_values,
     launch_calls,
     make_job_env,
     prime_job,
     row,
+    run_entry,
     run_job,
     write_artifact,
 )
@@ -188,18 +188,20 @@ def test_force_cancel_leaves_the_item_for_sync_and_a_rerun_adopts_the_agent(
 
 # --- crash injection at each step ----------------------------------------------------------------
 
-CRASH_STEPS = [
-    ("before", "jobsctl", "show", ()),
-    ("after", "jobsctl", "show", ()),
-    ("before", "ticketctl", "get", ()),
-    ("before", "agent-spawn", "list", ()),
-    ("before", "agent-spawn", "launch", ("--dry-run",)),
-    ("after", "agent-spawn", "launch", ("--dry-run",)),
-    ("before", "agent-spawn", "launch", ()),
+# (when, tool, command, argv_has, nth): ``nth`` counts the calls that match tool, command and
+# argv_has; the real launch is the 2nd ``launch`` call (the 1st is the dry run of the kind check)
+CRASH_STEPS: list[tuple[str, str, str, tuple[str, ...], int | None]] = [
+    ("before", "jobsctl", "show", (), None),
+    ("after", "jobsctl", "show", (), None),
+    ("before", "ticketctl", "get", (), None),
+    ("before", "agent-spawn", "list", (), None),
+    ("before", "agent-spawn", "launch", ("--dry-run",), None),
+    ("after", "agent-spawn", "launch", ("--dry-run",), None),
+    ("before", "agent-spawn", "launch", (), 2),
 ]
 
 
-@pytest.mark.parametrize(("when", "tool", "command", "argv_has"), CRASH_STEPS)
+@pytest.mark.parametrize(("when", "tool", "command", "argv_has", "nth"), CRASH_STEPS)
 def test_a_crash_at_each_step_before_the_launch_leaves_a_state_a_rerun_converges_from(
     env: StartEnv,
     children: list[subprocess.Popen[str]],
@@ -207,8 +209,9 @@ def test_a_crash_at_each_step_before_the_launch_leaves_a_state_a_rerun_converges
     tool: str,
     command: str,
     argv_has: tuple[str, ...],
+    nth: int | None,
 ) -> None:
-    env.fakes.crash(when, tool, command, argv_has=argv_has, first=True)
+    env.fakes.crash(when, tool, command, argv_has=argv_has, nth=nth, first=True)
     child = child_job(env)
     children.append(child)
     assert child.wait(timeout=60) == -signal.SIGKILL
@@ -221,9 +224,12 @@ def test_a_crash_at_each_step_before_the_launch_leaves_a_state_a_rerun_converges
         "PRAGMA integrity_check"
     ).fetchone() == ("ok",)
     assert row(env)["phase"] == "starting" and row(env)["agent"] is None
+    if nth == 2:  # the crash was in the real launch call: it was reached and did not answer
+        assert [c.argv for c in launch_calls(env)] != []
     run = run_job(env)  # the lease of the dead process is taken over
     assert run.result == 0
-    assert len(launch_calls(env)) == 1  # exactly one agent is ever launched
+    # exactly one launch answered: a crash before the real launch left none, a rerun makes one
+    assert len([c for c in launch_calls(env) if c.exit == 0]) == 1
 
 
 def test_a_crash_after_the_launch_answered_never_launches_a_second_agent(
@@ -261,6 +267,54 @@ def test_a_crash_after_the_launch_answered_never_launches_a_second_agent(
     assert len(launch_calls(env)) == 1  # still the one launch of the crashed run
     assert len(env.calls("agent-spawn", "resume")) == 1
     assert json.loads(row(env)["agent"])["id"] == AGENT
+
+
+# the crashes inside ticket-work itself, after the agent answered: (method, when, outcome of the
+# answer). The child kills itself at the entry (``before``) or at the return (``after``) of the
+# method; nothing is killed from outside.
+INTERNAL_CRASHES = [
+    ("_store_result", "after", "done"),
+    ("_done", "before", "done"),
+    ("_set_attention", "after", "timeout"),
+]
+
+
+@pytest.mark.parametrize(("method", "when", "outcome"), INTERNAL_CRASHES)
+def test_a_crash_after_the_agent_answered_leaves_the_agent_for_a_rerun_to_resume(
+    env: StartEnv,
+    children: list[subprocess.Popen[str]],
+    method: str,
+    when: str,
+    outcome: str,
+) -> None:
+    code = 0 if outcome == "done" else 16
+    answer = (
+        agent_result(artifact=write_artifact(env.tmp_path))
+        if outcome == "done"
+        else agent_result("timeout", 16, report_status=None)
+    )
+    env.fakes.respond("agent-spawn", "launch", payload=answer, code=code, validate=False)
+    child = child_job(env, crash_in=(method, when))
+    children.append(child)
+    assert child.wait(timeout=60) == -signal.SIGKILL
+    assert len([c for c in launch_calls(env) if c.exit == code]) == 1  # the agent did answer
+    assert sqlite3.connect(env.state_dir / "state.db").execute(
+        "PRAGMA integrity_check"
+    ).fetchone() == ("ok",)
+    assert json.loads(row(env)["agent"])["id"] == AGENT  # stored with the result, first
+    # the rerun finds the stored agent, parked after a run: it resumes, never launches again
+    env.fakes.reset_rules()
+    prime_job(env)
+    show = sample("agent-spawn/show/parked")
+    show["agent"] = agent_object()
+    show["runs"] = [run_entry({**agent_result()["run"], "phase": "session"})]
+    env.fakes.respond("agent-spawn", "show", payload=show)
+    env.fakes.respond("agent-spawn", "resume", payload=answer, code=code, validate=False)
+    run = run_job(env)
+    assert run.result == code
+    assert len(launch_calls(env)) == 1 and len(env.calls("agent-spawn", "resume")) == 1
+    if outcome == "timeout":
+        assert attention_of(env) == {"agent_failed": {"code": "timeout"}}
 
 
 # --- the foreground run of start -----------------------------------------------------------------
@@ -388,5 +442,5 @@ def test_the_flag_values_of_a_foreground_launch_are_the_same_as_a_queued_one(
     )
     assert start_fg(fg, capsys)[0] == 0
     argv = launch_calls(fg)[0].argv
-    assert flag_values(argv, "--actor") == ["human:t"]
+    assert "--actor=human:t" in argv
     assert "--decision-id=start-by:human:t" in argv

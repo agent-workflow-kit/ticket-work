@@ -220,10 +220,10 @@ class Reject(_Command):
             if not self.args.dry_run:
                 drop_record(env_of(self.svc), self.lease, row, status="rejected", extra=None)
         else:  # a launch record: cancel the held job, restore the start when the agent never ran
-            if item is None or item["phase"] != "starting":
+            if item is None or item["phase"] not in launchpending.LAUNCH_PHASES:
                 raise _refusal(
                     "not_pending",
-                    "the item is not in phase starting",
+                    "the item is not in a phase a job runs in",
                     {"phase": None if item is None else str(item["phase"])},
                 )
             if not self.args.dry_run:
@@ -262,10 +262,10 @@ class Confirm(_Command):
             # todo(#32): after a dialog yes this record must run self._renew_claim first
             # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
             raise _not_implemented("confirming a transition or comment record", 32)
-        if item is None or item["phase"] != "starting":
+        if item is None or item["phase"] not in launchpending.LAUNCH_PHASES:
             raise _refusal(
                 "not_pending",
-                "the item is not in phase starting",
+                "the item is not in a phase a job runs in",
                 {"phase": None if item is None else str(item["phase"])},
             )
         return self._confirm_launch(row, item)

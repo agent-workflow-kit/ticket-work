@@ -31,7 +31,7 @@ from tests.startfix import (
 )
 from ticket_work import bundle, workstore
 from ticket_work.config import load_config
-from ticket_work.gateway import Gateway, LowerResult
+from ticket_work.gateway import Gateway, LowerFailure, LowerResult
 from ticket_work.hooks import Hooks
 from ticket_work.job import JobCommand
 from ticket_work.start import Failure, new_services
@@ -138,7 +138,11 @@ def prime_job(env: StartEnv, *, ticket: dict[str, Any] | None = None) -> None:
 
 
 def agent_object(
-    *, status: str = "parked", attention: str | None = None, agent_id: str = AGENT
+    *,
+    status: str = "parked",
+    attention: str | None = None,
+    agent_id: str = AGENT,
+    **over: Any,
 ) -> dict[str, Any]:
     agent = copy.deepcopy(sample("agent-spawn/launch/done")["agent"])
     agent.update(
@@ -152,7 +156,46 @@ def agent_object(
             "worktree": {"record_id": RECORD, "path": "/work/wt", "owned": True},
         }
     )
+    agent.update(over)
     return agent
+
+
+def show_doc(
+    *,
+    status: str = "parked",
+    runs: Any = (),
+    park_reason: str | None = "launch_failed",
+    csession_id: str | None = None,
+    attention: str | None = "launch_failed",
+) -> dict[str, Any]:
+    """The answer of ``agent-spawn show``: by default an agent whose launch failed before a session
+    was allocated and that has no run (the one state that counts as ``never_ran``)."""
+    doc = copy.deepcopy(sample("agent-spawn/show/parked"))
+    doc["agent"] = agent_object(
+        status=status, attention=attention, park_reason=park_reason, csession_id=csession_id
+    )
+    if runs is None:
+        del doc["runs"]
+    else:
+        doc["runs"] = list(runs)
+    return doc
+
+
+def run_entry(outcome: Any) -> dict[str, Any]:
+    """One entry of ``runs`` of ``agent-spawn show`` with the given ``outcome``."""
+    return {
+        "run": 1,
+        "csession_id": "cs-abcdefgh",
+        "run_kind": "implement",
+        "mode": "interactive",
+        "promoted": False,
+        "auto_resumed": False,
+        "adopted_at": None,
+        "ended_at": None,
+        "first_working_at": None,
+        "window": None,
+        "outcome": outcome,
+    }
 
 
 END_REASONS = {
@@ -245,6 +288,9 @@ class SpyGateway(Gateway):
         super().__init__(*args, **kwargs)
         self.files: dict[str, str] = {}
         self.order: list[str] = []
+        # a lower failure raised for the real (not dry-run) launch and resume call, as the
+        # gateway raises one for a timeout, a spawn error or a missing tool
+        self.agent_error: LowerFailure | None = None
 
     def call(self, tool: str, args: Sequence[str], **kwargs: Any) -> LowerResult:
         self.order.append(f"{tool} {args[0]}")
@@ -255,6 +301,13 @@ class SpyGateway(Gateway):
                         self.files[f"{args[0]}{flag}"] = Path(path).read_text(encoding="utf-8")
                     except OSError:
                         self.files[f"{args[0]}{flag}"] = "<missing>"
+        if (
+            self.agent_error is not None
+            and tool == "agent-spawn"
+            and args[0] in ("launch", "resume")
+            and "--dry-run" not in args
+        ):
+            raise self.agent_error
         return super().call(tool, args, **kwargs)
 
 
@@ -299,12 +352,14 @@ def run_job(
     restorer: Any = None,
     hooks: Sequence[str] = (),
     actor: str = "auto:unknown",
+    agent_error: LowerFailure | None = None,
     **over: Any,
 ) -> JobRun:
     """Run ``JobCommand`` in this process with services built the way the CLI builds them. The
     job environment is ``environ`` (default: this process's) plus ``JOBSCTL_JOB_ID``."""
     config = load_config(env.cfg)
-    gateway = SpyGateway.from_config(config.data)  # type: ignore[assignment]
+    gateway: SpyGateway = SpyGateway.from_config(config.data)  # type: ignore[assignment]
+    gateway.agent_error = agent_error
     hooked = Hooks(gateway, config.data, cli_hooks=list(hooks), state_dir=env.state_dir)
     store = Store.open(INSTANCE)
     try:
@@ -337,10 +392,10 @@ def run_job(
         store.close()
 
 
-def child_job(env: StartEnv, *, job_id: str | None = JOB, extra_env: Mapping[str, str] = {}) -> Any:
-    """``_job`` as a child process (``python -m ticket_work``) with the fakes on its PATH; the
-    caller owns the ``Popen`` and signals exactly its pid."""
-    environ = {
+def child_environ(env: StartEnv, extra_env: Mapping[str, str] = {}) -> dict[str, str]:
+    """The environment of a child ``ticket-work``: private HOME and XDG directories, the fakes as
+    the only PATH and the source tree on ``PYTHONPATH``."""
+    return {
         **isolated_env(env.tmp_path),
         "PATH": str(env.fakes.bin),
         "TICKET_WORK_INSTANCE": INSTANCE,
@@ -348,28 +403,63 @@ def child_job(env: StartEnv, *, job_id: str | None = JOB, extra_env: Mapping[str
         **env.fakes.child_env(),
         **extra_env,
     }
-    if job_id is not None:
-        environ["JOBSCTL_JOB_ID"] = job_id
+
+
+def child_cli(
+    env: StartEnv,
+    *args: str,
+    extra_env: Mapping[str, str] = {},
+    crash_in: tuple[str, str] | None = None,
+    actor: str = "auto:unknown",
+) -> Any:
+    """``ticket-work --json --config <cfg> --actor <actor> <args>`` as a child process with
+    the fakes on its PATH; the caller owns the ``Popen`` and signals exactly its pid.
+    ``crash_in=(method, "before" | "after")`` makes the child SIGKILL itself at the entry or at
+    the return of that ``JobCommand`` method."""
+    argv = ["--json", "--config", env.cfg, "--actor", actor, *args]
+    if crash_in is None:
+        command = [sys.executable, "-m", "ticket_work", *argv]
+    else:
+        method, when = crash_in
+        code = (
+            "import os, signal, sys\n"
+            "from ticket_work import job\n"
+            f"original = job.JobCommand.{method}\n"
+            "def wrapped(self, *a, **k):\n"
+            f"    if {when == 'before'!r}:\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    out = original(self, *a, **k)\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return out\n"
+            f"job.JobCommand.{method} = wrapped\n"
+            "from ticket_work.cli import main\n"
+            "sys.exit(main())\n"
+        )
+        command = [sys.executable, "-c", code, *argv]
     return subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "ticket_work",
-            "--json",
-            "--config",
-            env.cfg,
-            "--actor",
-            "auto:unknown",
-            "_job",
-            WORK_ID,
-        ],
-        env=environ,
+        command,
+        env=child_environ(env, extra_env),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
+
+
+def child_job(
+    env: StartEnv,
+    *,
+    job_id: str | None = JOB,
+    extra_env: Mapping[str, str] = {},
+    crash_in: tuple[str, str] | None = None,
+) -> Any:
+    """``_job`` as a child process (``python -m ticket_work``) with the fakes on its PATH; the
+    caller owns the ``Popen`` and signals exactly its pid."""
+    variables = dict(extra_env)
+    if job_id is not None:
+        variables["JOBSCTL_JOB_ID"] = job_id
+    return child_cli(env, "_job", WORK_ID, extra_env=variables, crash_in=crash_in)
 
 
 def row(env: StartEnv) -> dict[str, Any]:

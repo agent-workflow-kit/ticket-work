@@ -488,6 +488,33 @@ def test_every_tabled_error_code_is_in_the_pinned_error_schema() -> None:
         ("wtctl", ["locate"]),  # no repo id
         ("wtctl", ["locate", "x", "--dry-run"]),  # locate takes no --dry-run
         ("wtctl", ["show", "x", "--bogus"]),
+        # agent-spawn launch and resume: Launch flags and Resume order step 1
+        ("agent-spawn", ["launch", "--bogus"]),
+        ("agent-spawn", ["launch", "--mode", "root"]),
+        ("agent-spawn", ["launch", "--sandbox", "none"]),
+        ("agent-spawn", ["launch", "--setting-sources", "user,nope"]),
+        ("agent-spawn", ["launch", "--timeout", "0"]),
+        ("agent-spawn", ["launch", "--timeout", "soon"]),
+        ("agent-spawn", ["launch", "--model", "-m"]),
+        ("agent-spawn", ["launch", "--env-allowlist-only", "A=B"]),
+        ("agent-spawn", ["launch", "--label", "agent=x"]),
+        ("agent-spawn", ["launch", "--label", "nopair"]),
+        ("agent-spawn", ["launch", "--worktree", "new"]),  # no --repo
+        ("agent-spawn", ["launch", "--worktree", "relative/dir", "--repo", "r"]),
+        ("agent-spawn", ["launch", "--branch", "b"]),  # no --worktree new
+        ("agent-spawn", ["launch", "--worktree", "none", "--base", "main"]),
+        ("agent-spawn", ["launch", "--prompt", "t", "--prompt-file", "/p"]),
+        ("agent-spawn", ["launch", "ag-abcdefgh"]),  # a positional
+        ("agent-spawn", ["resume"]),  # neither an id nor --select
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--repo", "r"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--worktree", "new"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--branch", "b"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--base", "main"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--ephemeral"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--hook", "pre-launch=true"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--prompt", "t", "--prompt-file", "/p"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--cwd", "/x"]),  # --cwd needs --fork
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--select", "a=b"]),  # both forms
     ],
 )
 def test_an_argv_the_sibling_would_refuse_exits_2_and_is_a_violation(
@@ -517,6 +544,25 @@ def test_an_argv_the_sibling_would_refuse_exits_2_and_is_a_violation(
         ("forgectl", ["snapshot", "x", "--no-bodies"]),
         ("jobsctl", ["add", "--queue", "q", "--", "echo", "--bogus"]),
         ("agent-spawn", ["launch", "--repo", "r", "--worktree", "new"]),
+        (
+            "agent-spawn",
+            [
+                *("launch", "--kind", "implement", "--mode", "headless", "--repo", "r"),
+                *("--worktree", "new", "--branch", "b", "--base", "main", "--sandbox", "off"),
+                *("--setting-sources", "", "--timeout", "90m", "--env-allowlist-only", "PATH"),
+                *("--label", "a=b", "--wait", "--actor=human:t"),
+            ],
+        ),
+        (
+            "agent-spawn",
+            [
+                *("resume", "ag-abcdefgh", "--mode", "interactive", "--skill", "s"),
+                *("--setting-sources", "project,user", "--timeout", "none"),
+                *("--prompt-file", "/p", "--wait", "--hook", "post-launch=true"),
+            ],
+        ),
+        ("agent-spawn", ["resume", "--select", "a=b", "--select", "c=d"]),
+        ("agent-spawn", ["resume", "ag-abcdefgh", "--fork", "--cwd", "/x"]),
         ("wtctl", ["locate", "x"]),
         ("jobsctl", ["show", "--unique-key", "k"]),
         ("jobsctl", ["show", "jb-abcdefgh", "--no-output"]),

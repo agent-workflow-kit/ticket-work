@@ -149,7 +149,12 @@ def parse_snapshot(raw: object) -> Snapshot:
     if not isinstance(unattended, bool):
         raise _corrupt("unattended flag")
     actor = snap.get("actor")
-    if not isinstance(actor, str) or not 1 <= len(actor) <= 128 or "\n" in actor:
+    if (
+        not isinstance(actor, str)
+        or not 1 <= len(actor) <= 128
+        or "\n" in actor
+        or actor.startswith("-")
+    ):
         raise _corrupt("actor")
     ids = _names(snap.get("decision_ids"), "decision ids", DECISION_ID_RE)
     timeout = _optional(snap.get("timeout"), DURATION_RE, "timeout")
@@ -169,6 +174,12 @@ def parse_snapshot(raw: object) -> Snapshot:
         actor=actor,
         decision_ids=ids,
     )
+
+
+def _unattended(snap: Snapshot) -> bool:
+    """Unattended runs: the stored flag (``start --auto`` stores true) or the definition itself, a
+    ``headless`` mode or an ``auto:`` actor; a stored false never weakens the definition."""
+    return snap.unattended or preconditions.is_unattended(snap.mode, snap.actor)
 
 
 def agent_env_names(snap: Snapshot, environ: Mapping[str, str]) -> list[str]:
@@ -390,14 +401,16 @@ class JobCommand:
         item = self._enter()
         snap = parse_snapshot(item["settings"])
         ids = self._ids(snap)
-        agent_id = self._stored_agent(item)
-        early = self._pre_launch(item, snap, ids, agent_id)
+        found = self._find_agent(item, snap, self._stored_agent(item))
+        if found["status"] in ("live", "launching"):
+            # a wait builds no prompt: neither the hooks nor the reporter rule apply
+            return self._launch_or_resume(item, snap, ids, found)
+        early = self._pre_launch(item, snap, ids, found["id"])
         if early is not None:
             return early
         ids = self._ids(snap, self._hook_ids)
-        if snap.unattended:
-            self._check_reporter(item, snap, ids, agent_id)
-        found = self._find_agent(item, snap, ids, agent_id)
+        if _unattended(snap):
+            self._check_reporter(item, snap, ids, found["id"])
         return self._launch_or_resume(item, snap, ids, found)
 
     # --- step 2: hooks ------------------------------------------------------------------------
@@ -444,16 +457,28 @@ class JobCommand:
     def _skip_confirmed_hook(self) -> bool:
         """``confirm`` of a launch record that a ``pre-launch`` hook escalated approves exactly one
         run of this job: the hook that escalated is skipped once (a record is consumed once), as
-        ``confirm`` skips the hook named in ``escalated_by`` for a start."""
+        ``confirm`` skips the hook named in ``escalated_by`` for a start.
+
+        The record must be the one of this job: ``details.job_id`` equals ``JOBSCTL_JOB_ID`` (a
+        record confirmed for another job, or an earlier job of the item, approves nothing here; a
+        foreground run has no held job and never skips). ``details.attempt`` is the attempt that
+        was held; it is not compared, because whether ``jobsctl retry`` advances the attempt is
+        not verifiable offline (the job id is what binds the record to the retried job).
+
+        todo(#32): ``stop`` and ``restart`` must close or consume every confirmed launch record of
+        the item, so that a confirmed record that was never consumed cannot approve a later run."""
+        if self.job_id is None:
+            return False
         lease = self._lease()
         try:
             with self.store.transaction(lease) as conn:
                 row = conn.execute(
                     "SELECT id FROM pending WHERE work_id = ? AND action = 'launch' "
                     "AND status = 'confirmed' AND escalated_by = 'pre-launch' "
+                    "AND json_extract(details, '$.job_id') = ? "
                     "AND COALESCE(json_extract(details, '$.consumed'), 0) = 0 "
                     "ORDER BY created DESC, id LIMIT 1",
-                    (self.work_id,),
+                    (self.work_id, self.job_id),
                 ).fetchone()
                 if row is None:
                     return False
@@ -585,7 +610,7 @@ class JobCommand:
         return agent_state(self.svc.gateway, item, agent_id)
 
     def _find_agent(
-        self, item: sqlite3.Row, snap: Snapshot, ids: Sequence[str], agent_id: str | None
+        self, item: sqlite3.Row, snap: Snapshot, agent_id: str | None
     ) -> dict[str, Any]:
         """Step 3. Returns ``{"id": <id or None>, "status": <agent status or None>}``."""
         if agent_id is None:
@@ -648,6 +673,8 @@ class JobCommand:
         agent_id: str | None = found["id"]
         status: str | None = found["status"]
         files = _Prompts(self.svc.state_dir)
+        lower: LowerFailure | None = None
+        result: LowerResult | None = None
         try:
             files.result = prompt.write_prompt_file(self.svc.state_dir, "", max_bytes=0)
             if status in ("live", "launching"):
@@ -671,9 +698,17 @@ class JobCommand:
                 else:
                     args = self._resume_args(item, snap, files, ids, agent_id)
                 action = "launch" if agent_id is None else "resume"
-            result = self._agent_call(args, action, snap, ids)
+            try:
+                result = self._agent_call(args, action, snap, ids)
+            except LowerFailure as exc:
+                lower = exc  # rows 10 and 11 decide below, once the prompt files are gone
         finally:
             files.remove()
+        if lower is not None:
+            return self._lower_row(
+                item, snap, ids, agent_id, None, forced=Failure.from_lower(lower)
+            )
+        assert result is not None
         return self._classify(item, snap, ids, agent_id, result)
 
     def _build_files(
@@ -714,7 +749,7 @@ class JobCommand:
                 mode=snap.mode,
                 actor=snap.actor,
                 draft_pr=True,
-                unattended=snap.unattended,
+                unattended=_unattended(snap),
             )
             board = self.data["boards"].get(item["board"]) or {}
             answer = item["pending_answer"]
@@ -780,7 +815,7 @@ class JobCommand:
 
     def _identity(self, item: sqlite3.Row, snap: Snapshot, ids: Sequence[str]) -> list[str]:
         """``--actor`` and ``--decision-id`` of an agent call (the snapshot's own)."""
-        return ["--actor", snap.actor, *(f"--decision-id={d}" for d in ids)]
+        return [f"--actor={snap.actor}", *(f"--decision-id={d}" for d in ids)]
 
     def _launch_flags(
         self, item: sqlite3.Row, snap: Snapshot, files: _Prompts, ids: Sequence[str]
@@ -845,7 +880,11 @@ class JobCommand:
         self, item: sqlite3.Row, snap: Snapshot, files: _Prompts, ids: Sequence[str]
     ) -> None:
         """``agent-spawn launch --dry-run`` with the same flags: kind ``implement``, not reading
-        third-party text, nothing refused and no warning (otherwise nothing is launched)."""
+        third-party text, nothing refused and no warning (otherwise nothing is launched).
+
+        A dry-run call that itself failed (no plan printed, or an error exit) keeps its own mapping
+        (its exit, its retry class) with ``details.cause: kind_check`` added; only a call that
+        printed a plan that does not describe an implement run is the permanent exit 12."""
         args = [
             "launch",
             *self._launch_flags(item, snap, files, ids),
@@ -854,6 +893,18 @@ class JobCommand:
         ]
         result, outcome = self._call("agent-spawn", args)
         data = result.data if isinstance(result.data, dict) else {}
+        planned = "agent_settings" in data
+        if (
+            not outcome.ok
+            and outcome.error is not None
+            and not (
+                planned and data.get("would_refuse") is not None  # pyright: ignore[reportUnknownMemberType]
+            )
+        ):
+            failure = Failure.from_outcome(outcome)
+            failure.body["details"] = {**failure.body.get("details", {}), "cause": "kind_check"}
+            failure.details = failure.body["details"]
+            raise failure
         settings: Any = data.get("agent_settings")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         kind = settings.get("kind") if isinstance(settings, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if not (
@@ -894,11 +945,15 @@ class JobCommand:
             )
         except LowerFailure as exc:
             self._finish_attempt(attempt, "unknown" if exc.transient else "failed")
-            raise Failure.from_lower(exc) from exc
+            raise
         except BaseException:
             self._finish_attempt(attempt, "unknown")  # a signal: the agent may be running
             raise
-        self._finish_attempt(attempt, "ok" if result.exit_code in (0, 13) else "failed")
+        # an agent that ran and ended in failure (14 to 18) changed things that nothing here can
+        # tell: the audit result is unknown (``changed`` null), never a definite "failed"
+        ran = result.exit_code in (14, 15, 16, 17, 18)
+        ok = result.exit_code in (0, 13)
+        self._finish_attempt(attempt, "ok" if ok else "unknown" if ran else "failed")
         return result
 
     @staticmethod
@@ -968,6 +1023,9 @@ class JobCommand:
             agent_id = shown["id"]
         code = result.exit_code
         self._store_result(shown, report, clear_answer=True)
+        if code in (130, 143):  # row 8, also without any output
+            self.outcome = "interrupted"
+            return code
         if data is None or ("error" not in data and "agent" not in data):  # row 12
             return self._lower_row(
                 item,
@@ -986,7 +1044,7 @@ class JobCommand:
         if code == 0 and "agent" in data:
             return self._done(item, snap, ids, data)
         if code == 13:
-            return self._escalated(item, snap, ids, data, shown)
+            return self._escalated(item, snap, ids, data, shown, report)
         if code in (14, 16, 17, 18):
             name = OUTCOME_NAMES[code]
             self._set_attention("agent_failed", name)
@@ -995,9 +1053,6 @@ class JobCommand:
         if code == 15:
             self.outcome = "killed"
             return 15
-        if code in (130, 143):
-            self.outcome = "interrupted"
-            return code
         if code == 20 and self._third_party_reason(result) is not None:
             self._set_attention("job_failed", self._third_party_reason(result))
             self.outcome = "refused"
@@ -1133,23 +1188,24 @@ class JobCommand:
         ids: Sequence[str],
         data: Mapping[str, Any],
         shown: dict[str, Any] | None,
+        report: Any,
     ) -> int:
-        """Rows 3 and 4: exit 13. ``phase: launch`` is the launch escalation of agent-spawn (a
-        pending ``launch`` record); otherwise the agent reported blocked or needs-input."""
-        if data.get("phase") == "launch":
+        """Rows 3 and 4: exit 13. A launch escalation of agent-spawn (a pending ``launch`` record)
+        is the result object with ``phase: launch`` or an error envelope whose code is
+        ``escalated`` or ``confirmation_required``; otherwise the agent reported blocked or
+        needs-input. The detail of ``agent_blocked`` is the agent's ``needs_attention`` (``blocked``
+        for a blocked report, ``escalated`` for needs-input), taken from ``report.status`` when the
+        agent object does not carry it."""
+        error = data.get("error")
+        lower_code = error.get("code") if isinstance(error, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if data.get("phase") == "launch" or lower_code in ("escalated", "confirmation_required"):
             self._hold_launch(item, snap, ids, None)
             self.outcome = "launch_escalated"
             return 13
-        code = (
-            shown["needs_attention"]
-            if shown
-            and shown["needs_attention"]
-            in (
-                "blocked",
-                "escalated",
-            )
-            else "blocked"
-        )
+        code = shown["needs_attention"] if shown else None
+        if code not in ("blocked", "escalated"):
+            status = report.get("status") if isinstance(report, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            code = "escalated" if status == "needs-input" else "blocked"
         self._set_attention("agent_blocked", code)
         self.outcome = "blocked"
         return 13
@@ -1160,7 +1216,7 @@ class JobCommand:
         snap: Snapshot,
         ids: list[str],
         agent_id: str | None,
-        result: LowerResult,
+        result: LowerResult | None,
         *,
         forced: Failure | None = None,
     ) -> int:
@@ -1171,6 +1227,7 @@ class JobCommand:
         if forced is not None:
             failure = forced
         else:
+            assert result is not None
             outcome = map_lower(result, CallContext(subject=Subject.OTHER))
             if outcome.error is None:
                 failure = Failure.own(12, "lower_failed", "agent-spawn failed", tool="agent-spawn")

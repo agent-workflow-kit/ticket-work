@@ -29,6 +29,9 @@ from .startseams import RestoreRequest
 from .statedir import StateError
 
 JOB_ACTOR = "auto:ticket-work"
+# the phases in which a job holds a launch record (the job command's own phases): confirm, reject
+# and expiry accept all three, and only ``starting`` can still be undone by the restore flow
+LAUNCH_PHASES = ("starting", "working", "in_review")
 
 
 def ready(env: PendingEnv) -> bool:
@@ -101,7 +104,7 @@ def end_launch(env: PendingEnv, lease: Lease, row: sqlite3.Row, *, status: str) 
     )
     released = False
     try:
-        if item is not None and item["phase"] == "starting":
+        if item is not None and item["phase"] in LAUNCH_PHASES:
             cancel_job(env, attempt, item)
             released = _restore_or_clear(env, lease, item, status)
         stamp = workstore.now_ts()
@@ -121,12 +124,13 @@ def end_launch(env: PendingEnv, lease: Lease, row: sqlite3.Row, *, status: str) 
 
 
 def _restore_or_clear(env: PendingEnv, lease: Lease, item: sqlite3.Row, status: str) -> bool:
-    """The agent never ran: the restore flow (the cancel was a human's or the expiry's, so the
-    claim is released plainly). The agent ran: only ``job_held`` is cleared."""
+    """The agent never ran and the item is ``starting``: the restore flow (the cancel was a
+    human's or the expiry's, so the claim is released plainly). Otherwise (the agent ran, or the
+    item is already ``working`` or ``in_review``): only ``job_held`` is cleared."""
     assert env.gateway is not None and env.restorer is not None
     work_id = str(item["id"])
     stored = _stored_agent(item)
-    if agent_state(env.gateway, item, stored) == "never_ran":
+    if item["phase"] == "starting" and agent_state(env.gateway, item, stored) == "never_ran":
         decision = decide(Outcome.FAILURE_AFTER_WRITE, human_canceled=True)
         reason = "launch_rejected" if status == "rejected" else "launch_expired"
         result = env.restorer.restore(
@@ -196,6 +200,11 @@ def retry_held_job(
         )
     pending_id = str(row["id"])
     stamp = workstore.now_ts()
+    # todo(#31): a crash between marking the record ``confirmed`` here and ``jobsctl retry`` below
+    # leaves a confirmed record and a held job; the Repair step of ``sync`` must find that pair and
+    # either retry the job or open the record again. An unknown-outcome retry failure (a transport
+    # failure after the request may have been sent) opens the record again too, so a later
+    # confirm may retry a job that was in fact retried and produce a second escalation record.
     with env.store.transaction(lease) as txn:
         workstore.update_pending(
             txn,

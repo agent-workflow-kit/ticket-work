@@ -161,10 +161,18 @@ def _branch_of(gateway: Gateway, record: str) -> str | None:
     return branch if isinstance(branch, str) else None
 
 
+LAUNCH_PARK_REASONS: Final = ("launch_failed", "vetoed", "escalated")
+
+
 def agent_state(gateway: Gateway, item: sqlite3.Row, agent_id: str | None) -> str:
-    """The agent state the restore flow needs (Restore, condition (a)): ``never_ran`` (adoption
-    found none, or every run of the agent ended in the launch phase), ``ran``, or ``unknown``
-    (adoption or a read failed: no restore may rely on it)."""
+    """The agent state the restore flow needs (Restore, condition (a)): ``never_ran``, ``ran`` or
+    ``unknown`` (no restore may rely on it).
+
+    ``never_ran`` is proven only when adoption found no agent, or when ``agent-spawn show`` reports
+    an agent that is ``parked``, has no session (``csession_id`` null), parked for a launch-phase
+    reason and has no run, or only runs whose outcome is a launch-phase outcome. A run that is
+    still open (null outcome), a missing ``runs`` list, an agent that is ``launching`` or
+    ``live`` and any failed read are ``unknown``. A run that left the launch phase is ``ran``."""
     if agent_id is None:
         found = adopt(gateway, item)
         if found.result == "none":
@@ -179,10 +187,22 @@ def agent_state(gateway: Gateway, item: sqlite3.Row, agent_id: str | None) -> st
     outcome = map_lower(result, CallContext(subject=Subject.STORED_AGENT))
     data = result.data if isinstance(result.data, dict) else None
     runs = data.get("runs") if data is not None else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    if not outcome.ok or not isinstance(runs, list):
+    if not outcome.ok or data is None or not isinstance(runs, list):
         return "unknown"
+    open_run = False
     for run in runs:  # pyright: ignore[reportUnknownVariableType]
         done = run.get("outcome") if isinstance(run, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        if not isinstance(done, dict) or done.get("phase") != "launch":  # pyright: ignore[reportUnknownMemberType]
+        if not isinstance(done, dict):
+            open_run = True
+        elif done.get("phase") != "launch":  # pyright: ignore[reportUnknownMemberType]
             return "ran"
+    agent: Any = data.get("agent")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if open_run or not isinstance(agent, dict):
+        return "unknown"
+    if (
+        agent.get("status") != "parked"  # pyright: ignore[reportUnknownMemberType]
+        or agent.get("csession_id") is not None  # pyright: ignore[reportUnknownMemberType]
+        or agent.get("park_reason") not in LAUNCH_PARK_REASONS  # pyright: ignore[reportUnknownMemberType]
+    ):
+        return "unknown"
     return "never_ran"

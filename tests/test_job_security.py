@@ -176,6 +176,7 @@ def test_agent_env_names_unit() -> None:
         {"timeout": "-5m"},
         {"unattended": "yes"},
         {"actor": ""},
+        {"actor": "-x"},  # a leading dash would be a flag lookalike
         {"actor": "human:x\ninjected"},
         {"decision_ids": ["ok", "bad id with space"]},
     ],

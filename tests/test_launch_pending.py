@@ -25,6 +25,7 @@ from tests.jobfix import (
     prime_job,
     row,
     run_job,
+    show_doc,
     write_artifact,
 )
 from tests.pendfix import run
@@ -61,7 +62,9 @@ def held(env: StartEnv, *, status: str = "held", attempt: int = 2) -> None:
     )
 
 
-def hold_launch(env: StartEnv, *, escalated_by: str | None = "pre-launch") -> str:
+def hold_launch(
+    env: StartEnv, *, escalated_by: str | None = "pre-launch", job_id: str = JOB
+) -> str:
     with env.store.transaction() as conn:
         pid = workstore.insert_pending(
             conn,
@@ -72,13 +75,19 @@ def hold_launch(env: StartEnv, *, escalated_by: str | None = "pre-launch") -> st
             expires_in=timedelta(days=7),
             plan_sha256={},
             launch_sha256="a" * 64,
-            details={"job_id": JOB, "reason": "launch_escalated"},
+            details={"job_id": job_id, "reason": "launch_escalated"},
             escalated_by=escalated_by,
         )
         attention_store.set_attention(
             conn, WORK_ID, "job_held", "launch_escalated", actor="auto:t", state_dir=env.state_dir
         )
     return pid
+
+
+def veto_hook(tmp_path: Path) -> str:
+    """A ``pre-launch`` hook that records each run in a file and vetoes (exit 1)."""
+    cmd = f"/bin/sh -c 'echo run >> {tmp_path / 'hook-runs'}; exit 1'"
+    return f'hooks:\n  pre-launch:\n    - {{cmd: "{cmd}", timeout: 30}}\n'
 
 
 def cancels(env: StartEnv) -> list[Any]:
@@ -179,7 +188,7 @@ def test_reject_refuses_an_item_that_is_not_starting(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = make_job_env(monkeypatch, fakes, tmp_path)
-    add_job_item(env, phase="working")
+    add_job_item(env, phase="merged")
     prime_job(env)
     pid = hold_launch(env)
     code, out = run(env, capsys, "reject", "--yes", pid, schema=False)
@@ -299,7 +308,7 @@ def test_confirm_refuses_an_item_that_is_not_starting(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = make_job_env(monkeypatch, fakes, tmp_path)
-    add_job_item(env, phase="working")
+    add_job_item(env, phase="merged")
     prime_job(env)
     pid = hold_launch(env)
     code, out = run(env, capsys, "confirm", "--yes", pid, schema=False)
@@ -433,8 +442,9 @@ def test_a_confirmed_pre_launch_escalation_is_skipped_once_by_the_retried_job(
     assert len(env.calls("agent-spawn", "launch")) == 2  # the dry run and the launch
     # approval is for one run: a third run asks the hook again
     third = run_job(env)
-    assert third.code in (0, 13, 12, 20)
+    assert third.result == 13  # the hook escalated again
     assert marker.read_text().count("run") == 2
+    assert sorted(p["status"] for p in env.pending()) == ["confirmed", "open"]  # a second record
 
 
 def test_an_unconfirmed_record_does_not_skip_the_hook(
@@ -459,12 +469,7 @@ def test_an_unconfirmed_record_does_not_skip_the_hook(
 def test_a_pre_launch_veto_with_an_agent_that_ran_sets_job_failed_and_exits_11(
     monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
 ) -> None:
-    env = make_job_env(
-        monkeypatch,
-        fakes,
-        tmp_path,
-        extra="hooks:\n  pre-launch:\n    - {cmd: \"/bin/sh -c 'exit 1'\", timeout: 30}\n",
-    )
+    env = make_job_env(monkeypatch, fakes, tmp_path, extra=veto_hook(tmp_path))
     add_job_item(env, agent={"id": AGENT, "status": "parked", "needs_attention": None})
     prime_job(env)
     show = sample("agent-spawn/show/parked")
@@ -488,24 +493,224 @@ def test_a_pre_launch_veto_with_an_agent_that_ran_sets_job_failed_and_exits_11(
     restorer = RecordingRestorer()
     run = run_job(env, restorer=restorer)
     assert run.code == 11 and restorer.requests == []
+    assert isinstance(run.result, Failure) and run.result.body["hook"] == "pre-launch"
+    assert (tmp_path / "hook-runs").read_text().count("run") == 1  # the hook ran and vetoed
     assert attention_of(env) == {"job_failed": {"code": "vetoed"}}
 
 
 def test_a_pre_launch_veto_before_any_run_restores_the_start(
     monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
 ) -> None:
-    env = make_job_env(
-        monkeypatch,
-        fakes,
-        tmp_path,
-        extra="hooks:\n  pre-launch:\n    - {cmd: \"/bin/sh -c 'exit 1'\", timeout: 30}\n",
-    )
+    env = make_job_env(monkeypatch, fakes, tmp_path, extra=veto_hook(tmp_path))
     add_job_item(env)
     prime_job(env)
     restorer = RecordingRestorer()
     run = run_job(env, restorer=restorer)
     assert run.code == 11 and len(restorer.requests) == 1
+    assert isinstance(run.result, Failure) and run.result.body["hook"] == "pre-launch"
+    assert (tmp_path / "hook-runs").read_text().count("run") == 1  # the hook ran and vetoed
     assert env.calls("agent-spawn", "launch") == []
+
+
+# --- the record is bound to the job it approves --------------------------------------------------
+
+
+def confirm_record(env: StartEnv, pid: str) -> None:
+    with env.store.transaction() as conn:
+        workstore.update_pending(conn, pid, status="confirmed", resolved=workstore.now_ts())
+
+
+def escalating_env(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path, **item: Any
+) -> StartEnv:
+    hook = f"/bin/sh -c 'echo run >> {tmp_path / 'hook-runs'}; exit 13'"
+    env = make_job_env(
+        monkeypatch,
+        fakes,
+        tmp_path,
+        extra=f'hooks:\n  pre-launch:\n    - {{cmd: "{hook}", timeout: 30}}\n',
+    )
+    add_job_item(env, **item)
+    prime_job(env)
+    return env
+
+
+def hook_runs(tmp_path: Path) -> int:
+    marker = tmp_path / "hook-runs"
+    return marker.read_text().count("run") if marker.exists() else 0
+
+
+def test_a_confirmed_record_of_the_same_job_skips_the_hook_once(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = escalating_env(monkeypatch, fakes, tmp_path)
+    confirm_record(env, hold_launch(env, job_id=JOB))
+    env.fakes.respond(
+        "agent-spawn",
+        "launch",
+        payload=agent_result(artifact=write_artifact(tmp_path)),
+        validate=False,
+    )
+    assert run_job(env).result == 0
+    assert hook_runs(tmp_path) == 0
+    assert run_job(env).result == 13  # consumed: the next run asks again
+    assert hook_runs(tmp_path) == 1
+
+
+def test_a_confirmed_record_of_another_job_does_not_skip_the_hook(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env = escalating_env(monkeypatch, fakes, tmp_path)
+    confirm_record(env, hold_launch(env, job_id="jb-zzzzzzzz"))  # a stale record of an older job
+    run = run_job(env)
+    assert run.result == 13 and hook_runs(tmp_path) == 1
+    assert env.calls("agent-spawn", "launch") == []
+    details = json.loads([p for p in env.pending() if p["status"] == "confirmed"][0]["details"])
+    assert not details.get("consumed")  # the stale record was not used up
+
+
+@pytest.mark.parametrize("escalated_by", [None, "ticketctl", "post-launch"])
+def test_a_confirmed_record_that_the_pre_launch_hook_did_not_escalate_does_not_skip_it(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path, escalated_by: str | None
+) -> None:
+    env = escalating_env(monkeypatch, fakes, tmp_path)
+    confirm_record(env, hold_launch(env, escalated_by=escalated_by))
+    assert run_job(env).result == 13
+    assert hook_runs(tmp_path) == 1
+    assert env.calls("agent-spawn", "launch") == []
+
+
+# --- a launch record outside the phase starting ---------------------------------------------------
+
+
+@pytest.mark.parametrize("phase", ["working", "in_review"])
+def test_confirm_retries_the_held_job_of_a_working_item(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+) -> None:
+    env = make_job_env(monkeypatch, fakes, tmp_path)
+    add_job_item(env, phase=phase)
+    prime_job(env)
+    pid = hold_launch(env)
+    held(env, attempt=2)
+    env.fakes.respond("jobsctl", "retry", payload=job_object("queued"), validate=False)
+    code, out = run(env, capsys, "confirm", "--yes", pid)
+    assert code == 0 and out["pending"]["status"] == "confirmed"
+    assert len(retries(env)) == 1 and "job_held" not in attention_of(env)
+
+
+@pytest.mark.parametrize("phase", ["working", "in_review"])
+def test_reject_cancels_the_job_of_a_working_item_and_restores_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+) -> None:
+    """No agent is known (adoption finds none: it would read as never ran in ``starting``), yet a
+    started item is never undone by a rejection: the job is canceled and ``job_held`` cleared."""
+    env = make_job_env(monkeypatch, fakes, tmp_path)
+    add_job_item(env, phase=phase)
+    prime_job(env)
+    pid = hold_launch(env)
+    restorer = RecordingRestorer()
+    customize(env, monkeypatch, restorer)
+    code, out = run(env, capsys, "reject", "--yes", pid)
+    assert code == 0 and out["pending"]["status"] == "rejected"
+    assert [c.argv[1] for c in cancels(env)] == [JOB]
+    assert restorer.requests == []
+    assert "job_held" not in attention_of(env) and row(env)["phase"] == phase
+
+
+@pytest.mark.parametrize("phase", ["working", "in_review"])
+def test_the_sweep_cancels_the_job_of_a_working_item_when_the_record_expires(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path, phase: str
+) -> None:
+    env = make_job_env(monkeypatch, fakes, tmp_path)
+    add_job_item(env, phase=phase)
+    prime_job(env)
+    pid = hold_launch(env)
+    expire(env, pid)
+    config = load_config(env.cfg)
+    gateway = Gateway.from_config(config.data)
+    store = Store.open("t")
+    try:
+        restorer = RecordingRestorer()
+        penv = PendingEnv(
+            store, None, env.state_dir, "auto:cron", (), gateway=gateway, restorer=restorer
+        )
+        report = expire_due(penv, Leases(store))
+    finally:
+        store.close()
+    assert report.expired == [pid] and report.errors == []
+    assert [c.argv[1] for c in cancels(env)] == [JOB] and restorer.requests == []
+    assert "job_held" not in attention_of(env)
+
+
+# --- an agent whose state is unknown is never restored by a rejection -----------------------------
+
+
+def test_reject_with_an_agent_whose_runs_are_unreadable_only_cancels(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = make_job_env(monkeypatch, fakes, tmp_path)
+    add_job_item(env, agent={"id": AGENT, "status": "parked", "needs_attention": None})
+    prime_job(env)
+    fakes.respond("agent-spawn", "show", payload=show_doc(runs=None), validate=False)
+    pid = hold_launch(env)
+    restorer = RecordingRestorer()
+    customize(env, monkeypatch, restorer)
+    code, out = run(env, capsys, "reject", "--yes", pid)
+    assert code == 0 and out["pending"]["status"] == "rejected"
+    assert len(cancels(env)) == 1 and restorer.requests == []
+    assert "job_held" not in attention_of(env) and row(env)["phase"] == "starting"
+
+
+def test_reject_with_an_unreadable_adoption_only_cancels(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.fail_exit("agent-spawn", 12, "list", first=True)
+    pid = hold_launch(env)
+    restorer = RecordingRestorer()
+    customize(env, monkeypatch, restorer)
+    code, out = run(env, capsys, "reject", "--yes", pid)
+    assert code == 0 and out["pending"]["status"] == "rejected"
+    assert len(cancels(env)) == 1 and restorer.requests == []
+    assert "job_held" not in attention_of(env)
+
+
+# --- the window between marking the record confirmed and the retry --------------------------------
+
+
+def test_a_crash_before_the_retry_leaves_a_confirmed_record_and_a_held_job(
+    env: StartEnv, tmp_path: Path
+) -> None:
+    """The state the Repair step of ``sync`` (#31) must recover: the record is already
+    ``confirmed`` (it approves the retried job), but ``jobsctl retry`` never ran."""
+    import signal
+
+    from tests.jobfix import child_cli
+
+    pid = hold_launch(env)
+    held(env, attempt=2)
+    env.fakes.crash("before", "jobsctl", "retry", first=True)
+    child = child_cli(env, "confirm", "--yes", pid, actor="human:t")
+    try:
+        assert child.wait(timeout=60) == -signal.SIGKILL
+    finally:
+        for stream in (child.stdout, child.stderr):
+            if stream is not None:
+                stream.close()
+    assert status_of(env, pid) == "confirmed"
+    assert [c.exit for c in retries(env)] == [None]  # the call started and never answered
+    assert json.loads(env.pending()[0]["details"])["attempt"] == 2
+    assert attention_of(env) == {"job_held": {"code": "launch_escalated"}}  # still held
 
 
 _ = (StateError, BasicConfirmation)

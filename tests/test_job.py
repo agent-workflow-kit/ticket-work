@@ -29,6 +29,7 @@ from tests.jobfix import (
     prime_job,
     row,
     run_job,
+    show_doc,
     write_artifact,
 )
 from tests.startfix import KEY, WORK_ID, StartEnv, install_outbox_spy, sample, ticket_doc
@@ -185,11 +186,43 @@ def test_row4_a_blocked_agent_holds_the_job_with_agent_blocked_only(env: StartEn
     assert json.loads(row(env)["last_report"])["status"] == "blocked"
 
 
-def test_row4_needs_input_is_told_apart_by_the_report_status(env: StartEnv) -> None:
-    answer(env, agent_result("needs-input", 13, report_status="needs-input"), 13)
+def test_row4_needs_input_is_told_apart_from_blocked(env: StartEnv) -> None:
+    """agent-spawn's outcome table: a needs-input report is ``needs_attention: escalated``."""
+    answer(
+        env,
+        agent_result("needs-input", 13, report_status="needs-input", attention="escalated"),
+        13,
+    )
     assert run_job(env).result == 13
     assert json.loads(row(env)["last_report"])["status"] == "needs-input"
+    assert attention_of(env) == {"agent_blocked": {"code": "escalated"}}
+
+
+def test_row4_needs_input_without_an_agent_attention_reads_the_report_status(
+    env: StartEnv,
+) -> None:
+    answer(env, agent_result("needs-input", 13, report_status="needs-input"), 13)
+    assert run_job(env).result == 13
+    assert attention_of(env) == {"agent_blocked": {"code": "escalated"}}
+
+
+def test_row4_a_blocked_report_without_an_agent_attention_is_blocked(env: StartEnv) -> None:
+    answer(env, agent_result("blocked", 13, report_status="blocked"), 13)
+    assert run_job(env).result == 13
     assert attention_of(env) == {"agent_blocked": {"code": "blocked"}}
+
+
+@pytest.mark.parametrize("error_code", ["escalated", "confirmation_required"])
+def test_row3_an_error_envelope_of_a_launch_escalation_is_a_launch_record(
+    env: StartEnv, error_code: str
+) -> None:
+    """exit 13 with an error envelope (no result object, no ``phase``) is agent-spawn's own launch
+    escalation: a pending record and ``job_held``, never ``agent_blocked``."""
+    env.fakes.fail_error("agent-spawn", 13, error_code, command="launch")
+    run = run_job(env)
+    assert run.result == 13
+    assert attention_of(env) == {"job_held": {"code": "launch_escalated"}}
+    assert [(p["action"], p["status"]) for p in env.pending()] == [("launch", "open")]
 
 
 # --- row 5: a vetoed launch --------------------------------------------------------------------
@@ -243,9 +276,9 @@ def test_row8_an_interrupted_agent_call_keeps_its_exit(env: StartEnv, code: int)
     env.fakes.fail_exit("agent-spawn", code, "launch", stdout="")
     restorer = RecordingRestorer()
     run = run_job(env, restorer=restorer)
-    # no JSON at all: row 12, but the exit is the lower exit 130 or 143 only when it printed
-    # the result; a silent exit is a bad output
-    assert run.code in (12, code)
+    # row 8 is checked before the output: a silent 130 or 143 is the same exit, never row 12
+    assert run.result == code
+    assert restorer.requests == [] and attention_of(env) == {}
 
 
 @pytest.mark.parametrize("code", [130, 143])
@@ -343,9 +376,7 @@ def test_row10_a_resume_that_failed_before_any_run_restores(
     env = make_job_env(monkeypatch, fakes, tmp_path)
     add_job_item(env, agent={"id": AGENT, "status": "parked", "needs_attention": "launch_failed"})
     prime_job(env)
-    show = sample("agent-spawn/show/parked")
-    show["agent"] = agent_object(attention="launch_failed")
-    fakes.respond("agent-spawn", "show", payload=show)  # no run at all: it never ran
+    fakes.respond("agent-spawn", "show", payload=show_doc())  # no run, no session: never ran
     fakes.fail_error("agent-spawn", 12, "failed", command="resume", validate=False)
     restorer = RecordingRestorer()
     run = run_job(env, restorer=restorer)
@@ -402,7 +433,7 @@ def test_the_launch_flags(env: StartEnv, monkeypatch: pytest.MonkeyPatch) -> Non
     for forbidden in ("--yes", "--force", "--override-escalation", "--reads-third-party"):
         assert forbidden not in argv
     # the actor and decision ids are the snapshot's
-    assert flag_values(argv, "--actor") == ["human:t"]
+    assert "--actor=human:t" in argv and "--actor" not in argv  # one token: never a flag lookalike
     assert "--decision-id=start-by:human:t" in argv
     names = flag_values(argv, "--env-allowlist-only")
     assert {"PATH", "HOME", "LC_ALL"} <= set(names)
@@ -659,6 +690,9 @@ def test_a_live_item_refuses_to_run_in_ci(monkeypatch: pytest.MonkeyPatch) -> No
     conftest.pytest_runtest_setup(other)  # type: ignore[arg-type]  # an ordinary test runs
     monkeypatch.delenv("CI")
     conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]  # outside CI it may run
+    for unset in ("", "0", "false", "False"):  # a CI variable that says "no" is not CI
+        monkeypatch.setenv("CI", unset)
+        conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]
 
 
 def test_the_default_run_deselects_live_items() -> None:
