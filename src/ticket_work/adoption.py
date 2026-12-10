@@ -161,6 +161,8 @@ def _branch_of(gateway: Gateway, record: str) -> str | None:
     return branch if isinstance(branch, str) else None
 
 
+# `escalated` also marks a needs-input park. That case is safe only because it always has a
+# non-launch run and `runs` is checked first in agent_state, so keep that order.
 LAUNCH_PARK_REASONS: Final = ("launch_failed", "vetoed", "escalated")
 
 
