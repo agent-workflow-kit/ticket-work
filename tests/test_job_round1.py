@@ -140,9 +140,10 @@ def refuse_the_dry_run(env: StartEnv) -> None:
 
 
 def fail_the_second_adoption(env: StartEnv) -> None:
-    """The first adoption of the run (two ``list`` calls: with and without ``job=``) finds
-    nothing; the one the restore decision runs (call 3 on) fails: the state is unknown."""
-    env.fakes.fail_exit("agent-spawn", 12, "list", nth=3, first=True)
+    """The first adoption of the run (three ``list`` calls: with and without ``job=``, and the
+    torn-down one) finds nothing; the one the restore decision runs (call 4 on) fails: the
+    state is unknown."""
+    env.fakes.fail_exit("agent-spawn", 12, "list", nth=4, first=True)
 
 
 def test_a_failed_kind_check_with_an_unreadable_adoption_restores_nothing(env: StartEnv) -> None:
@@ -152,7 +153,7 @@ def test_a_failed_kind_check_with_an_unreadable_adoption_restores_nothing(env: S
     run = run_job(env, restorer=restorer)
     assert run.code == 12 and failure_of(run).details["cause"] == "kind_check"
     assert restorer.requests == [] and launch_calls(env) == []
-    assert len(env.calls("agent-spawn", "list")) >= 3  # the failing call was reached
+    assert len(env.calls("agent-spawn", "list")) >= 4  # the failing call was reached
 
 
 def test_a_failed_launch_with_an_unreadable_adoption_restores_nothing(env: StartEnv) -> None:

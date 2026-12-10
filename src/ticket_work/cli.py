@@ -17,7 +17,18 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any, NoReturn, TextIO
 
-from . import __version__, autoscan, job, jobspec, pending, pendingcmd, prune, readside, start
+from . import (
+    __version__,
+    autoscan,
+    job,
+    jobspec,
+    pending,
+    pendingcmd,
+    prune,
+    readside,
+    resume,
+    start,
+)
 from .config import ConfigError
 from .context import Context, ContextError, build_context
 from .hooks import Hooks
@@ -594,6 +605,31 @@ def _job_command(args: argparse.Namespace) -> int:
 
 
 HANDLERS["_job"] = _job_command
+
+
+def _resume_command(args: argparse.Namespace) -> int:
+    """``resume KEY``: continue the agent of an unfinished work item (a command on an existing
+    store: nothing is created)."""
+    try:
+        answer = resume.read_answer(args.prompt_file)
+    except readside.CommandError as exc:
+        return _print_failure(exc, as_json=args.json)
+    request = resume.ResumeRequest(
+        key=args.key,
+        mode=args.mode,
+        prompt_file=args.prompt_file,
+        dry_run=args.dry_run,
+        config_path=args.config,
+    )
+    services = build_start_services(args, args.context, create=False)
+    try:
+        return _run_runner(lambda: resume.Resume(services, request, answer=answer).run(), args)
+    finally:
+        if services.store is not None:
+            services.store.close()
+
+
+HANDLERS["resume"] = _resume_command
 
 
 def _pending_command(
