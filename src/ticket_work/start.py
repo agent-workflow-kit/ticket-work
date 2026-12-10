@@ -78,6 +78,7 @@ from .startseams import (
     Restorer,
     RestoreRequest,
     Verdict,
+    matrix_row,
 )
 from .statedir import StateError
 from .store import Store
@@ -1570,7 +1571,8 @@ class Start:
                 escalated = blocking.escalated_by
                 assert escalated is not None
                 return self._record_pending(prep, escalated_by=escalated.hook)
-            verdict = self.svc.confirmation.decide(self._confirm_request(prep, gate))
+            request = self._confirm_request(prep, gate)
+            verdict = self.svc.confirmation.decide(request)
         except Failure as exc:
             exc.decision = self._release(
                 cand,
@@ -1585,7 +1587,46 @@ class Start:
             raise failure
         if verdict is Verdict.PENDING:
             return self._record_pending(prep, escalated_by=None)
+        if matrix_row(request) == 7:  # the dialog said yes and held the lease for a while
+            self._renew_after_dialog(cand)
         return self.apply(prep, cand)
+
+    def _renew_after_dialog(self, cand: Candidate, *, release: bool = True) -> None:
+        """After a dialog "yes", before anything is applied: renew the claim and check it is
+        still ours (a refused renewal tries a new ``claim``, as ``confirm`` does). A claim that
+        cannot be had again is ``claim_lost`` and is not released (it is not ours); any other
+        failure releases as before the apply, unless ``release`` is off (the caller releases)."""
+        assert self.svc.claims is not None
+        claims = self.svc.claims
+        try:
+            try:
+                result = claims.claim(cand.site, cand.key, renew=True, work_id=cand.work_id)
+                if not result.held and result.status == "refused":
+                    result = claims.claim(cand.site, cand.key, work_id=cand.work_id)
+                    if result.status == "refused":
+                        raise Failure.own(
+                            20,
+                            "refused",
+                            "the claim on the ticket cannot be taken again",
+                            reason="claim_lost",
+                            details={"lower_reason": result.reason or "refused"},
+                        )
+            except ClaimError as exc:
+                raise Failure.own(
+                    2, "invalid_argument", str(exc), reason="invalid_argument"
+                ) from exc
+            if not result.held or result.claim is None:
+                raise self._claim_failure(result)
+        except Failure as exc:
+            if release and exc.reason != "claim_lost":
+                exc.decision = self._release(
+                    cand,
+                    self._failure_outcome(exc),
+                    transient=exc.transient,
+                    retryable=exc.retryable,
+                )
+            raise
+        cand.claim = result.claim
 
     # --- the pending start ----------------------------------------------------------------------
 
@@ -2073,7 +2114,10 @@ class Start:
                     pending_id,
                     escalated_by=blocking.escalated_by.hook,  # pyright: ignore[reportOptionalMemberAccess]
                 )
-            verdict = self.svc.confirmation.decide(self._confirm_request(fresh, gate))
+            request = self._confirm_request(fresh, gate)
+            verdict = self.svc.confirmation.decide(request)
+            if verdict is Verdict.PROCEED and matrix_row(request) == 7:
+                self._renew_after_dialog(fresh.cand, release=False)
         except Failure as exc:
             raise self._nothing_landed(fresh, exc, pending_id) from exc
         if verdict is Verdict.DECLINED:
@@ -2093,6 +2137,7 @@ class Start:
                 started_status=fresh.started_status,
                 **{k: v for k, v in self._item_fields(fresh).items() if k != "title"},
             )
+            store_claim(conn, fresh.cand.work_id, fresh.cand.claim)
         return fresh
 
     def _differs_from_record(self, fresh: Prepared, pending_id: str) -> bool:
@@ -2205,7 +2250,9 @@ class Start:
             retryable=failure.retryable,
         )
         released = True
-        if failure.decision.mode is not ReleaseMode.NONE and self.svc.claims is not None:
+        if failure.reason == "claim_lost":  # the claim is not ours: nothing to release
+            failure.decision = None
+        elif failure.decision.mode is not ReleaseMode.NONE and self.svc.claims is not None:
             released = self.svc.claims.release(
                 cand.site, cand.key, failure.decision.mode, work_id=cand.work_id
             ).gone
