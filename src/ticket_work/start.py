@@ -397,6 +397,9 @@ class Start:
         # the claimed ticket of this start, set as soon as a claim is known (the scan loop reads
         # its key; a signal releases it)
         self.candidate: Candidate | None = None
+        # set when the delivery before a foreground run failed: the failure envelope is already
+        # decided, so ``_finish`` must not deliver (and fail) a second time
+        self._delivery_failed = False
 
     # --- driver ---------------------------------------------------------------------------------
 
@@ -448,7 +451,7 @@ class Start:
         """After printing: deliver the outbox rows this start wrote (with the lease still held,
         if it is), then release the lease."""
         try:
-            if self.svc.store is not None and not self.req.dry_run:
+            if self.svc.store is not None and not self.req.dry_run and not self._delivery_failed:
                 held = [self.lease] if self.lease is not None else []
                 outbox.deliver(self.svc.store, self.svc.hooks, *held)
         finally:
@@ -2610,7 +2613,11 @@ class Start:
     def _deliver_now(self) -> None:
         """Deliver the outbox rows before a foreground run (which may last as long as the agent)."""
         if self.svc.store is not None and self.lease is not None:
-            outbox.deliver(self.svc.store, self.svc.hooks, self.lease)
+            try:
+                outbox.deliver(self.svc.store, self.svc.hooks, self.lease)
+            except BaseException:
+                self._delivery_failed = True
+                raise
 
     # --- output ---------------------------------------------------------------------------------
 

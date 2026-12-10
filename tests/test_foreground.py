@@ -26,7 +26,7 @@ from tests.startfix import (
 from ticket_work import outbox
 from ticket_work.cli import main
 from ticket_work.config import ConfigError
-from ticket_work.leases import Leases
+from ticket_work.leases import Lease, Leases
 from ticket_work.statedir import StateError
 from ticket_work.store import Store
 
@@ -265,19 +265,39 @@ def test_a_failure_to_deliver_the_outbox_before_the_run_is_an_internal_error_wit
 ) -> None:
     runner = Runner(0)
     env = foreground_env(monkeypatch, fakes, tmp_path, runner)
-    real = outbox.deliver
-    calls: list[int] = []
 
     def deliver(*args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("ticket text \x1b[31m with an escape")
-        return real(*args, **kwargs)
+        raise RuntimeError("ticket text \x1b[31m with an escape")
 
     monkeypatch.setattr(outbox, "deliver", deliver)
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 1 and error_of(out)["reason"] == "foreground_failed"
     assert "escape" not in json.dumps(out) and runner.seen == {}
+    assert_left_for_sync(env)
+
+
+def test_a_failure_to_release_the_lease_before_the_run_is_an_internal_error_without_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = Runner(0)
+    env = foreground_env(monkeypatch, fakes, tmp_path, runner)
+    real = Lease.release
+    calls: list[int] = []
+
+    def release(self: Lease, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        real(self, *args, **kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("ticket text \x1b[31m with an escape")
+
+    monkeypatch.setattr(Lease, "release", release)
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 1 and error_of(out)["reason"] == "foreground_failed"
+    assert "escape" not in json.dumps(out) and runner.seen == {}
+    assert_left_for_sync(env)
 
 
 def test_a_foreground_dry_run_needs_no_runner_when_jobs_are_disabled(
