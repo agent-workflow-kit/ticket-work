@@ -122,6 +122,9 @@ SETTING_SOURCES = frozenset({"user", "project", "local"})
 DURATION = re.compile(r"(?=.*[1-9])[0-9]+(\.[0-9]+)?(ms|s|m|h|d)?")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_LABEL_KEYS = frozenset({"agent", "kind"})
+# agent-spawn, Agent statuses (``tests/sibling_schemas/agent-spawn/defs.json``, ``status``): the
+# values ``list --status`` accepts
+AGENT_STATUSES = frozenset({"launching", "live", "parked", "tearing_down", "torn_down"})
 
 
 def spawn_problem(command: tuple[str, ...], pairs: list[tuple[str, str | None]]) -> str | None:
@@ -133,6 +136,11 @@ def spawn_problem(command: tuple[str, ...], pairs: list[tuple[str, str | None]])
     for name, value in pairs:
         if value is not None:
             values.setdefault(name, []).append(value)
+    if command == ("list",):
+        for value in values.get("--status", []):
+            if value not in AGENT_STATUSES:
+                return f"--status {value!r} is not an agent status"
+        return None
     for value in values.get("--mode", []):
         if value not in MODES:
             return f"--mode {value!r} is not interactive or headless"

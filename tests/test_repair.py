@@ -6,6 +6,7 @@ Restore)."""
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -690,6 +691,50 @@ def test_a_retry_that_already_landed_is_changed_false_and_is_not_an_error(env: S
         "attempted",
         "ok",
     ]
+
+
+def test_a_retry_that_already_landed_clears_job_held_like_a_retry_of_repair(
+    env: StartEnv,
+) -> None:
+    """The job was held at the recorded attempt when it was read, so ``changed: false`` means the
+    retry landed between the read and the call: the escalation is over, as after a retry."""
+    confirmed_launch(env)
+    assert "job_held" in attention_of(env)
+    env.fakes.respond("jobsctl", "retry", payload=retried_answer(3, changed=False), first=True)
+    run_repair(env)
+    assert "job_held" not in attention_of(env)
+    assert [p["status"] for p in env.pending()] == ["confirmed"]  # the retry path leaves it too
+
+
+def test_a_sweep_that_raises_does_not_stop_the_items(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm(env)
+
+    def broken(self: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(repair.Repair, "_sweep", broken)
+    report = run_repair(env)
+    assert report.restored == [WORK_ID]
+    assert [(e["work_id"], e["code"]) for e in report.errors] == [("", "repair_failed")]
+    assert "locked" not in json.dumps(report.errors)
+
+
+def test_a_sweep_of_one_item_that_raises_does_not_stop_the_rest(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale_deferral(env, phase="failed")
+
+    def broken(self: Any, work_id: str, lease: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(repair.Repair, "_forget", broken)
+    report = run_repair(env)
+    assert [(e["work_id"], e["code"]) for e in report.errors] == [(WORK_ID, "repair_failed")]
+    assert "locked" not in json.dumps(report.errors)
+    with Leases(env.store).acquire("ticket", WORK_ID, timeout=0):  # the lease was released
+        pass
 
 
 # --- the claim of a held job's item ---------------------------------------------------------------

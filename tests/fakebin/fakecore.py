@@ -603,7 +603,7 @@ def grammar_problem(tool: str, command: tuple[str, ...], argv: list[str]) -> str
         else:
             positionals.append(arg)
         i += 1
-    if tool == "agent-spawn" and command in (("launch",), ("resume",)):
+    if tool == "agent-spawn" and command in (("launch",), ("resume",), ("list",)):
         problem = tables.spawn_problem(command, _flag_pairs(argv, values))
         if problem is not None:
             return problem

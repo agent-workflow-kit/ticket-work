@@ -129,7 +129,10 @@ class Repair:
     def run(self, work_id: str | None = None) -> RepairReport:
         """Repair every candidate (or only ``work_id``). Safe to run any number of times: a second
         run over a repaired store changes nothing."""
-        self._sweep()
+        try:
+            self._sweep()
+        except Exception:  # the sweep is housekeeping: the items are still repaired
+            self.report.error("", "repair_failed", "the sweep raised")
         for candidate in self._candidates(work_id):
             self._item(candidate)
         return self.report
@@ -163,6 +166,10 @@ class Repair:
                     self._forget(work_id, lease)
                 except (StateError, AttentionError) as exc:
                     self.report.error(work_id, _code(exc), str(exc))
+                except Exception as exc:  # one item must not stop the others
+                    self.report.error(
+                        work_id, "repair_failed", f"the sweep raised {type(exc).__name__}"
+                    )
                 finally:
                     self._deliver(work_id, lease)
 
@@ -473,11 +480,14 @@ class Repair:
             self.report.error(work_id, "retry_failed", "the held job could not be retried")
             return
         data = result.data if isinstance(result.data, dict) else {}
-        if data.get("changed") is False:  # the attempt moved on: that retry already landed
+        landed = data.get("changed") is False  # the attempt moved on: that retry already landed
+        if landed:
             _finish(audit, "ok", changed=False)
-            return
-        _finish(audit, "ok")
-        self.report.retried.append(work_id)
+        else:
+            _finish(audit, "ok")
+            self.report.retried.append(work_id)
+        # the job was held at the recorded attempt when it was read, so an answer of
+        # ``changed: false`` is the same end state as a retry of Repair: the escalation is over
         with self.store.transaction(lease) as conn:
             attention_store.clear_attention(conn, work_id, "job_held")
 

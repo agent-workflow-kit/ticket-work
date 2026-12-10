@@ -137,6 +137,21 @@ def test_an_unknown_command_is_a_usage_error_and_a_violation(tmp_path: Path) -> 
     assert [c.violation for c in fakes.calls()] == ["unknown_command"]
 
 
+def test_agent_spawn_list_accepts_the_torn_down_status(fakes: FakeTools) -> None:
+    done = call(fakes, "agent-spawn", "list", "--status", "torn_down", "--json")
+    assert done.returncode == 0 and fakes.violations() == []
+
+
+@pytest.mark.parametrize("status", ["torn-down", "gone"])
+def test_agent_spawn_list_refuses_a_value_that_is_not_an_agent_status(
+    tmp_path: Path, status: str
+) -> None:
+    fakes = FakeTools(tmp_path / "f")
+    done = call(fakes, "agent-spawn", "list", "--status", status, "--json")
+    assert done.returncode == fakecore.EXIT_USAGE
+    assert [c.violation for c in fakes.violations()] == ["usage"]
+
+
 def test_the_call_log_records_argv_stdin_and_pids(fakes: FakeTools) -> None:
     done = call(fakes, "ticketctl", "comment", "K-1", "--body-file", "-", "--json", stdin="hello é")
     (entry,) = fakes.calls()
