@@ -605,7 +605,7 @@ def test_a_start_without_jobs_is_not_implemented_and_changes_nothing(
     )
     code, out = confirm(env, capsys, pid)
     assert code == 1 and out["error"]["reason"] == "not_implemented"
-    assert out["error"]["details"] == {"todo": "#29"}
+    assert out["error"]["details"] == {"todo": "#30"}
     assert [p["status"] for p in env.pending()] == ["open"]
     assert env.row()["phase"] == "pending" and transition_writes(env) == []  # type: ignore[index]
 

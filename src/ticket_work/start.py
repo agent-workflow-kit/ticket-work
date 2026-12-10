@@ -397,6 +397,9 @@ class Start:
         # the claimed ticket of this start, set as soon as a claim is known (the scan loop reads
         # its key; a signal releases it)
         self.candidate: Candidate | None = None
+        # set when the delivery before a foreground run failed: the failure envelope is already
+        # decided, so ``_finish`` must not deliver (and fail) a second time
+        self._delivery_failed = False
 
     # --- driver ---------------------------------------------------------------------------------
 
@@ -448,7 +451,7 @@ class Start:
         """After printing: deliver the outbox rows this start wrote (with the lease still held,
         if it is), then release the lease."""
         try:
-            if self.svc.store is not None and not self.req.dry_run:
+            if self.svc.store is not None and not self.req.dry_run and not self._delivery_failed:
                 held = [self.lease] if self.lease is not None else []
                 outbox.deliver(self.svc.store, self.svc.hooks, *held)
         finally:
@@ -510,7 +513,7 @@ class Start:
                 "--board is not a configured board",
                 reason="invalid_combination",
             )
-        if not req.dry_run and not self.data["jobs"]["enabled"]:
+        if not self.data["jobs"]["enabled"]:
             if not self.svc.human:
                 raise Failure.own(
                     2,
@@ -518,8 +521,9 @@ class Start:
                     "a start without jobs runs in the foreground and needs a human actor",
                     reason="invalid_combination",
                 )
-            if self.svc.foreground is None:
-                raise _not_implemented("the foreground start (jobs.enabled: false)", 29)
+            # TODO(#30): the job command supplies the runner; until then nothing is changed
+            if not req.dry_run and self.svc.foreground is None:
+                raise _not_implemented("the foreground start (jobs.enabled: false)", 30)
 
     # --- lower calls ----------------------------------------------------------------------------
 
@@ -2535,9 +2539,9 @@ class Start:
         runs in the foreground (seam, #29); its exit code is the start's."""
         runner = self.svc.foreground
         assert runner is not None
-        self._deliver_now()
-        self._drop_lease()
-        code = runner.run(cand.work_id)
+        self._guarded_foreground(self._deliver_now)
+        self._guarded_foreground(self._drop_lease)
+        code = self._foreground_code(runner, cand.work_id)
         job = {"id": None, "foreground": True, "exit_code": code}
         output = self._output(
             prep,
@@ -2552,10 +2556,68 @@ class Start:
         )
         return output
 
+    @staticmethod
+    def _guarded_foreground(step: Callable[[], None]) -> None:
+        """A step before the foreground run: store and command errors keep their own envelope;
+        any other exception is an internal error that does not quote its text."""
+        try:
+            step()
+        except (CommandError, StateError, ConfigError):
+            raise
+        except Exception as exc:
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground start failed unexpectedly",
+                reason="foreground_failed",
+            ) from exc
+
+    @staticmethod
+    def _foreground_code(runner: ForegroundRunner, work_id: str) -> int:
+        """The job's exit code. An interrupt that reaches here is exit 130; a ``Failure`` or a
+        store error keeps its own exit and envelope; any other exception is an internal error
+        that does not quote its text; a value that is no process exit status (0 to 255, not a
+        bool) is an internal error too, never passed on as the start's exit code."""
+        try:
+            code = runner.run(work_id)
+        except KeyboardInterrupt:
+            return 130
+        except CommandError as err:
+            status: Any = err.exit_code
+            if isinstance(status, bool) or not isinstance(status, int) or not 1 <= status <= 255:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise Failure.own(
+                    1,
+                    "internal",
+                    "the foreground job failed with no valid exit status",
+                    reason="foreground_exit",
+                ) from err
+            raise
+        except (StateError, ConfigError):
+            raise
+        except Exception as exc:
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground job failed unexpectedly",
+                reason="foreground_failed",
+            ) from exc
+        if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground job returned no valid exit status",
+                reason="foreground_exit",
+            )
+        return code
+
     def _deliver_now(self) -> None:
         """Deliver the outbox rows before a foreground run (which may last as long as the agent)."""
         if self.svc.store is not None and self.lease is not None:
-            outbox.deliver(self.svc.store, self.svc.hooks, self.lease)
+            try:
+                outbox.deliver(self.svc.store, self.svc.hooks, self.lease)
+            except BaseException:
+                self._delivery_failed = True
+                raise
 
     # --- output ---------------------------------------------------------------------------------
 

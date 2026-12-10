@@ -340,12 +340,12 @@
         "refused",
         "ambiguous_key"
       ],
-      "description": "Closed class per exit: 1 internal (reasons lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid); 2 invalid_argument; 10 not_found; 11 hook_vetoed; 12 lower_failed, tool_missing, tool_too_old, partial_results, repo_unresolved, schema_newer; 20 refused; 21 ambiguous_key."
+      "description": "Closed class per exit: 1 internal (reasons lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed); 2 invalid_argument; 10 not_found; 11 hook_vetoed; 12 lower_failed, tool_missing, tool_too_old, partial_results, repo_unresolved, schema_newer; 20 refused; 21 ambiguous_key."
     },
     "error_reason": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$",
-      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
+      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
     },
     "nothing_reason": {
       "enum": [

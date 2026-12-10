@@ -1196,7 +1196,7 @@ def test_a_queue_that_is_full_adds_a_warning(
     ]
 
 
-# --- no jobsctl: the foreground path (seam, #29) ---------------------------------------------
+# --- no jobsctl: the foreground path (seam, #30) ---------------------------------------------
 
 
 def test_without_jobsctl_and_without_a_runner_the_start_refuses_before_any_call(
@@ -1208,7 +1208,7 @@ def test_without_jobsctl_and_without_a_runner_the_start_refuses_before_any_call(
     env = make_env(monkeypatch, fakes, tmp_path, extra="jobs:\n  enabled: false\n")
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 1 and error_of(out)["reason"] == "not_implemented"
-    assert error_of(out)["details"] == {"todo": "#29"}
+    assert error_of(out)["details"] == {"todo": "#30"}
     assert fakes.calls() == []
 
 

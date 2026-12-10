@@ -12,7 +12,7 @@ Windows that no process test can reach, and why:
 * the stale re-plan of the first write and the second dialog: they run only for a human at a
   terminal, which a child process has not; the later-write re-plan (no terminal needed) is
   covered below and the first-write re-plan by the in-process tests of ``test_start_round1``;
-* the foreground start (``jobs.enabled: false``): the seam is #29, which refuses it today."""
+* the foreground start (``jobs.enabled: false``): its runner is #30's, so it refuses today."""
 
 from __future__ import annotations
 

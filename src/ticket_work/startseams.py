@@ -28,7 +28,7 @@ guesses a decision a later issue owns):
     item is stored in phase ``starting`` with its foreground marker and the lease released; it
     runs the job command in the foreground and returns the job's exit code. There is no default:
     without a runner a start with ``jobs.enabled: false`` refuses before anything is changed
-    (exit 1 ``not_implemented``, ``todo(#29)``).
+    (exit 1 ``not_implemented``, ``TODO(#30)``: the job command supplies the runner).
 """
 
 from __future__ import annotations
