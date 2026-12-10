@@ -91,6 +91,42 @@ def test_a_candidate_that_misses_a_filter_is_not_adopted(
     assert found(env) == Adoption("none")
 
 
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["ticket=DEMO-22", "owner=ticket-work"],  # a key that merely starts with ours
+        ["ticket=DEMO-2", "owner=ticket-work-evil"],  # an owner that merely starts with ours
+        ["ticket=DEMO-2"],  # no owner label
+        ["owner=ticket-work"],  # no ticket label
+        ["Ticket=DEMO-2", "owner=ticket-work"],  # another spelling of the name
+        ["ticket=DEMO-2 ", "owner=ticket-work"],  # trailing blank
+        ["ticket=demo-2", "owner=ticket-work"],  # another case
+        [],
+        None,
+        "ticket=DEMO-2,owner=ticket-work",  # a string is not a label list
+        {"ticket": "DEMO-2", "owner": "ticket-work"},  # nor is a mapping
+    ],
+)
+def test_a_lookalike_label_is_not_adopted(env: StartEnv, labels: Any) -> None:
+    """Spoofing: a candidate that the lookup returned but whose own labels are not exactly ours
+    (another store's agent, another ticket's) is never adopted, whatever else fits."""
+    candidates(env, agent_object(labels=labels))
+    assert found(env) == Adoption("none")
+
+
+def test_a_lookalike_does_not_hide_or_double_the_real_candidate(env: StartEnv) -> None:
+    fake = agent_object(agent_id="ag-bcdefghi", labels=["ticket=DEMO-2", "owner=other"])
+    candidates(env, fake, agent_object())
+    assert found(env) == Adoption("adopted", AGENT)
+
+
+def test_a_lookalike_alone_is_none_so_it_licenses_a_restore_only_with_a_clean_read(
+    env: StartEnv,
+) -> None:
+    candidates(env, agent_object(labels=["ticket=DEMO-2"]))
+    assert found(env).result == "none"  # every query and wtctl read succeeded: none, not unknown
+
+
 def test_a_candidate_on_another_branch_is_not_adopted(env: StartEnv) -> None:
     candidates(env, agent_object(), branch="feat/other")
     assert found(env) == Adoption("none")

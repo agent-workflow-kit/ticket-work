@@ -154,6 +154,7 @@ def agent_object(
             "kind": "implement",
             "created": CREATED,
             "worktree": {"record_id": RECORD, "path": "/work/wt", "owned": True},
+            "labels": [f"ticket={KEY}", "owner=ticket-work"],
         }
     )
     agent.update(over)

@@ -97,7 +97,7 @@ def adopt(gateway: Gateway, item: sqlite3.Row) -> Adoption:
             agents = data.get("agents") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             if not isinstance(agents, list):
                 return Adoption("unknown")
-            found = _accept(gateway, item, started, agents[:MAX_CANDIDATES], branches)  # pyright: ignore[reportUnknownArgumentType]
+            found = _accept(gateway, item, started, agents[:MAX_CANDIDATES], branches, labels)  # pyright: ignore[reportUnknownArgumentType]
             if found is None:
                 complete = False
                 continue
@@ -119,9 +119,12 @@ def _accept(
     started: datetime,
     agents: list[Any],
     branches: dict[str, str | None],
+    required: list[str],
 ) -> list[str] | None:
     """The accepted candidates of one answer, or ``None`` when a wtctl read failed (so the
-    absence of a candidate proves nothing)."""
+    absence of a candidate proves nothing). A candidate must itself carry every label of the query
+    (verbatim, as whole ``key=value`` strings): the lookup only finds candidates, and a lookalike
+    from another store (a label that merely contains ours, another job's label) is not one."""
     out: list[str] = []
     readable = True
     for agent in agents:
@@ -133,6 +136,8 @@ def _accept(
         if not (isinstance(agent_id, str) and AGENT_ID_RE.fullmatch(agent_id)):
             continue
         if entry.get("kind") != "implement" or entry.get("repo") != item["repo"]:
+            continue
+        if not _carries(entry.get("labels"), required):
             continue
         if created is None or created < started:
             continue
@@ -148,6 +153,10 @@ def _accept(
         elif branch == item["branch"]:
             out.append(agent_id)
     return out if readable else None
+
+
+def _carries(labels: object, required: list[str]) -> bool:
+    return isinstance(labels, list) and all(label in labels for label in required)  # pyright: ignore[reportUnknownVariableType]
 
 
 def _branch_of(gateway: Gateway, record: str) -> str | None:

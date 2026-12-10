@@ -200,11 +200,11 @@ def retry_held_job(
         )
     pending_id = str(row["id"])
     stamp = workstore.now_ts()
-    # todo(#31): a crash between marking the record ``confirmed`` here and ``jobsctl retry`` below
-    # leaves a confirmed record and a held job; the Repair step of ``sync`` must find that pair and
-    # either retry the job or open the record again. An unknown-outcome retry failure (a transport
-    # failure after the request may have been sent) opens the record again too, so a later
-    # confirm may retry a job that was in fact retried and produce a second escalation record.
+    # A crash between marking the record ``confirmed`` here and ``jobsctl retry`` below leaves a
+    # confirmed record and a held job: ``repair.Repair`` (the Repair step of ``sync``) retries that
+    # job at the recorded attempt. A retry that failed with an unknown outcome opens the record
+    # again (below), so a later confirm may retry a job that was in fact retried: jobsctl refuses a
+    # stale attempt, so the worst case is a refused retry, never a second run of the same attempt.
     with env.store.transaction(lease) as txn:
         workstore.update_pending(
             txn,
@@ -253,7 +253,7 @@ def reject_lost_claim(env: PendingEnv, lease: Lease, row: sqlite3.Row, item: sql
     (``details.rejected_by: confirm_recheck``), the held job is canceled so that nothing runs
     against a claim that is not ours, and nothing is released (it is not ours). The item stays
     ``starting``: a canceled job of an agent that never ran is restored by the Jobs step of
-    ``sync`` (#31), and the claim sweep names ``claim_lost``."""
+    ``sync`` (#33), and the claim sweep names ``claim_lost``."""
     pending_id, work_id = str(row["id"]), str(row["work_id"])
     attempt = Attempt.begin(
         env.state_dir,
