@@ -2536,8 +2536,8 @@ class Start:
         runs in the foreground (seam, #29); its exit code is the start's."""
         runner = self.svc.foreground
         assert runner is not None
-        self._deliver_now()
-        self._drop_lease()
+        self._guarded_foreground(self._deliver_now)
+        self._guarded_foreground(self._drop_lease)
         code = self._foreground_code(runner, cand.work_id)
         job = {"id": None, "foreground": True, "exit_code": code}
         output = self._output(
@@ -2554,6 +2554,22 @@ class Start:
         return output
 
     @staticmethod
+    def _guarded_foreground(step: Callable[[], None]) -> None:
+        """A step before the foreground run: store and command errors keep their own envelope;
+        any other exception is an internal error that does not quote its text."""
+        try:
+            step()
+        except (CommandError, StateError, ConfigError):
+            raise
+        except Exception as exc:
+            raise Failure.own(
+                1,
+                "internal",
+                "the foreground start failed unexpectedly",
+                reason="foreground_failed",
+            ) from exc
+
+    @staticmethod
     def _foreground_code(runner: ForegroundRunner, work_id: str) -> int:
         """The job's exit code. An interrupt that reaches here is exit 130; a ``Failure`` or a
         store error keeps its own exit and envelope; any other exception is an internal error
@@ -2563,7 +2579,17 @@ class Start:
             code = runner.run(work_id)
         except KeyboardInterrupt:
             return 130
-        except (CommandError, StateError, ConfigError):
+        except CommandError as err:
+            status: Any = err.exit_code
+            if isinstance(status, bool) or not isinstance(status, int) or not 1 <= status <= 255:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise Failure.own(
+                    1,
+                    "internal",
+                    "the foreground job failed with no valid exit status",
+                    reason="foreground_exit",
+                ) from err
+            raise
+        except (StateError, ConfigError):
             raise
         except Exception as exc:
             raise Failure.own(

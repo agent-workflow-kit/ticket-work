@@ -23,6 +23,9 @@ from tests.startfix import (
     job_for,
     make_env,
 )
+from ticket_work import outbox
+from ticket_work.cli import main
+from ticket_work.config import ConfigError
 from ticket_work.leases import Leases
 from ticket_work.statedir import StateError
 from ticket_work.store import Store
@@ -81,10 +84,19 @@ def real_adds(env: StartEnv) -> list[Any]:
     return [c for c in env.calls("jobsctl", "add") if "--dry-run" not in c.argv]
 
 
+def assert_left_for_sync(env: StartEnv) -> None:
+    """The item is `starting` with its foreground marker, the claim is held, no lease is held."""
+    row = env.row()
+    assert row is not None and row["phase"] == "starting"
+    assert json.loads(row["job"])["foreground"] is True
+    assert row["cleanup_claim"] == "held" and released(env) == []
+    assert Leases(env.store).info("ticket", WORK_ID) is None
+
+
 # --- the foreground path ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("code", [0, 11, 12, 13, 14, 15, 16, 17, 18, 20, 130, 143])
+@pytest.mark.parametrize("code", [0, 1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 130, 143, 255])
 def test_a_foreground_start_exits_with_the_exit_code_of_the_job(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,
@@ -147,8 +159,7 @@ def test_an_exit_code_that_is_not_a_process_exit_status_is_an_internal_error(
     env = foreground_env(monkeypatch, fakes, tmp_path, Runner(bad))
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 1 and error_of(out)["reason"] == "foreground_exit"
-    row = env.row()
-    assert row is not None and row["phase"] == "starting"  # the item is not touched
+    assert_left_for_sync(env)
 
 
 def test_a_failure_of_the_job_command_is_printed_as_its_envelope(
@@ -163,7 +174,7 @@ def test_a_failure_of_the_job_command_is_printed_as_its_envelope(
     env = foreground_env(monkeypatch, fakes, tmp_path, Runner(raises=failure))
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 20 and error_of(out)["reason"] == "not_current_job"
-    assert Leases(env.store).info("ticket", WORK_ID) is None
+    assert_left_for_sync(env)
 
 
 def test_an_interrupt_of_the_foreground_run_is_exit_130_with_the_result_printed(
@@ -188,6 +199,7 @@ def test_an_unexpected_exception_of_the_runner_is_an_internal_error_without_its_
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 1 and error_of(out)["reason"] == "foreground_failed"
     assert "escape" not in json.dumps(out)
+    assert_left_for_sync(env)
 
 
 def test_a_store_error_of_the_runner_keeps_its_own_exit(
@@ -199,6 +211,85 @@ def test_a_store_error_of_the_runner_keeps_its_own_exit(
     env = foreground_env(monkeypatch, fakes, tmp_path, Runner(raises=StateError("busy", "x")))
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 20 and error_of(out)["reason"] == "busy"
+    assert_left_for_sync(env)
+
+
+def test_a_config_error_of_the_runner_keeps_its_own_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = foreground_env(monkeypatch, fakes, tmp_path, Runner(raises=ConfigError("bad config")))
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 2 and error_of(out)["reason"] == "invalid_config"
+    assert_left_for_sync(env)
+
+
+@pytest.mark.parametrize("bad_exit", [0, 256])
+def test_a_runner_error_with_no_valid_exit_status_is_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_exit: int,
+) -> None:
+    from ticket_work.start import Failure
+
+    failure = Failure.own(bad_exit, "refused", "odd", reason="odd")
+    env = foreground_env(monkeypatch, fakes, tmp_path, Runner(raises=failure))
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 1 and error_of(out)["reason"] == "foreground_exit"
+    assert_left_for_sync(env)
+
+
+@pytest.mark.parametrize("status", [143, 0])
+def test_a_system_exit_of_the_runner_escapes_and_leaves_the_marker_for_sync(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    status: int,
+) -> None:
+    env = foreground_env(monkeypatch, fakes, tmp_path, Runner(raises=SystemExit(status)))
+    with pytest.raises(SystemExit) as caught:
+        main(env.args("start", f"main:{KEY}", actor="human:t"))
+    assert caught.value.code == status
+    assert_left_for_sync(env)
+
+
+def test_a_failure_to_deliver_the_outbox_before_the_run_is_an_internal_error_without_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = Runner(0)
+    env = foreground_env(monkeypatch, fakes, tmp_path, runner)
+    real = outbox.deliver
+    calls: list[int] = []
+
+    def deliver(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("ticket text \x1b[31m with an escape")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(outbox, "deliver", deliver)
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 1 and error_of(out)["reason"] == "foreground_failed"
+    assert "escape" not in json.dumps(out) and runner.seen == {}
+
+
+def test_a_foreground_dry_run_needs_no_runner_when_jobs_are_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = foreground_env(monkeypatch, fakes, tmp_path, None)
+    code, out = env.start(capsys, f"main:{KEY}", "--dry-run")
+    assert code == 0 and out["dry_run"] is True
+    assert env.row() is None and env.calls("jobsctl") == []
 
 
 def test_without_a_runner_the_start_refuses_before_any_call(
