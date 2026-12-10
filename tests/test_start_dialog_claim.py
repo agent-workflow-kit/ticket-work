@@ -3,10 +3,12 @@ applies, because the dialog holds the ticket lease up to 10 minutes and renews n
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+from tests.claimfix import claim_answer
 from tests.fakes import FakeTools
 from tests.startfix import KEY, StartEnv
 from tests.test_start_apply import ask_env, error_of, released
@@ -147,3 +149,96 @@ def test_a_pending_start_renews_nothing(
     env = ask_env(monkeypatch, fakes, tmp_path)  # no terminal: row 8
     code, _ = env.start(capsys, f"main:{KEY}")
     assert code == 13 and renewals(env) == []
+
+
+def refuse_renewal(fakes: FakeTools, nth: int) -> None:
+    fakes.fail_error(
+        "ticket-queue",
+        20,
+        "refused",
+        reason="not_held",
+        command="claim",
+        argv_has=("--renew",),
+        nth=nth,
+        first=True,
+    )
+
+
+def test_a_refused_renewal_retakes_the_claim_and_applies_with_the_new_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = dialog_env(monkeypatch, fakes, tmp_path, [True])
+    refuse_renewal(fakes, 1)
+    taken = claim_answer(KEY, holder=env.holder, remaining=7200)
+    fakes.respond("ticket-queue", "claim", payload=taken, nth=3, first=True)
+    code, _ = env.start(capsys, f"main:{KEY}")
+    assert code == 0
+    assert len(env.calls("ticket-queue", "claim")) == 3
+    assert [c for c in env.calls("ticketctl", "transition") if "--yes" in c.argv] != []
+    row = env.row()
+    assert row is not None
+    assert json.loads(row["claim"])["expires_at"] == taken["claim"]["expires_at"]
+    assert released(env) == []
+
+
+def test_a_claim_lost_in_the_second_dialog_releases_nothing_and_holds_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = dialog_env(monkeypatch, fakes, tmp_path, [True, True])
+    stale_first(fakes)
+    new_transition_plan(fakes)
+    refuse_renewal(fakes, 2)
+    fakes.fail_error(
+        "ticket-queue", 20, "refused", reason="claimed", command="claim", nth=4, first=True
+    )
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 20 and error_of(out)["reason"] == "claim_lost"
+    assert released(env) == []
+    assert "claim_release" not in actions(env)
+    row = env.row()
+    assert row is not None
+    assert row["phase"] == "failed" and row["cleanup_claim"] != "held"
+
+
+def test_another_renewal_failure_in_the_second_dialog_releases_once(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = dialog_env(monkeypatch, fakes, tmp_path, [True, True])
+    stale_first(fakes)
+    new_transition_plan(fakes)
+    fakes.fail_exit("ticket-queue", 12, "claim", argv_has=("--renew",), nth=2, first=True)
+    code, _ = env.start(capsys, f"main:{KEY}")
+    assert code == 12
+    assert len(released(env)) == 1
+    row = env.row()
+    assert row is not None
+    assert row["phase"] == "failed" and row["cleanup_claim"] == "released"
+
+
+def test_the_renewed_claim_is_stored_after_a_second_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = dialog_env(monkeypatch, fakes, tmp_path, [True, True])
+    stale_first(fakes)
+    new_transition_plan(fakes)
+    renewed = claim_answer(KEY, holder=env.holder, remaining=7200, renewed=True)
+    fakes.respond(
+        "ticket-queue", "claim", payload=renewed, argv_has=("--renew",), nth=2, first=True
+    )
+    code, _ = env.start(capsys, f"main:{KEY}")
+    assert code == 0
+    row = env.row()
+    assert row is not None
+    assert json.loads(row["claim"])["expires_at"] == renewed["claim"]["expires_at"]

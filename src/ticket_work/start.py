@@ -1591,11 +1591,11 @@ class Start:
             self._renew_after_dialog(cand)
         return self.apply(prep, cand)
 
-    def _renew_after_dialog(self, cand: Candidate) -> None:
+    def _renew_after_dialog(self, cand: Candidate, *, release: bool = True) -> None:
         """After a dialog "yes", before anything is applied: renew the claim and check it is
         still ours (a refused renewal tries a new ``claim``, as ``confirm`` does). A claim that
         cannot be had again is ``claim_lost`` and is not released (it is not ours); any other
-        failure releases as before the apply."""
+        failure releases as before the apply, unless ``release`` is off (the caller releases)."""
         assert self.svc.claims is not None
         claims = self.svc.claims
         try:
@@ -1618,7 +1618,7 @@ class Start:
             if not result.held or result.claim is None:
                 raise self._claim_failure(result)
         except Failure as exc:
-            if exc.reason != "claim_lost":
+            if release and exc.reason != "claim_lost":
                 exc.decision = self._release(
                     cand,
                     self._failure_outcome(exc),
@@ -2117,7 +2117,7 @@ class Start:
             request = self._confirm_request(fresh, gate)
             verdict = self.svc.confirmation.decide(request)
             if verdict is Verdict.PROCEED and matrix_row(request) == 7:
-                self._renew_after_dialog(fresh.cand)
+                self._renew_after_dialog(fresh.cand, release=False)
         except Failure as exc:
             raise self._nothing_landed(fresh, exc, pending_id) from exc
         if verdict is Verdict.DECLINED:
@@ -2137,6 +2137,7 @@ class Start:
                 started_status=fresh.started_status,
                 **{k: v for k, v in self._item_fields(fresh).items() if k != "title"},
             )
+            store_claim(conn, fresh.cand.work_id, fresh.cand.claim)
         return fresh
 
     def _differs_from_record(self, fresh: Prepared, pending_id: str) -> bool:
@@ -2249,7 +2250,9 @@ class Start:
             retryable=failure.retryable,
         )
         released = True
-        if failure.decision.mode is not ReleaseMode.NONE and self.svc.claims is not None:
+        if failure.reason == "claim_lost":  # the claim is not ours: nothing to release
+            failure.decision = None
+        elif failure.decision.mode is not ReleaseMode.NONE and self.svc.claims is not None:
             released = self.svc.claims.release(
                 cand.site, cand.key, failure.decision.mode, work_id=cand.work_id
             ).gone
