@@ -244,6 +244,7 @@ class Confirm(_Command):
             phase = None if item is None else str(item["phase"])
             if phase not in ACTIVE and not (row["event"] == "stopped" and phase == "stopped"):
                 raise _refusal("not_pending", "the item is not active", {"phase": phase})
+            # todo(#32): after a dialog yes this record must run self._renew_claim first
             # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
             raise _not_implemented("confirming a transition or comment record", 32)
         if item is None or item["phase"] != "starting":
@@ -252,6 +253,7 @@ class Confirm(_Command):
                 "the item is not in phase starting",
                 {"phase": None if item is None else str(item["phase"])},
             )
+        # todo(#30): after a dialog yes this record must run self._renew_claim first
         # TODO(#30): re-run the other pre- hooks and continue the held job (jobsctl retry)
         raise _not_implemented("confirming a launch record", 30)
 
@@ -353,7 +355,8 @@ class Confirm(_Command):
                 try:
                     self._renew_claim(start, cand)
                 except Failure as exc:
-                    self._recheck_failed(row, exc, release=False)  # a lost claim is not ours
+                    # a lost claim is not ours; any other permanent reason releases plainly
+                    self._recheck_failed(row, exc, release=exc.reason != "claim_lost")
                     raise
         return self._apply(row, prep, cand, start)
 
@@ -378,6 +381,8 @@ class Confirm(_Command):
                     raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
         except ClaimError as exc:
             raise Failure.own(2, "invalid_argument", str(exc), reason="invalid_argument") from exc
+        if result.claim is None:
+            raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
         cand.claim = result.claim
         assert self.svc.store is not None
         with self.svc.store.transaction(self.lease) as conn:
