@@ -42,6 +42,7 @@ from . import (
     statusmap,
     workstore,
 )
+from . import pending as pending_module
 from .audit import Attempt
 from .claims import (
     SITE_RE,
@@ -1751,6 +1752,8 @@ class Start:
             )
             # a confirmed launch record approved a run that is over: it approves no later one
             workstore.consume_confirmed_launches(conn, cand.work_id, "restart")
+            # the stop that a still open ``stopped`` record belonged to is over
+            pending_module.reject_stopped_records(conn, cand.work_id)
             workstore.clear_attention_reasons(
                 conn, cand.work_id, ("restore_failed", "pending_expired", "job_failed")
             )

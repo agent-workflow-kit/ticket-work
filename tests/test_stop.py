@@ -4,7 +4,6 @@ and the records of the item (docs/interface.md, stop; Pending confirmations)."""
 from __future__ import annotations
 
 import json
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +17,7 @@ from tests.stopfix import (
     cancels,
     events,
     job_status,
+    open_record,
     outbox_hooks,
     phase,
     prime_rule,
@@ -40,22 +40,6 @@ def seed_attention(env: StartEnv, *reasons: str) -> None:
             attention_store.set_attention(
                 conn, WORK_ID, reason, DETAILS.get(reason), actor="auto:t", state_dir=env.state_dir
             )
-
-
-def open_record(env: StartEnv, action: str, *, event: str | None = None, **details: object) -> str:
-    with env.store.transaction() as conn:
-        return workstore.insert_pending(
-            conn,
-            WORK_ID,
-            action=action,
-            actor="human:t",
-            summary="a record",
-            expires_in=timedelta(days=7),
-            plan_sha256={},
-            launch_sha256=None,
-            details=details,
-            event=event,
-        )
 
 
 def status_of(env: StartEnv, pid: str) -> str:
@@ -192,20 +176,26 @@ def test_a_job_that_a_runner_took_in_between_refuses_with_live(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     env = stop_env(monkeypatch, fakes, tmp_path)
-    env.fakes.respond(
-        "jobsctl",
-        "cancel",
-        payload={
-            "changed": False,
-            "dry_run": False,
-            "jobs": [],
-            "refused": [{"id": "jb-aaaaaaaa"}],
-        },
-        validate=False,
+    # the pinned jobsctl: cancel of a running job by id is exit 20 ``refused`` / ``live`` (an
+    # error envelope, validated by the fake); the records closed by step 1 stay closed
+    env.fakes.fail_error(
+        "jobsctl", 20, "refused", command="cancel", reason="live", details={"job_id": "jb-aaaaaaaa"}
     )
+    open_record(env, "launch", job_id="jb-aaaaaaaa")
     code, out = stop(env, capsys)
     assert code == 20 and out["error"]["reason"] == "live"
     assert phase(env) == "starting" and releases(env) == []
+    assert [p["status"] for p in env.pending()] == ["rejected"]
+    # a repeated stop completes it once the job can be canceled
+    env.fakes.reset_rules()
+    from tests.jobfix import prime_job
+    from tests.stopfix import show_agent_parked
+
+    prime_job(env)
+    job_status(env, "queued")
+    show_agent_parked(env)
+    code, _ = stop(env, capsys)
+    assert code == 0 and phase(env) == "stopped"
 
 
 def test_an_unverifiable_agent_search_is_a_lower_failure_not_a_stop(
@@ -237,7 +227,7 @@ def adoptable(env: StartEnv, *, status: str) -> None:
     )
 
 
-def test_an_adopted_agent_is_stored_and_a_live_one_refuses(
+def test_a_live_adopted_agent_refuses_and_is_not_stored(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,
     tmp_path: Path,
@@ -249,7 +239,7 @@ def test_an_adopted_agent_is_stored_and_a_live_one_refuses(
     code, out = stop(env, capsys)
     assert code == 20 and out["error"]["reason"] == "live"
     row = env.row()
-    assert row is not None and json.loads(row["agent"])["id"] == "ag-abcdefgh"  # adopted first
+    assert row is not None and row["agent"] is None  # a refused stop writes nothing: not adopted
     assert cancels(env) == [] and phase(env) == "starting"
 
 

@@ -117,6 +117,19 @@ def job_object(status: str = "running", job_id: str = JOB, **over: Any) -> dict[
     job["labels"] = [f"ticket={KEY}", "owner=ticket-work"]
     if status != "held":
         job["hold_reason"] = None
+    # the fields the pinned show.json ties to the status (it is validated by the fakes)
+    if status == "queued":
+        job.update({"claimed_at": None, "rank": 1})
+    elif status in ("starting", "running"):
+        job.update({"resolved_path": "/bin/run"})
+    elif status in ("done", "failed", "canceled"):
+        reasons = {"done": "exit", "failed": "exit", "canceled": "canceled"}
+        job.update({"ended_at": job["status_changed_at"], "reason": reasons[status]})
+        job["resolved_path"] = "/bin/run"
+        if status != "canceled":
+            code = 0 if status == "done" else 1
+            job["exit"] = {"kind": "exited", "code": code, "signal": None, "core": False}
+            job["leftovers"] = 0
     job.update(over)
     return job
 

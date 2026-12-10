@@ -345,7 +345,7 @@
     "error_reason": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$",
-      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
+      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, adoption_unknown, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
     },
     "nothing_reason": {
       "enum": [
@@ -447,7 +447,7 @@
         },
         "details": {
           "type": "object",
-          "description": "Open object. Shapes by reason: precondition_failed {rules, current_status, unknown}; not_linkable {why}; live {agent_id, job_id?, job_status?}; already_started {phase}; unmapped {why}; untrusted_reporter {reporter}; not_active {phase, cleanup?, hold_reason?}; claim_lost {lower_reason}; stale_plan {new_pending}; job_key_taken {job_id}; busy {}; candidates (ambiguous_key); errors (partial_results); problems (validate); lower_error; status (torn_down)."
+          "description": "Open object. Shapes by reason: precondition_failed {rules, current_status, unknown}; not_linkable {why}; live {agent_id?, agent_status?, job_id?, job_status?, cause?: ambiguous, unverifiable or signal_ignored}; already_started {phase}; unmapped {why}; untrusted_reporter {reporter}; not_active {phase, cleanup?, hold_reason?, agent_status?}; claim_lost {lower_reason}; stale_plan {new_pending}; job_key_taken {job_id}; busy {}; candidates (ambiguous_key); errors (partial_results); problems (validate); lower_error; status (torn_down)."
         },
         "tool": {
           "oneOf": [

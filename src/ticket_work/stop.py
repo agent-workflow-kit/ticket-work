@@ -2,8 +2,9 @@
 
 ``stop KEY`` ends ticket-work's activity on a ticket at once and keeps the agent and the worktree.
 Everything that can be refused is refused before anything is written, in this order: the human
-actor of a dismissal (a ``merged`` or ``failed`` item), the phase, the agent (adopted when no id is
-stored; ``live`` while it runs), the job (``live`` while it runs). Then, for ``starting``,
+actor of a dismissal (a ``merged`` or ``failed`` item), the phase, the agent (``live`` while it
+runs; an agent found by adoption is stored only after the last refusal), the job (``live`` while it
+runs; a foreground run whose PID cannot be verified is ``live`` too). Then, for ``starting``,
 ``working`` and ``in_review``, in order: (1) every open pending record of the item is closed (the
 ``transition`` record of the event ``stopped`` is the exception) and every ``confirmed`` ``launch``
 record is consumed, so that none can approve a later run; (2) a queued or held job is canceled
@@ -18,7 +19,15 @@ A foreground run has no job id: the run is ticket-work's own process, found by t
 its start time, and signaled only when the start time still matches (never by name or pattern).
 SIGTERM first (the run unwinds, stops the process group it started and leaves the item
 ``starting`` with its marker), then SIGKILL of that same PID after ``TERM_WAIT``: the process is
-checked again right before every signal.
+checked again right before every signal (the check and the signal are two system calls: a PID
+reused in between is a residual window no check can close). A process that is a zombie (dead,
+not yet reaped by its parent) is gone (the process probe reads none for it). Once the run is
+ended the agent is checked again.
+
+Two refusals cannot be known before the writes: ``jobsctl cancel`` may refuse because the job
+started running after ``show`` (exit 20 ``live``), and an agent may appear while the foreground
+run is signaled (exit 20 ``live``). Step 1 has run by then: the records stay closed, and running
+``stop`` again completes the rest.
 """
 
 from __future__ import annotations
@@ -92,6 +101,8 @@ class Stop:
         self.lease: Any = None
         self._sleep = sleep
         self.decision_ids: list[str] = list(services.decision_ids)
+        self._agent_id: str | None = None
+        self._human_exit = False
 
     # --- driver ---------------------------------------------------------------------------------
 
@@ -256,10 +267,14 @@ class Stop:
 
     def _active(self, item: sqlite3.Row, *, exit_hint: bool) -> StartOutput:
         work_id = str(item["id"])
-        self._agent_not_live(item, applying=exit_hint)
+        self._human_exit = exit_hint
+        agent_id, adopted = self._agent_check(item, applying=exit_hint)
+        self._agent_id = agent_id
         job = self._job_checked(item)
         if self.req.dry_run:
             return self._output(item, wording="would stop")
+        if adopted:  # written only now: every refusal has passed
+            self._store_adopted(work_id, agent_id)
         # (1) close the open records, consume the confirmed launch records
         self._close_records(work_id)
         # (2) cancel the job, or end the foreground run
@@ -304,13 +319,16 @@ class Stop:
         value = stored.get("id") if isinstance(stored, dict) else None
         return value if isinstance(value, str) else None
 
-    def _agent_not_live(self, item: sqlite3.Row, *, applying: bool) -> str | None:
-        """Refuse (exit 20 ``live``) while the agent runs. Adopts it first when no id is stored."""
+    def _agent_check(self, item: sqlite3.Row, *, applying: bool) -> tuple[str | None, bool]:
+        """Refuse (exit 20 ``live``) while the agent runs. Adopts it first when no id is stored.
+        Returns the agent id (or ``None``) and whether it was found by adoption (the caller stores
+        it once every refusal has passed)."""
         agent_id = self._stored_agent(item)
+        adopted = False
         if agent_id is None:
             found = adopt(self.svc.gateway, item)
             if found.result == "none":
-                return None
+                return None, False
             if found.result == "unknown":
                 if found.ambiguous:
                     raise _refusal(
@@ -319,7 +337,7 @@ class Stop:
                         {"cause": "ambiguous"},
                     )
                 if applying:  # the human exit: an agent that cannot be told is the reason it exists
-                    return None
+                    return None, False
                 raise Failure.own(
                     12,
                     "lower_failed",
@@ -328,34 +346,62 @@ class Stop:
                 )
             agent_id = found.agent_id
             assert agent_id is not None
-            if not self.req.dry_run:
-                with self.store.transaction(self.lease) as conn:
-                    workstore.update_item(
-                        conn,
-                        str(item["id"]),
-                        agent={"id": agent_id, "status": "parked", "needs_attention": None},
-                    )
+            adopted = True
+        self._agent_not_running(agent_id)
+        return agent_id, adopted
+
+    def _store_adopted(self, work_id: str, agent_id: str | None) -> None:
+        if agent_id is None:
+            return
+        with self.store.transaction(self.lease) as conn:
+            workstore.update_item(
+                conn,
+                work_id,
+                agent={"id": agent_id, "status": "parked", "needs_attention": None},
+            )
+
+    def _agent_not_running(self, agent_id: str) -> None:
         result = self._call("agent-spawn", ["show", agent_id, "--json"])
         outcome = map_lower(result, CallContext(subject=Subject.STORED_AGENT))
         if result.exit_code == 10:
-            return agent_id  # torn down or unknown to agent-spawn: nothing runs
+            return  # torn down or unknown to agent-spawn: nothing runs
         if not outcome.ok:
             raise Failure.from_outcome(outcome)
         data = result.data if isinstance(result.data, dict) else {}
         agent = data.get("agent")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        status = agent.get("status") if isinstance(agent, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        if status not in AGENT_NOT_RUNNING:
-            raise _refusal(
-                "live",
-                "the agent is live; stop it with agent-spawn stop first",
-                {"agent_status": sanitize_text(str(status), limit=32)},
+        if not isinstance(agent, dict) or agent.get("agent_id") != agent_id:  # pyright: ignore[reportUnknownMemberType]
+            raise Failure.own(
+                12,
+                "lower_failed",
+                "agent-spawn printed another agent than asked",
+                tool="agent-spawn",
             )
-        return agent_id
+        status = agent.get("status")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if status not in AGENT_NOT_RUNNING:
+            if status == "tearing_down":
+                message = "the agent is being torn down; stop again once the teardown ended"
+            else:
+                message = "the agent is live; stop it with agent-spawn stop first"
+            raise _refusal("live", message, {"agent_status": sanitize_text(str(status), limit=32)})
+
+    def _agent_recheck(self, item: sqlite3.Row) -> None:
+        """After the foreground run was signaled: the same liveness check again (an agent may
+        have appeared while it was ended)."""
+        if self._agent_id is not None:
+            self._agent_not_running(self._agent_id)
+            return
+        agent_id, adopted = self._agent_check(item, applying=self._human_exit)
+        if adopted:
+            self._agent_id = agent_id
+            self._store_adopted(str(item["id"]), agent_id)
 
     def _job_checked(self, item: sqlite3.Row) -> dict[str, Any] | None:
         """The stored queue job when it can still be canceled; exit 20 ``live`` while it runs."""
         stored = _json(item["job"], None)
-        if not isinstance(stored, dict) or stored.get("foreground") is True:
+        if isinstance(stored, dict) and stored.get("foreground") is True:
+            self._foreground_verifiable(stored)
+            return None
+        if not isinstance(stored, dict):
             return None
         job_id = stored.get("id")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
         if not isinstance(job_id, str):
@@ -383,6 +429,31 @@ class Stop:
                 {"job_status": "running"},
             )
         return data
+
+    def _foreground_verifiable(self, marker: dict[str, Any]) -> None:
+        """Refuse (exit 20 ``live``, cause ``unverifiable``) a foreground run that cannot be told
+        from another process: no usable PID, our own PID, or a live process with no stored start
+        time. Runs before anything is written (and in ``--dry-run``)."""
+        pid = marker.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            raise _refusal(
+                "live",
+                "the foreground run cannot be told from another process",
+                {"cause": "unverifiable"},
+            )
+        if marker.get("pid_start") is None or not isinstance(marker.get("pid_start"), str):
+            if self._start_of(pid) is not None:
+                raise _refusal(
+                    "live",
+                    "the foreground run cannot be told from another process",
+                    {"cause": "unverifiable"},
+                )
+
+    def _start_of(self, pid: int) -> str | None:
+        """The start time of a process that is not gone. A zombie (dead, not yet reaped) is gone:
+        the probe reads ``/proc/<pid>/stat`` and gives ``None`` for state ``Z`` (macOS: #42)."""
+        assert self.svc.leases is not None
+        return self.svc.leases.probe.start_of(pid)
 
     # --- step 1: the records --------------------------------------------------------------------
 
@@ -428,13 +499,12 @@ class Stop:
             return
         outcome = map_lower(result, CallContext(subject=Subject.STORED_JOB))
         data = result.data if isinstance(result.data, dict) else {}
-        refused = data.get("refused")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if not outcome.ok:
+            # a job that started running between ``show`` and here is exit 20 ``live`` of the
+            # lower tool (an explicit id never lists ``refused`` entries): the error is passed on
+            # and, step 1 having run, a repeated ``stop`` completes the rest
             _finish(attempt, "unknown" if outcome.transient else "failed")
             raise Failure.from_outcome(outcome)
-        if isinstance(refused, list) and refused:  # pyright: ignore[reportUnknownArgumentType]
-            _finish(attempt, "failed")
-            raise _refusal("live", "the job could not be canceled; it is running", {})
         _finish(attempt, "ok", changed=data.get("changed") is not False)  # pyright: ignore[reportUnknownMemberType]
 
     def _end_foreground(self, item: sqlite3.Row, marker: dict[str, Any]) -> None:
@@ -442,20 +512,12 @@ class Stop:
         one (checked again before each signal), never this process, never by name."""
         pid = marker.get("pid")
         start = marker.get("pid_start")
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
-            return
-        assert self.svc.leases is not None
-        probe = self.svc.leases.probe
-        current = probe.start_of(pid)
+        # ``_foreground_verifiable`` refused every PID that is not a plain, foreign process id
+        assert isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
+        current = self._start_of(pid)
         if current is None:
             return  # the run is gone
         if not isinstance(start, str) or current != start:
-            if start is None:
-                raise _refusal(
-                    "live",
-                    "the foreground run cannot be told from another process",
-                    {"cause": "unverifiable"},
-                )
             return  # another process has the PID now: not ours, never signaled
         attempt = Attempt.begin(
             self.svc.state_dir,
@@ -476,13 +538,12 @@ class Stop:
             _finish(attempt, "failed")
             raise _refusal("live", "the foreground run did not end", {"cause": "signal_ignored"})
         _finish(attempt, "ok", changed=True)
+        self._agent_recheck(item)
 
     def _signal(self, pid: int, start: str, number: signal.Signals, wait: float) -> bool:
         """Send ``number`` to ``pid`` if it still has the start time ``start``; wait up to
         ``wait`` seconds for it to end. True when it is gone."""
-        assert self.svc.leases is not None
-        probe = self.svc.leases.probe
-        if probe.start_of(pid) != start:
+        if self._start_of(pid) != start:
             return True  # gone, or the PID was reused: nothing to signal
         try:
             _send_signal(pid, number)
@@ -490,10 +551,10 @@ class Stop:
             return True
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
-            if probe.start_of(pid) != start:
+            if self._start_of(pid) != start:
                 return True
             self._sleep(POLL)
-        return probe.start_of(pid) != start
+        return self._start_of(pid) != start
 
     # --- step 3: the claim ----------------------------------------------------------------------
 
@@ -522,6 +583,10 @@ class Stop:
 
     def _with_rule(self, item: sqlite3.Row, result: RuleResult, released: bool) -> StartOutput:
         if result.failure is not None:
+            if result.applied:  # a write landed before the failure: the output says which
+                details = {**result.failure.body.get("details", {}), "applied": result.applied}
+                result.failure.body["details"] = details
+                result.failure.details = details
             raise result.failure
         output = self._output(
             item,

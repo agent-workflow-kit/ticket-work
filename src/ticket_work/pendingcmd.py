@@ -259,7 +259,10 @@ class Confirm(_Command):
             return self._confirm_start(row, item)
         if action in ("transition", "comment"):
             phase = None if item is None else str(item["phase"])
-            if phase not in ACTIVE and not (row["event"] == "stopped" and phase == "stopped"):
+            # a record of the event ``stopped`` is the stop's: it applies to a stopped item only
+            # (a restart rejects it; this guards one that was missed)
+            wanted = "stopped" if row["event"] == "stopped" else None
+            if (wanted is not None and phase != wanted) or (wanted is None and phase not in ACTIVE):
                 raise _refusal("not_pending", "the item is not active", {"phase": phase})
             assert item is not None
             return self._confirm_rule(row, item)

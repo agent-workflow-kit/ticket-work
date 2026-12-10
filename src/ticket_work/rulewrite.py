@@ -43,18 +43,11 @@ from .startseams import ConfirmRequest, Verdict, matrix_row
 from .statedir import StateError
 from .ticketops import PlanError, display_changes, first_ticket, parse_plan, status_name
 
+# exit 12 lower reasons that end a rule write for good (Apply outcomes); a refusal (exit 20, 21,
+# 22) is permanent too
+PERMANENT_REASONS: Final = frozenset({"rejected", "lookup_incomplete"})
 SNAKE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 COMMENT_BODY: Final = "ticket-work ran the status-map rule of the event {event}."
-# lower reasons that end the rule for good (Apply outcomes, Status-map rule column)
-PERMANENT_CODES: Final = frozenset(
-    {
-        "no_such_transition",
-        "sprint_closed",
-        "rejected",
-        "lookup_incomplete",
-        "missing_required_fields",
-    }
-)
 
 
 @dataclass
@@ -71,6 +64,9 @@ class RuleResult:
     failure: Failure | None = None
     new_pending_id: str | None = None
     already: bool = False
+    # a failed outcome that no later evaluation can change (Apply outcomes: permanent); a record
+    # of a confirm that ends so is rejected, a transient one stays open
+    permanent: bool = False
 
 
 @dataclass
@@ -221,12 +217,24 @@ class RuleWriter:
         row = workstore.load_event(self.conn, self.work_id, event.name, event.key)
         return None if row is None or row["outcome"] is None else row
 
+    @staticmethod
+    def _already(stored: sqlite3.Row) -> RuleResult:
+        """The result of an event that has its final outcome; a pending one names its record."""
+        pending_id = stored["pending_id"] if stored["outcome"] == "pending" else None
+        return RuleResult(
+            str(stored["outcome"]),
+            exit_code=13 if pending_id is not None else 0,
+            reason=stored["reason"],
+            already=True,
+            pending_id=pending_id,
+        )
+
     def skip(self, event: Event, reason: str) -> RuleResult:
         """Record an event that has no rule (``no_rule``): its hooks fire and nothing else."""
         stored = workstore.load_event(self.conn, self.work_id, event.name, event.key)
         if is_final(stored):
             assert stored is not None
-            return RuleResult(str(stored["outcome"]), reason=stored["reason"], already=True)
+            return self._already(stored)
         return self._end(event, None, None, RuleResult("skipped", reason=reason))
 
     # --- the evaluation (stop, and later sync) --------------------------------------------------
@@ -245,7 +253,7 @@ class RuleWriter:
         rule_hash = statusmap.rule_hash(rule)
         if is_final(stored):
             assert stored is not None
-            return RuleResult(str(stored["outcome"]), reason=stored["reason"], already=True)
+            return self._already(stored)
         try:
             live = self.live_status()
             if stored is not None and not statusmap.needs_reevaluation(
@@ -258,7 +266,7 @@ class RuleWriter:
                 rule_hash,
                 live,
             ):
-                return RuleResult(str(stored["outcome"]), reason=stored["reason"], already=True)
+                return self._already(stored)
             if rule.confirm == "never":
                 return self._end(event, rule, live, RuleResult("skipped", reason="never"))
             smap = statusmap.StatusMap({event.name: rule})
@@ -528,7 +536,24 @@ class RuleWriter:
         was confirmed is applied only when nobody was asked (``unasked``: ``confirm: auto`` or an
         enforced gate); a person confirmed one plan, not another."""
         try:
-            fresh = self._plan(planned.rule, self.live_status(), event, event.key)
+            live = self.live_status()
+            # the ``from`` guard is read again against the fresh status: the ticket moved
+            decision = statusmap.evaluate_due(
+                statusmap.StatusMap({event.name: planned.rule}), [event], live
+            )[0]
+            if not decision.apply:
+                return _Sent(
+                    "refused",
+                    failure=Failure.own(
+                        20,
+                        "refused",
+                        "the rule no longer applies to the ticket",
+                        reason="precondition_failed",
+                        details={"why": decision.skip_reason},
+                    ),
+                    reason="precondition_failed",
+                )
+            fresh = self._plan(planned.rule, live, event, event.key)
         except Failure as exc:
             return _Sent("failed", failure=exc)
         again = next((w for w in fresh.writes if w.name == write.name), None)
@@ -670,13 +695,19 @@ class RuleWriter:
         # a permanent refusal keeps the lower tool's exit (20, 21, 22); every other failure
         # (unknown, partial, stale twice, a transient lower failure) is exit 12 and is planned
         # again at the next evaluation
+        permanent = sent.kind == "refused" or reason in PERMANENT_REASONS
         exit_code = failure.exit_code if sent.kind == "refused" and failure is not None else 12
         return self._end(
             event,
             rule,
             live,
             RuleResult(
-                "failed", exit_code=exit_code, reason=reason, applied=applied, failure=failure
+                "failed",
+                exit_code=exit_code,
+                reason=reason,
+                applied=applied,
+                failure=failure,
+                permanent=permanent,
             ),
             pending_id=pending_id,
         )
@@ -719,8 +750,9 @@ class RuleWriter:
         """Record the outcome (the event row, the ``post-status`` hook row and, for a confirmed
         record, the record) in one transaction."""
         assert self.svc.store is not None
-        if pending_id is not None and result.outcome == "failed":
-            return result  # the record stays open (and the event pending): confirm can run again
+        if pending_id is not None and result.outcome == "failed" and not result.permanent:
+            return result  # transient: the record stays open (and the event pending), confirm
+            # can run again
         stamp = workstore.now_ts()
         shown_reason = result.reason if result.outcome != "applied" else None
         with self.svc.store.transaction(self.lease) as conn:
@@ -741,7 +773,7 @@ class RuleWriter:
                 details = workstore.pending_details(conn, pending_id)
                 if result.outcome == "applied":
                     workstore.update_pending(conn, pending_id, status="confirmed", resolved=stamp)
-                else:  # the rule no longer applies: a permanent refusal ends the record
+                else:  # the rule no longer applies or was refused for good: the record ends
                     workstore.update_pending(
                         conn,
                         pending_id,

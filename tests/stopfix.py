@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from tests.startfix import (
     result_doc,
     sample,
 )
+from ticket_work import workstore
 
 STOPPED_AUTO = "      stopped: {to: To Do, confirm: auto}\n"
 STOPPED_ASK = "      stopped: {to: To Do, confirm: ask}\n"
@@ -66,8 +68,8 @@ def stop_env(
     )
     prime_job(env)
     f = env.fakes
-    f.respond("jobsctl", "show", payload=job_object(job_status), validate=False, first=True)
-    f.respond("agent-spawn", "show", payload=_show(), validate=False, first=True)
+    f.respond("jobsctl", "show", payload=job_object(job_status), first=True)
+    f.respond("agent-spawn", "show", payload=_show(), first=True)
     return env
 
 
@@ -76,17 +78,29 @@ def _show(status: str = "parked") -> dict[str, Any]:
 
     doc = show_doc(status=status)
     doc["agent"] = agent_object(status=status)
+    if status == "torn_down":  # what the pinned show.json ties to a torn down agent
+        doc["agent"]["torn_down_at"] = "2026-12-07T13:00:00Z"
+        doc["session"] = None
+        doc["supervisor"] = None
+        doc["repo_config_changed"] = None
     return doc
 
 
+def show_agent_parked(env: StartEnv) -> None:
+    env.fakes.respond("agent-spawn", "show", payload=_show(), first=True)
+
+
 def agent_status(env: StartEnv, status: str) -> None:
-    env.fakes.respond("agent-spawn", "show", payload=_show(status), validate=False, first=True)
+    env.fakes.respond("agent-spawn", "show", payload=_show(status), first=True)
+
+
+def show_agent_exit_10(env: StartEnv) -> None:
+    """``agent-spawn show`` for an agent it does not know (exit 10, the pinned error envelope)."""
+    env.fakes.fail_error("agent-spawn", 10, "not_found", command="show", first=True)
 
 
 def job_status(env: StartEnv, status: str, **over: Any) -> None:
-    env.fakes.respond(
-        "jobsctl", "show", payload=job_object(status, **over), validate=False, first=True
-    )
+    env.fakes.respond("jobsctl", "show", payload=job_object(status, **over), first=True)
 
 
 def prime_rule(env: StartEnv, *, live: str = "In Progress", comment: bool = False) -> None:
@@ -119,6 +133,22 @@ def prime_rule(env: StartEnv, *, live: str = "In Progress", comment: bool = Fals
         )
 
 
+def open_record(env: StartEnv, action: str, *, event: str | None = None, **details: object) -> str:
+    with env.store.transaction() as conn:
+        return workstore.insert_pending(
+            conn,
+            WORK_ID,
+            action=action,
+            actor="human:t",
+            summary="a record",
+            expires_in=timedelta(days=7),
+            plan_sha256={},
+            launch_sha256=None,
+            details=details,
+            event=event,
+        )
+
+
 def stop(
     env: StartEnv,
     capsys: pytest.CaptureFixture[str],
@@ -137,6 +167,7 @@ def stop_child(
         **isolated_env(env.tmp_path),
         "PATH": str(env.fakes.bin),
         "TICKET_WORK_INSTANCE": INSTANCE,
+        "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src"),
         **env.fakes.child_env(),
     }
     return subprocess.run(

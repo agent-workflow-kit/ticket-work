@@ -22,6 +22,7 @@ from tests.startfix import StartEnv
 from tests.stopfix import (
     STOPPED_AUTO,
     events,
+    open_record,
     phase,
     prime_rule,
     releases,
@@ -176,13 +177,18 @@ def test_a_marker_without_a_start_time_cannot_be_told_from_another_process(
 ) -> None:
     child, _ = spawn(children, QUIET)
     env = foreground_env(monkeypatch, fakes, tmp_path, foreground_marker(child.pid, None))
+    open_record(env, "launch", job_id="jb-aaaaaaaa")
     code, out = stop(env, capsys)
     assert code == 20 and out["error"]["details"] == {"cause": "unverifiable"}
     assert kills == [] and child.poll() is None and phase(env) == "starting"
+    # the refusal comes before step 1: the record is still open, and a dry run refuses too
+    assert [p["status"] for p in env.pending()] == ["open"]
+    code, out = stop(env, capsys, "--dry-run")
+    assert code == 20 and out["error"]["details"] == {"cause": "unverifiable"}
 
 
 @pytest.mark.parametrize("pid", [0, 1, -5, True, "7", None])
-def test_a_marker_that_names_no_usable_pid_signals_nothing(
+def test_a_marker_that_names_no_usable_pid_refuses_before_anything_is_written(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,
     tmp_path: Path,
@@ -192,11 +198,12 @@ def test_a_marker_that_names_no_usable_pid_signals_nothing(
 ) -> None:
     marker = {"id": None, "status": "running", "foreground": True, "pid": pid, "pid_start": "x"}
     env = foreground_env(monkeypatch, fakes, tmp_path, marker)
-    code, _ = stop(env, capsys)
-    assert code == 0 and kills == []
+    code, out = stop(env, capsys)
+    assert code == 20 and out["error"]["details"] == {"cause": "unverifiable"}
+    assert kills == [] and phase(env) == "starting" and releases(env) == []
 
 
-def test_the_stop_never_signals_its_own_process(
+def test_the_stop_never_signals_its_own_process_and_refuses(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,
     tmp_path: Path,
@@ -206,8 +213,8 @@ def test_the_stop_never_signals_its_own_process(
     start = ProcessProbe().start_of(os.getpid())
     assert start is not None
     env = foreground_env(monkeypatch, fakes, tmp_path, foreground_marker(os.getpid(), start))
-    code, _ = stop(env, capsys)
-    assert code == 0 and kills == []
+    code, out = stop(env, capsys)
+    assert code == 20 and out["error"]["details"] == {"cause": "unverifiable"} and kills == []
 
 
 def test_a_dead_foreground_run_is_not_signaled(

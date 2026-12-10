@@ -208,6 +208,36 @@ def drop_record(
         pass
 
 
+def reject_stopped_records(conn: sqlite3.Connection, work_id: str) -> list[str]:
+    """A restart ends the stop its open ``stopped`` event records belonged to: each is rejected
+    (``details.reason: restarted``) and its event marked ``declined``, in the caller's
+    transaction. Returns the ids."""
+    ended: list[str] = []
+    stamp = workstore.now_ts()
+    for pending_id in workstore.open_pending_ids(conn, work_id):
+        row = workstore.load_pending(conn, pending_id)
+        if (
+            row is None
+            or row["event"] != "stopped"
+            or row["action"]
+            not in (
+                "transition",
+                "comment",
+            )
+        ):
+            continue
+        workstore.update_pending(
+            conn,
+            pending_id,
+            status="rejected",
+            resolved=stamp,
+            details={**workstore.pending_details(conn, pending_id), "reason": "restarted"},
+        )
+        _release_event(conn, row, "rejected")
+        ended.append(pending_id)
+    return ended
+
+
 def _release_event(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> None:
     """The event of an ended ``transition`` or ``comment`` record (Events): a rejected record marks
     its event ``declined``; an expired one drops the event row so the next evaluation creates the
