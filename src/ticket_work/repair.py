@@ -135,10 +135,11 @@ class Repair:
     def run(self, work_id: str | None = None) -> RepairReport:
         """Repair every candidate (or only ``work_id``). Safe to run any number of times: a second
         run over a repaired store changes nothing."""
-        try:
-            self._sweep()
-        except Exception:  # the sweep is housekeeping: the items are still repaired
-            self.report.error("", "repair_failed", "the sweep raised")
+        if work_id is None:  # ``sync KEY`` never takes a sweep that belongs to no item
+            try:
+                self._sweep()
+            except Exception:  # the sweep is housekeeping: the items are still repaired
+                self.report.error("", "repair_failed", "the sweep raised")
         for candidate in self._candidates(work_id):
             self._item(candidate)
         return self.report

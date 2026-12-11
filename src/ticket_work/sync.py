@@ -186,6 +186,21 @@ class _Pass:
             if len(run.errors) < MAX_ITEM_ERRORS:
                 run.errors.append(entry)
             run.marks.append((step, mark or str(entry["code"])))
+            run.touched = True  # an item with an error is judged, whatever its phase
+
+    def absorb(self, other: _Pass) -> None:
+        """Add what ``other`` (a later pass of the same run) found: errors and counts."""
+        self.released += other.released
+        for entry in other.errors:
+            if len(self.errors) < MAX_ERROR_TEXT:
+                self.errors.append(entry)
+        for work_id, theirs in other.items.items():
+            mine = self.item(work_id)
+            mine.errors.extend(theirs.errors[: max(0, MAX_ITEM_ERRORS - len(mine.errors))])
+            mine.marks.extend(theirs.marks)
+            mine.touched = mine.touched or theirs.touched
+            mine.lease_held = theirs.lease_held  # the newest look at the lease
+            mine.lease_age_s = theirs.lease_age_s
 
     def lease_held(self, work_id: str, age_s: int | None = None) -> None:
         run = self.item(work_id)
@@ -242,46 +257,31 @@ class Sync:
         lease = self.svc.leases.acquire_sync()
         if lease is None:
             return self._output(_Pass(only), already_running=True, rerun=False)
-        ps = _Pass(only)
-        released = 0
+        total = _Pass(only)
         rerun = False
         try:
             while True:
                 self._sync_lease = lease
                 ps = _Pass(only)
                 self._pass(ps)
-                released += ps.released
-                if rerun or not self._release(lease):
-                    break
-                # the flag was set while this run held the lease: the steps run once more under a
-                # new hold of the lease (when another sync took it meanwhile, that run covers it)
-                lease.release()
-                again = self.svc.leases.acquire_sync()
-                if again is None:
-                    lease = None
-                    break
-                lease = again
+                total.absorb(ps)
+                # one transaction reads and clears the flag and gives the lease up: a request
+                # cannot fall between the check and the release
+                again = lease.release_sync()
+                lease = None
+                if not again or rerun:
+                    break  # a flag set during the second pass waits for the next ``sync``
+                lease = self.svc.leases.acquire_sync()
+                if lease is None:
+                    break  # another sync took the lease meanwhile: that run covers the work
                 rerun = True
-            if lease is not None:
-                lease.release_sync()
         except BaseException:
             if lease is not None:
                 lease.release()
             raise
         finally:
             self._sync_lease = None
-        ps.released = released
-        return self._output(ps, already_running=False, rerun=rerun)
-
-    @staticmethod
-    def _release(lease: Lease) -> bool:
-        """Whether a second pass is due. The lease stays held until the caller releases it: the
-        flag is read without giving the lease up (a run that ends releases it, clearing the flag
-        in the same transaction)."""
-        with lease.store.transaction(lease) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'sync_rerun'").fetchone()
-            conn.execute("UPDATE meta SET value = '0' WHERE key = 'sync_rerun'")
-        return row is not None and row[0] == "1"
+        return self._output(total, already_running=False, rerun=rerun)
 
     # --- one pass over the steps ----------------------------------------------------------------
 
@@ -473,7 +473,7 @@ class Sync:
     def _agents(self, ps: _Pass) -> None:
         for row in self._rows(ps):
             work_id = str(row["id"])
-            if row["phase"] not in JOB_PHASES or not covers("agents", row["phase"]):
+            if not covers("agents", str(row["phase"])):
                 continue
             with self._isolated(ps, "agents", work_id):
                 self._agent_item(ps, work_id)
@@ -483,13 +483,15 @@ class Sync:
             if lease is None:
                 return
             item = self._load(work_id)
-            if item is None or item["phase"] not in JOB_PHASES:
+            if item is None or not covers("agents", str(item["phase"])):
                 return
             ps.item(work_id).touched = True
             agent_id = stored_agent_id(item)
             if agent_id is None:
                 if item["agent"] is not None:
                     raise StateError("state_corrupt", "the stored agent is not valid")
+                if item["phase"] not in JOB_PHASES:
+                    return  # a pending item has no job: adoption is for the phases with one
                 agent_id = self._adopt(ps, item, lease)
                 if agent_id is None:
                     return
@@ -544,18 +546,24 @@ class Sync:
             lower = result.failure().lower_error
             details = lower.get("details") if isinstance(lower, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             status = details.get("status") if isinstance(details, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            code = "torn_down" if status == "torn_down" else "unknown_agent"
-            with self.store.transaction(lease) as conn:
-                attention_store.set_attention(
-                    conn,
-                    work_id,
-                    "agent_missing",
-                    code,
-                    actor=self.svc.actor,
-                    state_dir=self.svc.state_dir,
-                )
-            ps.item(work_id).facts = AgentFacts(
-                agent_id=agent_id, torn_down=status == "torn_down", agent_missing=True
+            if status == "tearing_down":  # as `start` and `resume` read it: the job failed
+                with self.store.transaction(lease) as conn:
+                    attention_store.set_attention(
+                        conn,
+                        work_id,
+                        "job_failed",
+                        "tearing_down",
+                        actor=self.svc.actor,
+                        state_dir=self.svc.state_dir,
+                    )
+                ps.item(work_id).facts = AgentFacts(agent_id=agent_id, agent_missing=True)
+                return
+            self._agent_gone(
+                ps,
+                work_id,
+                agent_id,
+                lease,
+                "torn_down" if status == "torn_down" else "unknown_agent",
             )
             return
         if not outcome.ok:
@@ -569,6 +577,9 @@ class Sync:
                 tool="agent-spawn",
                 reason="bad_output",
             )
+        if agent.get("status") == "torn_down":  # the tombstone: `show` of a torn-down full id
+            self._agent_gone(ps, work_id, agent_id, lease, "torn_down")
+            return
         runs = data.get("runs")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         runs = runs if isinstance(runs, list) else []
         status = agent.get("status")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -590,8 +601,7 @@ class Sync:
                 fields["phase"] = "working"
             if fields:
                 workstore.update_item(conn, work_id, **fields)
-            attention_store.clear_on(conn, work_id, Trigger.AGENT_FOUND)
-            if needs == "session_missing":
+            if needs == "session_missing":  # set once: a clear first would fire the hook again
                 attention_store.set_attention(
                     conn,
                     work_id,
@@ -600,7 +610,25 @@ class Sync:
                     actor=self.svc.actor,
                     state_dir=self.svc.state_dir,
                 )
+            else:
+                attention_store.clear_on(conn, work_id, Trigger.AGENT_FOUND)
         ps.item(work_id).facts = facts
+
+    def _agent_gone(self, ps: _Pass, work_id: str, agent_id: str, lease: Lease, code: str) -> None:
+        """The stored agent is torn down or unknown: ``agent_missing`` (the found-clear does not
+        run, so the reason stays until an agent is adopted or found)."""
+        with self.store.transaction(lease) as conn:
+            attention_store.set_attention(
+                conn,
+                work_id,
+                "agent_missing",
+                code,
+                actor=self.svc.actor,
+                state_dir=self.svc.state_dir,
+            )
+        ps.item(work_id).facts = AgentFacts(
+            agent_id=agent_id, torn_down=code == "torn_down", agent_missing=True
+        )
 
     def _agent_facts(
         self,
@@ -744,7 +772,7 @@ class Sync:
         detail = view.detail or "failed"
         if state == "never_ran" and item["phase"] == "starting":
             decision = decide(Outcome.FAILURE_AFTER_WRITE, own_crash=True)
-            self.svc.restorer.restore(
+            result = self.svc.restorer.restore(
                 RestoreRequest(
                     work_id=work_id,
                     cause=f"job_{detail}",
@@ -755,6 +783,14 @@ class Sync:
                     lease=lease,
                 )
             )
+            if result.state == "deferred":  # nothing was undone: show it, the next run retries
+                ps.error(
+                    work_id,
+                    "jobs",
+                    "lower_failed",
+                    "the restore of the start was deferred",
+                    mark="restore_deferred",
+                )
             self._deliver(ps, lease, work_id)
         elif state == "unknown":
             ps.error(
@@ -825,7 +861,13 @@ class Sync:
                 return
             phase = str(item["phase"])
             holds = self._holds(item, run)
-            judged = run is not None and run.touched and phase not in TRANSIENT
+            # an item a step covered or failed for is judged, and so is one that still shows a
+            # ``sync_failed`` (the step that set it may not cover the item any more): it clears
+            # when this run had no error for it. Repair owns the marks of ``applying``.
+            shown = any(
+                e["reason"] == "sync_failed" for e in attention_store.read(self.conn, work_id)
+            )
+            judged = phase not in TRANSIENT and (run is not None and run.touched or shown)
             with self.store.transaction(lease) as conn:
                 if holds:
                     attention_store.reconcile(
@@ -835,8 +877,8 @@ class Sync:
                         actor=self.svc.actor,
                         state_dir=self.svc.state_dir,
                     )
-                if judged and run is not None:
-                    if run.marks:
+                if judged:
+                    if run is not None and run.marks:
                         step, code = run.marks[0]
                         attention_store.set_attention(
                             conn,
