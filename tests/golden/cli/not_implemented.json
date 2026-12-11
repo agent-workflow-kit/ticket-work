@@ -1,1 +1,1 @@
-{"error": {"code": "internal", "message": "command 'sync' is not implemented yet", "reason": "not_implemented", "details": {"command": "sync"}, "tool": null, "lower_code": null, "lower_error": null, "hook": null, "hook_stderr": null, "decision_ids": []}}
+{"error": {"code": "internal", "message": "command 'unlink' is not implemented yet", "reason": "not_implemented", "details": {"command": "unlink"}, "tool": null, "lower_code": null, "lower_error": null, "hook": null, "hook_stderr": null, "decision_ids": []}}

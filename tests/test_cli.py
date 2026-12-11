@@ -149,6 +149,9 @@ def test_every_documented_form_parses(
     if argv[0] == "stop":  # implemented (#32): see test_stop*
         assert parse_arguments(argv).command == "stop"
         return
+    if argv[0] == "sync":  # implemented (#33): see test_sync*
+        assert parse_arguments(argv).command == "sync"
+        return
     if argv[0] == "_job":  # implemented (#30): see test_job*
         assert parse_arguments(argv).command == "_job"
         return
@@ -158,7 +161,7 @@ def test_every_documented_form_parses(
     assert _envelope(out)["reason"] == "not_implemented"
 
 
-@pytest.mark.parametrize("command", ["sync", "validate"])
+@pytest.mark.parametrize("command", ["unlink", "validate"])
 def test_global_flags_accepted_after_the_command(
     command: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -169,14 +172,15 @@ def test_global_flags_accepted_after_the_command(
     ]
     # validate is implemented (#10): the autouse config has no `started` rule, so it exits 12.
     expected = 12 if command == "validate" else 1
-    assert main([command, *flags]) == expected
+    extra = ["PROJ-1", "host/g/p#1"] if command == "unlink" else []
+    assert main([command, *extra, *flags]) == expected
     capsys.readouterr()
 
 
 def test_global_flags_accepted_before_the_command(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    assert main([*_global_flags(tmp_path), "sync", "PROJ-1"]) == 1
+    assert main([*_global_flags(tmp_path), "unlink", "PROJ-1", "host/g/p#1"]) == 1
     capsys.readouterr()
 
 
@@ -184,7 +188,7 @@ def test_flag_before_and_after_command_does_not_lose_value(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # A global flag given before the command must survive the subparser's defaults.
-    assert main(["--json", "sync"]) == 1
+    assert main(["--json", "unlink", "PROJ-1", "host/g/p#1"]) == 1
     assert capsys.readouterr().out.startswith("{")
 
 
@@ -251,7 +255,7 @@ def test_no_command_is_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
 def test_not_implemented_envelope_matches_golden_and_schema(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(["--json", "sync"]) == 1
+    assert main(["--json", "unlink", "PROJ-1", "host/g/p#1"]) == 1
     out = capsys.readouterr().out
     validate_against("cli/error.json", json.loads(out))
     assert_golden("cli/not_implemented.json", out)
@@ -260,15 +264,15 @@ def test_not_implemented_envelope_matches_golden_and_schema(
 def test_not_implemented_without_json_names_the_command(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(["sync", "PROJ-1"]) == 1
+    assert main(["unlink", "PROJ-1", "host/g/p#1"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "not_implemented" in captured.err and "sync" in captured.err
+    assert "not_implemented" in captured.err and "unlink" in captured.err
 
 
 @pytest.mark.parametrize("hostile", ["\x00", "é☃", "A" * 100_000, "$(true)", "; true"])
 def test_hostile_arguments_never_crash(hostile: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["--json", "sync", hostile]) == 1
+    assert main(["--json", "unlink", "PROJ-1", hostile]) == 1
     assert _envelope(capsys.readouterr().out)["reason"] == "not_implemented"
 
 
@@ -276,7 +280,7 @@ def test_dash_dash_json_is_a_positional_after_the_separator(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # `--json` after `--` is the KEY, not the flag: text mode, no JSON on stdout.
-    assert main(["sync", "--", "--json"]) == 1
+    assert main(["unlink", "PROJ-1", "--", "--json"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "not_implemented" in captured.err
@@ -288,7 +292,7 @@ def test_process_exit_codes_with_empty_path() -> None:
     bad = run_cli("--json", "bogus")
     assert bad.returncode == 2
     assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
-    todo = run_cli("--json", "sync")
+    todo = run_cli("--json", "cron", "install")
     assert todo.returncode == 1
 
 
@@ -379,7 +383,7 @@ def test_decision_id_count_is_capped_at_the_schema_maximum(
     schema = json.loads((ROOT / "schemas" / "defs.json").read_text(encoding="utf-8"))
     cap = schema["$defs"]["decision_ids"]["maxItems"]
     ids = [x for i in range(cap + 1) for x in ("--decision-id", f"d{i}")]
-    assert main(["--json", *ids[:-2], "sync"]) == 1  # exactly the cap
+    assert main(["--json", *ids[:-2], "unlink", "PROJ-1", "host/g/p#1"]) == 1  # exactly the cap
     capsys.readouterr()
     assert main(["--json", *ids, "sync"]) == 2
     assert _envelope(capsys.readouterr().out)["code"] == "invalid_argument"
@@ -408,7 +412,7 @@ def test_more_usage_errors(argv: list[str], capsys: pytest.CaptureFixture[str]) 
 
 
 def test_quiet_after_the_command_is_accepted(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["sync", "--quiet"]) == 1
+    assert main(["unlink", "PROJ-1", "host/g/p#1", "--quiet"]) == 1
     capsys.readouterr()
 
 
@@ -434,7 +438,7 @@ def test_internal_command_still_parses() -> None:
 def test_unwritable_stdout_keeps_the_intended_exit_code(tmp_path: Path) -> None:
     if not os.path.exists("/dev/full"):
         pytest.skip("needs /dev/full")
-    cases = [(["--json", "sync"], 1), (["--json", "bogus"], 2), (["--version"], None)]
+    cases = [(["--json", "cron", "install"], 1), (["--json", "bogus"], 2), (["--version"], None)]
     for argv, expected in cases:
         with open("/dev/full", "w", encoding="utf-8") as full:
             done = subprocess.run(
@@ -475,7 +479,7 @@ def test_unwritable_stderr_keeps_the_intended_exit_code(tmp_path: Path) -> None:
         pytest.skip("needs /dev/full")
     with open("/dev/full", "w", encoding="utf-8") as full:
         done = subprocess.run(
-            [sys.executable, "-m", "ticket_work", "sync"],
+            [sys.executable, "-m", "ticket_work", "cron", "install"],
             stdout=subprocess.PIPE,
             stderr=full,
             text=True,

@@ -803,14 +803,19 @@ def _matches(item: _Item, entry: Entry) -> bool:
     return item.site == entry.site and bool(item.keys() & entry.keys())
 
 
-def run_step(store: Store, leases: Leases, claims: Claims) -> StepReport:
+def run_step(
+    store: Store, leases: Leases, claims: Claims, *, only: str | None = None
+) -> StepReport:
     """Sync step Claims (docs/interface.md, Sync order, step 4): renew or re-take the claims of
     items with ``cleanup.claim: held`` in an Active phase or in ``merged``, release the claims of
     ``stopped`` or ``failed`` items older than ``claim.orphan_after``, and sweep the claims of
     this store that no item holds. One item at a time, under its ticket lease.
 
     The listing is the only source of "this claim lapsed": when ``claims --holder`` fails or is
-    incomplete the whole step does nothing (a failed read is never a lapsed claim)."""
+    incomplete the whole step does nothing (a failed read is never a lapsed claim).
+
+    ``only`` (``sync KEY``) restricts the step to that work id: the orphan sweep, which looks at
+    claims that no item holds, is not run."""
     report = StepReport()
     try:
         listing = claims.holder_claims()
@@ -820,12 +825,15 @@ def run_step(store: Store, leases: Leases, claims: Claims) -> StepReport:
     if not listing.complete:
         _error(report, None, "claims_incomplete", "ticket-queue's claim listing is incomplete")
         return report
-    rows = store.conn.execute(
-        f"SELECT {_ITEM_COLUMNS} FROM work_items WHERE cleanup_claim = 'held'"
-    ).fetchall()
-    for row in rows:
+    sql = f"SELECT {_ITEM_COLUMNS} FROM work_items WHERE cleanup_claim = 'held'"
+    args: tuple[str, ...] = ()
+    if only is not None:
+        sql += " AND id = ?"
+        args = (only,)
+    for row in store.conn.execute(sql + " ORDER BY id", args).fetchall():
         _item_step(store, leases, claims, listing, _item_of(row).id, report)
-    _sweep(store, leases, claims, listing, report)
+    if only is None:
+        _sweep(store, leases, claims, listing, report)
     return report
 
 

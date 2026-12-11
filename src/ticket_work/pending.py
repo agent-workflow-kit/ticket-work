@@ -281,17 +281,19 @@ def expire_record(env: PendingEnv, lease: Lease, pending_id: str) -> str:
     return "expired"
 
 
-def expire_due(env: PendingEnv, leases: Leases) -> ExpireReport:
+def expire_due(env: PendingEnv, leases: Leases, *, only: str | None = None) -> ExpireReport:
     """The expiry sweep (Sync order, Expiry): every open record past its expiry, one item at a
     time under its ticket lease, taken without waiting (a held lease skips the item; the next
-    ``sync`` tries again). One failing record does not stop the others."""
+    ``sync`` tries again). One failing record does not stop the others. ``only`` (``sync KEY``)
+    restricts the sweep to the records of that work id."""
     report = ExpireReport()
     now_ts = workstore.now_ts()
-    due = env.store.conn.execute(
-        "SELECT id, work_id FROM pending WHERE status = 'open' "
-        "AND COALESCE(expires, created) < ? ORDER BY work_id, created, id",
-        (now_ts,),
-    ).fetchall()
+    sql = "SELECT id, work_id FROM pending WHERE status = 'open' AND COALESCE(expires, created) < ?"
+    args: tuple[str, ...] = (now_ts,)
+    if only is not None:
+        sql += " AND work_id = ?"
+        args = (now_ts, only)
+    due = env.store.conn.execute(sql + " ORDER BY work_id, created, id", args).fetchall()
     for pending_id, work_id in due:
         try:
             lease = leases.acquire("ticket", work_id, timeout=0.0)
