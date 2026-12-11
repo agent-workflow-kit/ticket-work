@@ -73,7 +73,7 @@ def dump(env: StartEnv) -> dict[str, list[dict[str, Any]]]:
 
 
 def write_calls(env: StartEnv) -> list[Any]:
-    reads = {"show", "get", "list", "claims", "whoami", "version"}
+    reads = {"show", "get", "list", "claims", "whoami", "version", "prs", "snapshot"}
     return [c for c in env.fakes.calls() if c.command and c.command[0] not in reads]
 
 

@@ -2,10 +2,10 @@
 run, per-item failure isolation and the attention set.
 
 What this module owns (#33): the lease and its rerun, Expiry, Repair, Claims, Agents, Jobs, the
-attention set (step 12) and the outbox delivery, the report and the exit code. The steps that
-other issues own are called in their place in the order through methods that do nothing yet, each
-marked ``TODO(#N)``: Discovery and Read (#34, #35), Stale flags (#38), Rules (#36, with the
-multi-plan dialog) and Cleanup (#37).
+attention set (step 12) and the outbox delivery, the report and the exit code, and (#34) the
+Discovery and Read steps (``discovery.py``). The steps that other issues own are called in their
+place in the order through methods that do nothing yet, each marked ``TODO(#N)``: linking by tier
+in Read (#35), Stale flags (#38), Rules (#36, with the multi-plan dialog) and Cleanup (#37).
 
 Rules the code keeps:
 
@@ -36,6 +36,7 @@ from . import (
     attention,
     attention_store,
     bundle,
+    discovery,
     durations,
     outbox,
     pending,
@@ -110,6 +111,7 @@ STEP_NAMES: Final = (
 JOB_PHASES: Final = ("starting", "working", "in_review")
 RUNNING_JOB: Final = frozenset({"queued", "starting", "running"})
 TERMINAL_JOB: Final = frozenset({"failed", "canceled"})
+LINK_COLUMNS: Final = frozenset({"state", "url", "repo_display", "repo_id", "facts"})
 MAX_ITEM_ERRORS: Final = 64
 MAX_ERROR_TEXT: Final = 4096
 MESSAGE_LIMIT: Final = 512
@@ -145,6 +147,8 @@ class _ItemRun:
     artifact_code: str = "artifact_invalid"
     job_known: bool = False  # the job was read in this pass
     job_held: str | None = None  # the hold reason of a held job
+    # pr_id -> the facts stored before this pass's read (None: none stored); todo(#36): the events
+    prev_facts: dict[str, dict[str, Any] | None] = field(default_factory=lambda: {})
 
 
 @dataclass
@@ -153,6 +157,7 @@ class _Pass:
     items: dict[str, _ItemRun] = field(default_factory=lambda: {})
     errors: list[dict[str, Any]] = field(default_factory=lambda: [])
     released: int = 0
+    listing: discovery.DiscoveryState | None = None  # what Discovery read (step 7)
 
     def item(self, work_id: str) -> _ItemRun:
         return self.items.setdefault(work_id, _ItemRun())
@@ -813,13 +818,129 @@ class Sync:
 
     # --- the steps other issues own --------------------------------------------------------------
 
+    def _report(self, ps: _Pass, step: str) -> discovery.Report:
+        """The failure callback of ``discovery`` for ``step``: ``mark`` is the ``sync_failed``
+        detail code, the lower code is a closed one."""
+
+        def report(
+            work_id: str | None,
+            code: str,
+            message: str,
+            *,
+            mark: str | None = None,
+            tool: str | None = None,
+            lower_error: Mapping[str, Any] | None = None,
+        ) -> None:
+            ps.error(
+                work_id,
+                step,
+                code,
+                message,
+                mark=_token(mark, "lower_failed") if mark is not None else None,
+                tool=tool,
+                lower_error=lower_error,
+            )
+
+        return report
+
     def _discovery(self, ps: _Pass) -> None:
-        """Step 7. TODO(#34): ``forgectl prs`` per repository with the cursors (only a full
-        ``sync`` stores them)."""
+        """Step 7: ``forgectl prs`` per repository. Only a full ``sync`` stores the cursors."""
+        rows = discovery.covered_rows(self._rows(ps))
+        if not rows:
+            return
+        with self._isolated(ps, "discovery", None):
+            ps.listing = discovery.discover(
+                config=self.svc.config.data,
+                conn=self.conn,
+                forge=discovery.Forge(self.svc.gateway),
+                rows=rows,
+                report=self._report(ps, "discovery"),
+                store_cursors=None if ps.only is not None else self._store_cursors,
+            )
+
+    def _store_cursors(self, cursors: dict[str, str]) -> None:
+        assert self._sync_lease is not None
+        with self.store.transaction(self._sync_lease) as conn:
+            for repo, stamp in cursors.items():
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (discovery.CURSOR_META + repo, stamp),
+                )
 
     def _read(self, ps: _Pass) -> None:
-        """Step 8. TODO(#34): ``forgectl show`` of the linked pull requests and the artifact
-        claims; TODO(#35): linking by tier and the facts of ``links``."""
+        """Step 8: ``forgectl show`` of the linked pull requests and the host check of the
+        artifact claims. TODO(#35): ``show`` of the claims on mapped hosts and linking by tier."""
+        state = ps.listing or discovery.DiscoveryState()
+        forge = discovery.Forge(self.svc.gateway)
+        for row in discovery.covered_rows(self._rows(ps)):
+            work_id = str(row["id"])
+            with self._isolated(ps, "read", work_id):
+                self._read_item(ps, work_id, state, forge)
+
+    def _read_item(
+        self, ps: _Pass, work_id: str, state: discovery.DiscoveryState, forge: discovery.Forge
+    ) -> None:
+        with self._item_lease(ps, work_id) as lease:
+            if lease is None:
+                return
+            item = self._load(work_id)
+            if item is None or not discovery.covered_rows([item]):
+                return
+            self._read_claims(ps, item, lease)
+            reader = discovery.Reader(
+                config=self.svc.config.data,
+                conn=self.conn,
+                forge=forge,
+                state=state,
+                report=self._report(ps, "read"),
+            )
+
+            def write(pr_id: str, changes: Mapping[str, Any], link: sqlite3.Row) -> None:
+                changed = {k: v for k, v in changes.items() if link[k] != v}
+                if not changed:
+                    return
+                assert set(changed) <= LINK_COLUMNS
+                with self.store.transaction(lease) as conn:
+                    conn.execute(
+                        "UPDATE links SET "
+                        + ", ".join(f"{name} = ?" for name in changed)
+                        + " WHERE work_id = ? AND pr_id = ?",
+                        [*changed.values(), work_id, pr_id],
+                    )
+
+            for link in reader.links(work_id):
+                if not reader.due(link):
+                    continue
+                ps.item(work_id).touched = True
+                reader.read_link(
+                    work_id, link, lambda pr_id, changes, link=link: write(pr_id, changes, link)
+                )
+            if reader.prev_facts:
+                ps.item(work_id).prev_facts.update(reader.prev_facts)
+
+    def _read_claims(self, ps: _Pass, item: sqlite3.Row, lease: Lease) -> None:
+        """The host check of the artifact claims (no forgectl call)."""
+        work_id = str(item["id"])
+        try:
+            artifact = json.loads(item["last_artifact"]) if item["last_artifact"] else None
+            rejected = json.loads(item["rejected_claims"] or "[]")
+        except ValueError as exc:
+            raise StateError("state_corrupt", "a stored artifact claim is not valid") from exc
+        if not isinstance(artifact, dict) or not isinstance(rejected, list):
+            return
+        outcome = discovery.reject_unmapped_claims(
+            artifact,  # pyright: ignore[reportUnknownArgumentType]
+            rejected,  # pyright: ignore[reportUnknownArgumentType]
+            discovery.claim_hosts(self.svc.config.data, item["board"]),
+        )
+        if outcome is None:
+            return
+        ps.item(work_id).touched = True
+        with self.store.transaction(lease) as conn:
+            workstore.update_item(
+                conn, work_id, last_artifact=outcome[0], rejected_claims=outcome[1]
+            )
 
     def _stale(self, ps: _Pass) -> None:
         """Step 9. TODO(#38): ``pr_idle``, ``superseded``, ``pr_closed_unmerged`` and

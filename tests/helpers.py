@@ -43,6 +43,13 @@ def validate_against(schema_name: str, instance: Any) -> None:
     validator.validate(instance)
 
 
+def validate_def(name: str, instance: Any) -> None:
+    """Validate ``instance`` against ``$defs/<name>`` of ``schemas/defs.json``."""
+    defs = json.loads((SCHEMAS_DIR / "defs.json").read_text(encoding="utf-8"))
+    schema = {"$ref": f"{defs['$id']}#/$defs/{name}"}
+    Draft202012Validator(schema, registry=_registry()).validate(instance)
+
+
 def assert_golden(name: str, actual: str) -> None:
     """Compare ``actual`` with ``tests/golden/<name>``.
 
