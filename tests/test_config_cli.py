@@ -184,7 +184,7 @@ def test_yes_with_an_explicit_auto_actor_is_human_only_for_any_command(
 def test_yes_with_a_human_actor_passes_without_a_terminal(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "--yes", "stop", "K-1")
+    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "--yes", "sync", "K-1")
     assert code == 1 and reason(envelope) == "not_implemented"
 
 

@@ -379,7 +379,7 @@ def _events(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
         {
             "event": row["event"],
             "event_key": row["event_key"],
-            "outcome": row["outcome"] or "pending",
+            "outcome": row["outcome"],
             "reason": row["reason"],
             "ts": row["ts"],
             "rule": row["rule"],
@@ -387,7 +387,10 @@ def _events(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
         }
         for row in _rows(
             conn,
-            "SELECT * FROM events WHERE work_id = ? ORDER BY ts DESC, rowid DESC LIMIT ?",
+            # a reserved row (no outcome yet: a stop between its phase change and its rule) is
+            # not an outcome and not a pending record: it is not shown
+            "SELECT * FROM events WHERE work_id = ? AND outcome IS NOT NULL "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
             work_id,
             SHOW_EVENTS,
         )

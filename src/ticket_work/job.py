@@ -465,8 +465,9 @@ class JobCommand:
         was held; it is not compared, because whether ``jobsctl retry`` advances the attempt is
         not verifiable offline (the job id is what binds the record to the retried job).
 
-        todo(#32): ``stop`` and ``restart`` must close or consume every confirmed launch record of
-        the item, so that a confirmed record that was never consumed cannot approve a later run."""
+        ``stop`` and a restart consume every confirmed launch record of the item
+        (``workstore.consume_confirmed_launches``), so that a confirmed record that was never used
+        cannot approve a later run."""
         if self.job_id is None:
             return False
         lease = self._lease()

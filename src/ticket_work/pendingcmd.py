@@ -10,9 +10,10 @@ hands over to ``Start.apply`` (steps 9 to 12), which marks the record ``confirme
 transaction. The starter's ``unattended`` flag and actor come from the record
 (``start.PendingOrigin``), the writes carry the confirmer's actor.
 
-What is not here: ``transition`` and ``comment`` records are created by ``sync`` (#32), so their
-``confirm`` (a status-map rule write) is TODO(#32); a ``launch`` record is the job's (#30).
-``reject`` of a ``transition`` or ``comment`` record only closes it.
+``confirm`` of a ``transition`` or ``comment`` record (the ``stopped`` rule of ``stop``, and later
+the rules of ``sync``) re-evaluates the rule write through ``rulewrite``; a ``launch`` record is the
+job's (#30). ``reject`` of a ``transition`` or ``comment`` record only closes it (and marks its
+event ``declined``).
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from .claims import ClaimError, store_claim
 from .job import parse_snapshot
 from .pending import PendingEnv, drop_record, end_start, expire_record, is_past
 from .readside import pending_record
+from .rulewrite import RuleWriter
 from .sanitize import sanitize_text
 from .scope import ACTIVE
 from .start import (
@@ -257,11 +259,13 @@ class Confirm(_Command):
             return self._confirm_start(row, item)
         if action in ("transition", "comment"):
             phase = None if item is None else str(item["phase"])
-            if phase not in ACTIVE and not (row["event"] == "stopped" and phase == "stopped"):
+            # a record of the event ``stopped`` is the stop's: it applies to a stopped item only
+            # (a restart rejects it; this guards one that was missed)
+            wanted = "stopped" if row["event"] == "stopped" else None
+            if (wanted is not None and phase != wanted) or (wanted is None and phase not in ACTIVE):
                 raise _refusal("not_pending", "the item is not active", {"phase": phase})
-            # todo(#32): after a dialog yes this record must run self._renew_claim first
-            # TODO(#32): re-evaluate the status-map rule and apply the write (steps 1, 3 to 6)
-            raise _not_implemented("confirming a transition or comment record", 32)
+            assert item is not None
+            return self._confirm_rule(row, item)
         if item is None or item["phase"] not in launchpending.LAUNCH_PHASES:
             raise _refusal(
                 "not_pending",
@@ -342,6 +346,87 @@ class Confirm(_Command):
         job = launchpending.retry_held_job(env_of(svc), self.lease, row, item)
         lines = [f"confirmed {row['id']} for {work_id}"]
         return self._output(row, None, [], job, 0, lines)
+
+    # --- a transition or comment record ---------------------------------------------------------
+
+    def _confirm_rule(self, row: sqlite3.Row, item: sqlite3.Row) -> StartOutput:
+        """Steps 1 and 3 to 6 for a status-map rule write (``rulewrite``): re-plan, compare, ask,
+        renew the claim after a dialog yes (a held claim only: an item that was stopped holds
+        none), apply. A rule that is gone or turned off, a ``from`` that no longer matches and a
+        lost claim reject the record (``details.rejected_by: confirm_recheck``) and apply nothing;
+        a lost claim is not released."""
+        svc = self.svc
+        work_id = str(row["work_id"])
+        if self.args.dry_run:
+            lines = [sanitize_text(f"would confirm {row['id']} for {work_id}")]
+            return self._output(row, None, [], None, 0, lines, keep_open=True)
+        if svc.claims is not None:
+            svc.claims.decision_ids = list(svc.decision_ids)
+        writer = RuleWriter(svc, self.lease, item)
+        rule = writer.rule_of(str(row["event"]))
+        if rule is None or rule.confirm == "never":
+            self._reject_recheck(row, "no_rule")
+            raise _refusal(
+                "precondition_failed", "the rule of the event is gone", {"why": "no_rule"}
+            )
+        escalated = row["escalated_by"]
+        skips = frozenset({escalated} if escalated in PRE_HOOKS else ())
+
+        def renew() -> None:
+            if item["cleanup_claim"] != "held":
+                return
+            stub = Start(svc, StartRequest(key=str(item["key"]), config_path=self.args.config_path))
+            cand = Candidate(
+                site=str(item["site"]),
+                key=str(item["key"]),
+                work_id=work_id,
+                claim=None,
+                renewed=None,
+                item=item,
+                restart=False,
+            )
+            try:
+                self._renew_claim(stub, cand)
+            except Failure as exc:
+                if exc.reason == "claim_lost":  # the claim is not ours: nothing is released
+                    self._reject_recheck(row, "claim_lost")
+                raise
+
+        try:
+            result = writer.confirm(
+                row, rule, yes=self.args.yes, before_apply=renew, escalated_skips=skips
+            )
+        except Failure as exc:
+            current = workstore.load_pending(self.conn, str(row["id"]))
+            if (
+                current is not None
+                and current["status"] == "open"
+                and exc.exit_code == 20
+                and exc.reason in PERMANENT_REASONS
+            ):  # a permanent refusal of the live re-check ends the record
+                self._reject_recheck(current, str(exc.reason))
+            raise
+        if result.failure is not None:
+            raise result.failure
+        if result.outcome == "skipped":  # the record was rejected by the write set
+            raise _refusal(
+                "precondition_failed",
+                "the rule no longer applies to the ticket",
+                {"why": str(result.reason)},
+            )
+        lines = [f"confirmed {row['id']} for {work_id}"]
+        if result.outcome == "pending":
+            return self._output(row, result.new_pending_id, [], None, 13, ["a new record awaits"])
+        return self._output(row, None, result.applied, None, 0, lines)
+
+    def _reject_recheck(self, row: sqlite3.Row, reason: str) -> None:
+        drop_record(
+            env_of(self.svc),
+            self.lease,
+            row,
+            status="rejected",
+            extra={"rejected_by": "confirm_recheck", "reason": reason},
+        )
 
     # --- a pending start ------------------------------------------------------------------------
 

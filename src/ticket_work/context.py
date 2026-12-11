@@ -106,8 +106,8 @@ def _check_human_only(args: argparse.Namespace, context: Context) -> None:
             f"{command} needs a human actor at a terminal, or --yes with a human actor",
             "human_only",
         )
-    # TODO(#32): `stop` of a merged or failed item (a dismissal) needs a human actor; the phase
-    # is known only from the store.
+    # `stop` of a merged or failed item (a dismissal) needs a human actor too; the phase is known
+    # only from the store, so `stop.Stop` checks it (exit 2 `human_only`).
 
 
 def _check_boards(args: argparse.Namespace, context: Context) -> None:

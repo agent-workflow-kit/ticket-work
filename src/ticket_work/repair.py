@@ -51,8 +51,9 @@ from .audit import Attempt
 from .claims import ClaimError, Outcome, decide, parse_ts, store_claim
 from .exits import CallContext, Subject, map_lower
 from .gateway import LowerFailure
-from .launchpending import LAUNCH_PHASES
+from .launchpending import LAUNCH_PHASES, reject_lost_claim
 from .leases import Lease
+from .pending import PendingEnv
 from .restore import JOB_ID_RE
 from .sanitize import sanitize_text
 from .start import Failure, Services
@@ -63,6 +64,10 @@ from .statedir import StateError
 DEFERRAL_LIMIT: Final = 3
 DEFERRAL_META: Final = "repair_deferrals:"
 DEFERRED_DETAIL: Final = {"step": "repair", "code": "restore_deferred"}
+# the lower reasons of a refused renewal that prove the claim is somebody else's or over (the
+# ticket is claimed by another holder, done, gone, skipped or hidden); any other refusal (a lapsed
+# claim: ``not_held``) leaves the decision to ``sync``, which can take the claim again
+NOT_OURS_REASONS: Final = frozenset({"claimed", "done", "gone", "skipped", "hidden"})
 LIVE_PHASES: Final = frozenset({"applying", "starting"})  # where a count or a mark can be due
 
 
@@ -87,6 +92,7 @@ class RepairReport:
     left: list[str] = field(default_factory=lambda: [])
     claim_lost: list[str] = field(default_factory=lambda: [])  # a held job not retried: its claim
     ticket_diverged: list[str] = field(default_factory=lambda: [])  # ... or its ticket diverged
+    canceled: list[str] = field(default_factory=lambda: [])  # ... and provably not ours: canceled
     busy: list[str] = field(default_factory=lambda: [])
     errors: list[dict[str, str]] = field(default_factory=lambda: [])
 
@@ -417,22 +423,30 @@ class Repair:
             or "owner=ticket-work" not in labels  # pyright: ignore[reportUnknownVariableType]
         ):
             return  # not held at that attempt: the retry landed, or the job moved on
-        if self._claim_blocks(item, lease):
+        blocked = self._claim_blocks(item, lease)
+        if blocked is not None:
+            if blocked != "unproven":
+                self._cancel_not_ours(item, lease, str(row[0]))
             return
         self._retry(item, lease, str(row[0]), job_id, recorded)
 
-    def _claim_blocks(self, item: sqlite3.Row, lease: Lease) -> bool:
+    def _claim_blocks(self, item: sqlite3.Row, lease: Lease) -> str | None:
         """The claim must be ours and renewable, and the ticket must not have diverged, before a
         held job is retried (``confirm`` checks both before its own retry). A refusal of the
         renewal is ``claim_lost`` and Repair never takes a new claim; a diverged ticket, a lost
-        claim and an unanswered renewal retry nothing and leave the record ``confirmed``."""
+        claim and an unanswered renewal retry nothing and leave the record ``confirmed``.
+
+        ``None``: retry. Otherwise the job is not retried: ``unproven`` when nothing proves the
+        claim is not ours (an unanswered renewal, a lapsed claim: ``sync`` decides), else the proof
+        (``ticket_diverged`` or the lower reason of the refusal), after which the caller cancels
+        the held job (``_cancel_not_ours``)."""
         work_id = str(item["id"])
         if any(
             e.get("reason") == "ticket_diverged"
             for e in attention_store.read(self.store.conn, work_id)
         ):
             self.report.ticket_diverged.append(work_id)
-            return True
+            return "ticket_diverged"
         assert self.svc.claims is not None
         try:
             result = self.svc.claims.claim(
@@ -440,16 +454,40 @@ class Repair:
             )
         except ClaimError as exc:
             self.report.error(work_id, "claim_failed", str(exc))
-            return True
+            return "unproven"
         if result.status == "refused":
             self.report.claim_lost.append(work_id)
-            return True
+            return result.reason if result.reason in NOT_OURS_REASONS else "unproven"
         if not result.held or result.claim is None:
             self.report.error(work_id, "claim_unresolved", "the claim could not be confirmed")
-            return True
+            return "unproven"
         with self.store.transaction(lease) as conn:
             store_claim(conn, work_id, result.claim)
-        return False
+        return None
+
+    def _cancel_not_ours(self, item: sqlite3.Row, lease: Lease, pending_id: str) -> None:
+        """The claim is provably not ours: a held job that waits for a confirmation must not run
+        against a ticket somebody else holds or changed. Cancel it and reject the record
+        (``details.rejected_by: confirm_recheck``); nothing is released (the claim is not ours). A
+        failed cancel leaves both for the next run."""
+        row = workstore.load_pending(self.store.conn, pending_id)
+        if row is None or row["status"] != "confirmed":
+            return
+        env = PendingEnv(
+            self.store,
+            self.svc.claims,
+            self.svc.state_dir,
+            self.svc.actor,
+            tuple(self.svc.decision_ids),
+            gateway=self.svc.gateway,
+            restorer=self.svc.restorer,
+        )
+        try:
+            reject_lost_claim(env, lease, row, item)
+        except Failure as exc:
+            self.report.error(str(item["id"]), _code(exc), "the held job could not be canceled")
+            return
+        self.report.canceled.append(str(item["id"]))
 
     def _retry(
         self, item: sqlite3.Row, lease: Lease, pending_id: str, job_id: str, attempt_no: int

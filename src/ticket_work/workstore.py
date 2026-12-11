@@ -326,3 +326,95 @@ def record_event(
         (work_id, event, event_key, outcome, reason, rule, pending_id, now or now_ts()),
     )
     return cursor.rowcount == 1
+
+
+def load_event(
+    conn: sqlite3.Connection, work_id: str, event: str, event_key: str
+) -> sqlite3.Row | None:
+    cursor = conn.execute(
+        "SELECT * FROM events WHERE work_id = ? AND event = ? AND event_key = ?",
+        (work_id, event, event_key),
+    )
+    cursor.row_factory = sqlite3.Row
+    return cursor.fetchone()
+
+
+def set_event(
+    conn: sqlite3.Connection,
+    work_id: str,
+    event: str,
+    event_key: str,
+    *,
+    outcome: str,
+    reason: str | None = None,
+    rule: str | None = None,
+    rule_hash: str | None = None,
+    seen_status: str | None = None,
+    pending_id: str | None = None,
+    now: str | None = None,
+) -> None:
+    """Record the outcome of an event, or replace the outcome of an earlier evaluation of it (a
+    retry-on-change outcome, or an open ``pending`` that was confirmed or rejected)."""
+    _require_transaction(conn)
+    conn.execute(
+        "INSERT INTO events(work_id, event, event_key, outcome, reason, rule, rule_hash, "
+        "seen_status, pending_id, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(work_id, event, event_key) DO UPDATE SET outcome = excluded.outcome, "
+        "reason = excluded.reason, rule = excluded.rule, rule_hash = excluded.rule_hash, "
+        "seen_status = excluded.seen_status, pending_id = excluded.pending_id, ts = excluded.ts",
+        (
+            work_id,
+            event,
+            event_key,
+            outcome,
+            reason,
+            rule,
+            rule_hash,
+            seen_status,
+            pending_id,
+            now or now_ts(),
+        ),
+    )
+
+
+def consume_confirmed_launches(conn: sqlite3.Connection, work_id: str, closed_by: str) -> list[str]:
+    """Consume every ``confirmed`` ``launch`` record of the item that is not consumed yet (the
+    caller holds the ticket lease and a transaction): ``stop`` and a restart end the run those
+    records approved, so none may approve a later one (the skip of ``pre-launch`` is bound to the
+    job id only, and the stored attempt is not compared). Returns the ids."""
+    consumed: list[str] = []
+    rows = conn.execute(
+        "SELECT id FROM pending WHERE work_id = ? AND action = 'launch' AND status = 'confirmed' "
+        "AND COALESCE(json_extract(details, '$.consumed'), 0) = 0 ORDER BY created, id",
+        (work_id,),
+    ).fetchall()
+    for (pending_id,) in rows:
+        update_pending(
+            conn,
+            pending_id,
+            details={
+                **pending_details(conn, pending_id),
+                "consumed": True,
+                "closed_by": closed_by,
+            },
+        )
+        consumed.append(pending_id)
+    return consumed
+
+
+def reserve_event(conn: sqlite3.Connection, work_id: str, event: str, event_key: str) -> None:
+    """Reserve an event whose evaluation follows in the same command (a row with no outcome), in
+    the transaction of the state change that makes it due: a crash in between leaves a reserved
+    row, which the command finds when it is run again. An event that has a row keeps it."""
+    _require_transaction(conn)
+    conn.execute(
+        "INSERT OR IGNORE INTO events(work_id, event, event_key, outcome, ts) "
+        "VALUES (?, ?, ?, NULL, ?)",
+        (work_id, event, event_key, now_ts()),
+    )
+
+
+def reserved_event(conn: sqlite3.Connection, work_id: str, event: str, event_key: str) -> bool:
+    """Whether the event has a reserved row that no evaluation has ended yet."""
+    row = load_event(conn, work_id, event, event_key)
+    return row is not None and row["outcome"] is None

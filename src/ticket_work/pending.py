@@ -195,6 +195,7 @@ def drop_record(
             workstore.update_pending(
                 txn, pending_id, status=status, resolved=workstore.now_ts(), details=details
             )
+            _release_event(txn, row, status)
     except BaseException:
         try:
             attempt.finish("failed", changed=False)
@@ -205,6 +206,57 @@ def drop_record(
         attempt.finish("ok", changed=True)
     except StateError:
         pass
+
+
+def reject_stopped_records(conn: sqlite3.Connection, work_id: str) -> list[str]:
+    """A restart ends the stop its open ``stopped`` event records belonged to: each is rejected
+    (``details.reason: restarted``) and its event marked ``declined``, in the caller's
+    transaction. Returns the ids."""
+    ended: list[str] = []
+    stamp = workstore.now_ts()
+    for pending_id in workstore.open_pending_ids(conn, work_id):
+        row = workstore.load_pending(conn, pending_id)
+        if (
+            row is None
+            or row["event"] != "stopped"
+            or row["action"]
+            not in (
+                "transition",
+                "comment",
+            )
+        ):
+            continue
+        workstore.update_pending(
+            conn,
+            pending_id,
+            status="rejected",
+            resolved=stamp,
+            details={**workstore.pending_details(conn, pending_id), "reason": "restarted"},
+        )
+        _release_event(conn, row, "rejected")
+        ended.append(pending_id)
+    return ended
+
+
+def _release_event(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> None:
+    """The event of an ended ``transition`` or ``comment`` record (Events): a rejected record marks
+    its event ``declined``; an expired one drops the event row so the next evaluation creates the
+    record again (an event that is still ``pending`` for this very record only)."""
+    work_id, event, pending_id = str(row["work_id"]), row["event"], str(row["id"])
+    if event is None:
+        return
+    if status == "rejected":
+        conn.execute(
+            "UPDATE events SET outcome = 'declined', reason = NULL WHERE work_id = ? AND "
+            "event = ? AND pending_id = ? AND outcome = 'pending'",
+            (work_id, event, pending_id),
+        )
+    elif status == "expired":
+        conn.execute(
+            "DELETE FROM events WHERE work_id = ? AND event = ? AND pending_id = ? "
+            "AND outcome = 'pending'",
+            (work_id, event, pending_id),
+        )
 
 
 def expire_record(env: PendingEnv, lease: Lease, pending_id: str) -> str:
