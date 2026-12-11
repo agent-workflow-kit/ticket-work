@@ -319,7 +319,8 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
     },
 }
 
-LABEL_PAIR = re.compile(r"[^=\s]+=.*", re.DOTALL)
+# the pinned grammar of agent-spawn (tests/sibling_schemas/agent-spawn/defs.json, ``label``)
+LABEL_PAIR = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}")
 # The error code of a usage failure (exit 2) in each tool's envelope.
 USAGE_CODE = {
     "ticketctl": "usage",

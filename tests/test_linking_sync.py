@@ -306,8 +306,8 @@ def test_an_old_pull_request_with_the_branch_name_is_a_candidate_never_a_link(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     work(env)
-    old = listed(1, created_at=EARLIER, state="merged")
-    prime(env, old, shows={1: shown(1, created_at=EARLIER, state="merged")})
+    old = listed(1, created_at=EARLIER)
+    prime(env, old, shows={1: shown(1, created_at=EARLIER)})
     sync(env, capsys)
     assert links(env)["PR_1"]["state"] == "candidate"
     assert attention(env)["candidate_link"] == {"pr_ids": ["PR_1"]}
@@ -619,7 +619,8 @@ def test_a_failing_claim_does_not_block_the_next_claim_and_stays_unverified(
     code, _, _ = run_sync(env, capsys)
     assert code == 12 and links(env)["PR_5"]["state"] == "linked"
     stored = json.loads(env.row()["last_artifact"])["prs"]  # type: ignore[index]
-    assert [p["verdict"] for p in stored] == ["unverified", "linked"]
+    # the entry whose call failed went to the end, so it cannot starve the claims behind it
+    assert [p["verdict"] for p in stored] == ["linked", "unverified"]
 
 
 def test_a_claim_and_the_branch_tier_for_one_pull_request_make_one_link(

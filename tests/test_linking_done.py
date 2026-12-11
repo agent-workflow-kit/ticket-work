@@ -38,7 +38,8 @@ def test_no_pull_request_after_done_sets_agent_failed_until_one_is_linked(
     env.store.conn.commit()
     run_sync(env, capsys)
     assert attention(env)["agent_failed"] == {"code": "no_pr"}
-    env.store.conn.execute("UPDATE links SET state = 'linked' WHERE pr_id = 'p1'")
+    env.store.conn.execute("DELETE FROM links WHERE pr_id = 'p1'")  # sync dropped the stale one
+    add_link(env.store, WORK_ID, "p1", state="linked")
     env.store.conn.commit()
     run_sync(env, capsys)
     assert "agent_failed" not in attention(env)

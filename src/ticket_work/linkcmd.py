@@ -175,11 +175,13 @@ class Link(_Base):
         if self.req.dry_run:
             return self._output(item, shown.pr_id, changed=True, promoted=promoted, shown=shown)
         try:
-            linker.link(item, shown, tier="manual")
+            written = linker.link(item, shown, tier="manual")
         except StateError as exc:
             raise Failure.own(
                 1, "internal", "the audit log cannot be written", reason=exc.reason or "state_io"
             ) from exc
+        if written == "linked_elsewhere":  # another work item linked it since the check above
+            raise _refused("linked_elsewhere", "the pull request is linked to another work item")
         with self.store.transaction(self.lease) as conn:
             linking.reconcile_candidates(
                 conn, self.work_id, actor=self.svc.actor, state_dir=self.svc.state_dir
@@ -280,12 +282,16 @@ class Unlink(_Base):
             action="unlink",
             inputs={"work_id": self.work_id, "pr_id": pr_id},
         )
+        # a link of an item with an agent may carry the label (a crash or a failed call can leave
+        # it): ``label_synced`` stays set as the marker until the removal succeeded
+        label_pending = state in ("linked", "missing") and linking.agent_id_of(item) is not None
         try:
             with self.store.transaction(self.lease) as conn:
                 conn.execute(
-                    "UPDATE links SET state = 'ignored', counts = 0 "
+                    "UPDATE links SET state = 'ignored', counts = 0, "
+                    "label_synced = CASE WHEN ? THEN 1 ELSE label_synced END "
                     "WHERE work_id = ? AND pr_id = ?",
-                    (self.work_id, pr_id),
+                    (int(label_pending), self.work_id, pr_id),
                 )
                 linking.recompute_counts(conn, self.work_id)
                 if state in ("linked", "missing"):
@@ -305,8 +311,8 @@ class Unlink(_Base):
             linking._finish(attempt, "failed", False)  # pyright: ignore[reportPrivateUsage]
             raise
         removed = True
-        if row["label_synced"] and row["url"]:
-            removed = self._linker().remove_label(item, str(row["url"]), attempt)
+        if label_pending and row["url"]:
+            removed = self._linker().remove_label(item, str(row["url"]), attempt, pr_id=pr_id)
         linking._finish(  # pyright: ignore[reportPrivateUsage]
             attempt, "ok" if removed else "partial", True, None if removed else "label_failed"
         )

@@ -54,12 +54,14 @@ MAX_CLAIMS: Final = 20  # at most this many artifact claims are judged per run a
 MAX_PASSES: Final = 8  # the chain of stacked pull requests is resolved in at most this many passes
 REF_URL_RE: Final = re.compile(
     r"https?://([^/\s@?#]+)/([A-Za-z0-9._/-]{1,512}?)/(?:-/)?(?:pull|merge_requests)/([0-9]{1,9})"
-    r"(?:[/?#][^\s]*)?",
+    r"/?(?:[?#][^\s]*)?",
     re.IGNORECASE,
 )
 REF_SHORT_RE: Final = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9.-]{0,252}(?::[0-9]{1,5})?)/([A-Za-z0-9._/-]{1,512})#([0-9]{1,9})"
 )
+# the value of a ``pr=`` label as agent-spawn pins it (tests/sibling_schemas/agent-spawn/defs.json)
+LABEL_VALUE_RE: Final = re.compile(r"[A-Za-z0-9._:/#@+=,-]{0,256}")
 # why of a refusal or a rejected claim (``not_linkable``): the closed list of docs/interface.md
 NOT_LINKABLE: Final = frozenset(
     {
@@ -93,6 +95,11 @@ def normalize_ref(text: object) -> str | None:
         return None
     ref = f"{host.lower()}/{path}#{int(number)}"
     return ref if PR_REF_RE.fullmatch(ref) is not None else None
+
+
+def label_value_ok(value: str) -> bool:
+    """Whether ``value`` may follow ``pr=`` in an ``agent-spawn`` label (its pinned grammar)."""
+    return PR_REF_RE.fullmatch(value) is not None and LABEL_VALUE_RE.fullmatch(value) is not None
 
 
 def ref_host(ref: str) -> str:
@@ -210,14 +217,17 @@ def _chain_of(row: sqlite3.Row) -> ChainLink | None:
 def recompute_counts(conn: sqlite3.Connection, work_id: str) -> bool:
     """Set ``links.counts`` of the ``linked`` pull requests of ``work_id`` by the counting rule.
     A link with no stored facts (and not manual) keeps its value, a ``missing`` one is not judged
-    (a pull request that is not there is neither counted nor dropped), a candidate or an ignored
-    one never counts. Returns whether a row changed."""
+    itself (a pull request that is not there is neither counted nor dropped) but its stored facts
+    still serve its children in the chain, a candidate or an ignored one never counts. Returns
+    whether a row changed."""
     row = conn.execute("SELECT base FROM work_items WHERE id = ?", (work_id,)).fetchone()
     base = row[0] if row is not None and isinstance(row[0], str) else None
     cursor = conn.execute("SELECT * FROM links WHERE work_id = ?", (work_id,))
     cursor.row_factory = sqlite3.Row
     rows = cursor.fetchall()
-    linked = [r for r in rows if r["state"] == "linked"]
+    # a ``missing`` link still serves as a parent of the chain (its stored facts), but its own
+    # ``counts`` is never written below
+    linked = [r for r in rows if r["state"] in ("linked", "missing")]
     chain = [c for c in (_chain_of(r) for r in linked) if c is not None]
     counted = counting(chain, base)
     known = {c.pr_id for c in chain}
@@ -339,18 +349,24 @@ def classify(item: PrItem, works: Sequence[Work]) -> Verdict:
 
 class WhoAmI:
     """The login of the user per host (``forgectl whoami --host``), asked once per host and run. A
-    failed or unreadable answer is ``None`` for the rest of the run (the pull request is then not
-    linkable: ``author_unknown``)."""
+    call that failed or answered with something unreadable is remembered for the rest of the run
+    (``failed``) and is not a verdict: a claim stays ``unverified``. An answer without exactly one
+    login for the host is definitive (``author_unknown``)."""
 
     def __init__(self, gateway: Gateway) -> None:
         self.gateway = gateway
         self._cache: dict[str, str | None] = {}
+        self._failed: set[str] = set()
 
     def login(self, host: str) -> str | None:
         key = host.lower()
         if key not in self._cache:
             self._cache[key] = self._ask(key)
         return self._cache[key]
+
+    def failed(self, host: str) -> bool:
+        """Whether the call for ``host`` failed (as opposed to an answer without a login)."""
+        return host.lower() in self._failed
 
     def _ask(self, host: str) -> str | None:
         if not host or not PR_REF_RE.fullmatch(host):
@@ -360,9 +376,11 @@ class WhoAmI:
                 "forgectl", ["--json", "whoami", f"--host={host}"], check=False
             )
         except LowerFailure:
+            self._failed.add(host)
             return None
         data = result.data
         if result.exit_code not in (0, 12) or not isinstance(data, dict):
+            self._failed.add(host)
             return None
         hosts = data.get("hosts")  # pyright: ignore[reportUnknownMemberType]
         found: list[str] = []
@@ -376,10 +394,16 @@ class WhoAmI:
 
     def why(self, item: PrItem) -> str | None:
         """``None`` when ``item`` is authored by the user's own account on its host."""
+        if item.author is None:
+            return "author_unknown"
         mine = self.login(host_of(item.repo))
-        if mine is None or item.author is None:
+        if mine is None:
             return "author_unknown"
         return None if mine.casefold() == item.author.casefold() else "author_not_me"
+
+    def unreadable(self, item: PrItem) -> bool:
+        """Whether ``why(item)`` is ``author_unknown`` because the call failed (not a verdict)."""
+        return item.author is not None and self.failed(host_of(item.repo))
 
 
 # --- the writes -----------------------------------------------------------------------------------
@@ -494,6 +518,7 @@ class Linker:
         self.decision_ids = list(decision_ids)
         self.state_dir = state_dir
         self.report = report
+        self.warnings: list[tuple[str, str]] = []  # (code, pr_id), e.g. ``label_skipped``
 
     # --- helpers --------------------------------------------------------------------------------
 
@@ -508,19 +533,25 @@ class Linker:
         cursor.row_factory = sqlite3.Row
         return {str(r["pr_id"]): r for r in cursor.fetchall()}
 
-    def linked_elsewhere(self, work_id: str, pr_id: str) -> bool:
-        found = self.conn.execute(
-            "SELECT 1 FROM links WHERE pr_id = ? AND work_id != ? "
-            "AND state IN ('linked', 'missing')",
-            (pr_id, work_id),
-        ).fetchone()
+    def linked_elsewhere(
+        self, work_id: str, pr_id: str, conn: sqlite3.Connection | None = None
+    ) -> bool:
+        found = (
+            (conn or self.conn)
+            .execute(
+                "SELECT 1 FROM links WHERE pr_id = ? AND work_id != ? "
+                "AND state IN ('linked', 'missing')",
+                (pr_id, work_id),
+            )
+            .fetchone()
+        )
         return found is not None
 
     def _chain(self, work_id: str) -> list[ChainLink]:
         return [
             c
             for r in self._rows(work_id).values()
-            if r["state"] == "linked" and (c := _chain_of(r)) is not None
+            if r["state"] in ("linked", "missing") and (c := _chain_of(r)) is not None
         ]
 
     def chain_ends_at_base(self, work: Work, item: PrItem) -> bool:
@@ -532,29 +563,38 @@ class Linker:
         chain = [c for c in self._chain(work.id) if c.pr_id != item.pr_id]
         return item.pr_id in counting([*chain, probe], work.base)
 
-    def eligible(self, work: Work, item: PrItem, *, same_head: bool = False) -> str | None:
-        """Why ``item`` (as ``show`` printed it) cannot be linked by an automatic tier, or
-        ``None``: ``wrong_repo``, ``fork``, ``head_mismatch`` (only ``same_head``: the claimed
-        tier), ``before_start`` (created before the work item, or not known) and ``base_chain``."""
+    def structural(self, work: Work, item: PrItem, *, same_head: bool = False) -> str | None:
+        """Why ``item`` (as ``show`` printed it) cannot be linked whoever wrote it: ``wrong_repo``,
+        ``fork`` or ``head_mismatch`` (only ``same_head``: the claimed tier)."""
         if work.repo is None or item.repo.casefold() != work.repo.casefold():
             return "wrong_repo"
         if item.is_fork is not False:
             return "fork"
         if same_head and (work.branch is None or item.head_ref != work.branch):
             return "head_mismatch"
+        return None
+
+    def timing(self, work: Work, item: PrItem) -> str | None:
+        """``before_start`` (created before the work item, or not known) or ``base_chain``."""
         if work.created is None or item.created_at is None or item.created_at < work.created:
             return "before_start"
         if not self.chain_ends_at_base(work, item):
             return "base_chain"
         return None
 
+    def eligible(self, work: Work, item: PrItem, *, same_head: bool = False) -> str | None:
+        """Why ``item`` cannot be linked by an automatic tier, or ``None`` (``structural``, then
+        ``timing``; the author is judged between them by the callers that know it)."""
+        return self.structural(work, item, same_head=same_head) or self.timing(work, item)
+
     # --- the link write -------------------------------------------------------------------------
 
-    def link(self, row: sqlite3.Row, item: PrItem, *, tier: str, promote_only: bool = False) -> str:
+    def link(self, row: sqlite3.Row, item: PrItem, *, tier: str) -> str:
         """Record ``item`` as linked to the work item ``row`` (insert, or promote a candidate or an
         ignored link), count, fire ``post-link`` once and add the ``pr=`` label. Returns
-        ``linked``, ``promoted`` or ``unchanged`` (it is linked already). An audit pair brackets
-        the write; when it cannot be written nothing is linked."""
+        ``linked``, ``promoted``, ``unchanged`` (it is linked already) or ``linked_elsewhere``
+        (another work item holds it, checked again inside the writing transaction). An audit pair
+        brackets the write; when it cannot be written nothing is linked."""
         work_id = str(row["id"])
         existing = self._rows(work_id).get(item.pr_id)
         if existing is not None and existing["state"] in ("linked", "missing"):
@@ -568,58 +608,77 @@ class Linker:
             inputs={"work_id": work_id, "pr_id": item.pr_id},
         )
         promoted = existing is not None and existing["state"] == "candidate"
+        refused = False
         try:
             with self.transaction() as conn:
-                if existing is None:
-                    conn.execute(
-                        "INSERT INTO links(work_id, pr_id, repo_id, url, tier, facts, created, "
-                        "state, counts, label_synced, repo_display) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'linked', 1, 0, ?)",
-                        (
-                            work_id,
-                            item.pr_id,
-                            item.repo_id,
-                            item.pr,
-                            tier,
-                            link_facts_json(item),
-                            _now(),
-                            item.repo,
-                        ),
-                    )
+                if self.linked_elsewhere(work_id, item.pr_id, conn):
+                    refused = True  # another work item linked it since the caller looked
                 else:
-                    conn.execute(
-                        "UPDATE links SET state = 'linked', tier = ?, repo_id = ?, url = ?, "
-                        "facts = ?, created = ?, repo_display = ?, label_synced = 0 "
-                        "WHERE work_id = ? AND pr_id = ?",
-                        (
-                            tier,
-                            item.repo_id,
-                            item.pr,
-                            link_facts_json(item),
-                            _now(),
-                            item.repo,
-                            work_id,
-                            item.pr_id,
-                        ),
-                    )
-                recompute_counts(conn, work_id)
-                enqueue_post_link(
-                    conn,
-                    row,
-                    "link",
-                    item.pr_id,
-                    actor=self.actor,
-                    decision_ids=self.decision_ids,
-                    state_dir=self.state_dir,
-                )
+                    self._write_link(conn, row, item, tier, existing is None)
         except BaseException:
             _finish(attempt, "failed", False)
             raise
-        labelled = self._label(row, item.pr_id, item.pr, attempt)
+        if refused:
+            _finish(attempt, "failed", False, "not_linkable")
+            return "linked_elsewhere"
+        labelled = self._label(row, item.pr_id, item.pr, attempt) != "failed"
         _finish(
             attempt, "ok" if labelled else "partial", True, None if labelled else "label_failed"
         )
         return "promoted" if promoted else "linked"
+
+    def _write_link(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, item: PrItem, tier: str, insert: bool
+    ) -> None:
+        work_id = str(row["id"])
+        if insert:
+            conn.execute(
+                "INSERT INTO links(work_id, pr_id, repo_id, url, tier, facts, created, "
+                "state, counts, label_synced, repo_display) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'linked', 1, 0, ?)",
+                (
+                    work_id,
+                    item.pr_id,
+                    item.repo_id,
+                    item.pr,
+                    tier,
+                    link_facts_json(item),
+                    _now(),
+                    item.repo,
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE links SET state = 'linked', tier = ?, repo_id = ?, url = ?, "
+                "facts = ?, created = ?, repo_display = ?, label_synced = 0 "
+                "WHERE work_id = ? AND pr_id = ?",
+                (
+                    tier,
+                    item.repo_id,
+                    item.pr,
+                    link_facts_json(item),
+                    _now(),
+                    item.repo,
+                    work_id,
+                    item.pr_id,
+                ),
+            )
+        # the competing candidates of the other work items are over (their attention follows at
+        # their next ``sync``)
+        conn.execute(
+            "DELETE FROM links WHERE pr_id = ? AND work_id != ? AND state = 'candidate'",
+            (item.pr_id, work_id),
+        )
+        recompute_counts(conn, work_id)
+        enqueue_post_link(
+            conn,
+            row,
+            "link",
+            item.pr_id,
+            actor=self.actor,
+            decision_ids=self.decision_ids,
+            state_dir=self.state_dir,
+        )
 
     def candidate(self, work_id: str, item: PrItem, *, tier: str) -> bool:
         """Record ``item`` as a ``candidate`` of the work item (no hook; the attention fires from
@@ -645,22 +704,38 @@ class Linker:
             )
         return True
 
-    def drop_candidate(self, work_id: str, pr_id: str) -> None:
+    def drop_candidate(self, work_id: str, pr_id: str) -> bool:
+        """Delete the ``candidate`` row; returns whether a row was removed."""
         with self.transaction() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "DELETE FROM links WHERE work_id = ? AND pr_id = ? AND state = 'candidate'",
                 (work_id, pr_id),
             )
+        return cursor.rowcount > 0
 
     # --- the label ------------------------------------------------------------------------------
 
-    def _label(self, row: sqlite3.Row, pr_id: str, pr: str, attempt: Attempt) -> bool:
-        """``agent-spawn label add <agent> pr=<pr>``. ``True`` when the label is in place or
-        nothing can be asked yet (no stored agent, or one that is gone: ``sync`` adds it later);
-        ``False`` when the call failed."""
+    def _skip_label(self, work_id: str, pr_id: str) -> None:
+        """Record the label as skipped for good (``label_synced``): a torn-down agent or a value
+        that agent-spawn would refuse. One warning ``label_skipped`` per link, none later."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE links SET label_synced = 1 WHERE work_id = ? AND pr_id = ?",
+                (work_id, pr_id),
+            )
+        self.warnings.append(("label_skipped", pr_id))
+
+    def _label(self, row: sqlite3.Row, pr_id: str, pr: str, attempt: Attempt) -> str:
+        """``agent-spawn label add <agent> pr=<pr>``. ``added`` when the label is in place;
+        ``skipped`` when it never will be (a value outside the label grammar, or a torn-down
+        agent: the link is marked and warns ``label_skipped``); ``pending`` when no agent is stored
+        (``sync`` adds it later); ``failed`` when the call failed."""
         agent_id = agent_id_of(row)
-        if agent_id is None or PR_REF_RE.fullmatch(pr) is None:
-            return True
+        if agent_id is None:
+            return "pending"
+        if not label_value_ok(pr):
+            self._skip_label(str(row["id"]), pr_id)
+            return "skipped"
         try:
             result = self.gateway.call(
                 "agent-spawn",
@@ -670,64 +745,97 @@ class Linker:
             )
         except LowerFailure as exc:
             self._fail(str(row["id"]), exc, "label")
-            return False
-        if result.exit_code == 10:  # a torn-down or unknown agent: skipped, sync tries again
-            return True
+            return "failed"
+        if result.exit_code == 10:  # a torn-down or unknown agent: never retried
+            self._skip_label(str(row["id"]), pr_id)
+            return "skipped"
         if result.exit_code != 0:
             self._fail(str(row["id"]), result.failure(), "label")
-            return False
+            return "failed"
         with self.transaction() as conn:
             conn.execute(
                 "UPDATE links SET label_synced = 1 WHERE work_id = ? AND pr_id = ?",
                 (str(row["id"]), pr_id),
             )
-        return True
+        return "added"
 
     def sync_labels(self, row: sqlite3.Row) -> int:
-        """Add the ``pr=`` label of every ``linked`` pull request whose label is not in place, when
-        the item has a stored agent. Returns the number of labels added."""
+        """Add the ``pr=`` label of every ``linked`` pull request whose label is not in place, and
+        remove the label of every ``ignored`` one whose removal is still pending, when the item
+        has a stored agent. Returns the number of labels added."""
         if agent_id_of(row) is None:
             return 0
         work_id = str(row["id"])
         added = 0
         for pr_id, link in self._rows(work_id).items():
-            if link["state"] != "linked" or link["label_synced"] or not link["url"]:
+            if not link["url"]:
                 continue
-            attempt = Attempt.begin(
-                self.state_dir,
-                actor=self.actor,
-                decision_id=self.decision_ids,
-                target=work_id,
-                action="link",
-                inputs={"work_id": work_id, "pr_id": pr_id},
-            )
-            ok = self._label(row, pr_id, str(link["url"]), attempt)
-            _finish(attempt, "ok" if ok else "failed", None if not ok else False, None)
-            fresh = self._rows(work_id).get(pr_id)
-            added += 1 if fresh is not None and fresh["label_synced"] else 0
+            url = str(link["url"])
+            if link["state"] == "ignored" and link["label_synced"]:
+                attempt = self._begin(work_id, pr_id, "unlink")
+                done = self.remove_label(row, url, attempt, pr_id=pr_id)
+                _finish(attempt, "ok" if done else "failed", done, None if done else "label_failed")
+                continue
+            if link["state"] != "linked" or link["label_synced"]:
+                continue
+            if not label_value_ok(url):  # no call and no audit pair for a skipped value
+                self._skip_label(work_id, pr_id)
+                continue
+            attempt = self._begin(work_id, pr_id, "link")
+            result = self._label(row, pr_id, url, attempt)
+            if result == "failed":
+                _finish(attempt, "failed", False, "label_failed")
+            else:
+                _finish(attempt, "ok", result == "added")
+            added += 1 if result == "added" else 0
         return added
 
-    def remove_label(self, row: sqlite3.Row, pr: str, attempt: Attempt) -> bool:
+    def _begin(self, work_id: str, pr_id: str, action: str) -> Attempt:
+        return Attempt.begin(
+            self.state_dir,
+            actor=self.actor,
+            decision_id=self.decision_ids,
+            target=work_id,
+            action=action,
+            inputs={"work_id": work_id, "pr_id": pr_id},
+        )
+
+    def remove_label(
+        self, row: sqlite3.Row, pr: str, attempt: Attempt, *, pr_id: str | None = None
+    ) -> bool:
+        """``agent-spawn label remove`` (removing an absent pair is a no-op; exit 10 is as good as
+        done). On success the pending marker (``label_synced``) of ``pr_id`` is cleared."""
         agent_id = agent_id_of(row)
-        if agent_id is None or PR_REF_RE.fullmatch(pr) is None:
+        if agent_id is None:
             return True
-        try:
-            result = self.gateway.call(
-                "agent-spawn",
-                ["--json", "label", "remove", agent_id, f"pr={pr}"],
-                attempt=attempt,
-                check=False,
-            )
-        except LowerFailure as exc:
-            self._fail(str(row["id"]), exc, "label")
-            return False
-        return result.exit_code in (0, 10)
+        if label_value_ok(pr):  # a value outside the grammar was never added
+            try:
+                result = self.gateway.call(
+                    "agent-spawn",
+                    ["--json", "label", "remove", agent_id, f"pr={pr}"],
+                    attempt=attempt,
+                    check=False,
+                )
+            except LowerFailure as exc:
+                self._fail(str(row["id"]), exc, "label")
+                return False
+            if result.exit_code not in (0, 10):
+                self._fail(str(row["id"]), result.failure(), "label")
+                return False
+        if pr_id is not None:
+            with self.transaction() as conn:
+                conn.execute(
+                    "UPDATE links SET label_synced = 0 WHERE work_id = ? AND pr_id = ?",
+                    (str(row["id"]), pr_id),
+                )
+        return True
 
     # --- the tiers of one run -------------------------------------------------------------------
 
     def run_item(self, work_id: str, state: DiscoveryState) -> Outcome:
         """The ``claimed``, ``branch`` and ``title`` tiers for one work item in an Active phase,
-        then the counting rule and the missing labels."""
+        then the counting rule and the missing labels. Claims that wait for a parent are judged
+        once more after the listing (the parent may be a ``branch`` link of this run)."""
         out = Outcome()
         row = workstore.load_item(self.conn, work_id)
         if row is None:
@@ -735,8 +843,12 @@ class Linker:
         work = Work.from_row(row)
         if work.phase not in ACTIVE or work.repo is None or work.board is None:
             return out
-        self._claims(row, work, out)
+        deferred = self._claims(row, work, out, final=False)
         self._listed(row, work, state, out)
+        if deferred:
+            again = workstore.load_item(self.conn, work_id)
+            if again is not None:
+                self._claims(again, work, out, final=True)
         with self.transaction() as conn:
             out.changed = recompute_counts(conn, work_id) or out.changed
         fresh = workstore.load_item(self.conn, work_id)
@@ -746,11 +858,15 @@ class Linker:
 
     # claimed ------------------------------------------------------------------------------------
 
-    def _claims(self, row: sqlite3.Row, work: Work, out: Outcome) -> None:
+    def _claims(self, row: sqlite3.Row, work: Work, out: Outcome, *, final: bool) -> bool:
+        """Judge the ``unverified`` claims. A claim whose base chain does not resolve is rejected
+        (``base_chain``) only in the ``final`` pass and only when no call failed in this run (a
+        failed ``show`` or ``whoami`` may be the parent that is missing); otherwise it stays
+        ``unverified``. Returns whether claims were left for the final pass."""
         artifact = _facts(row["last_artifact"])
         prs: Any = artifact.get("prs") if artifact is not None else None
         if artifact is None or not isinstance(prs, list):
-            return
+            return False
         entries: list[Any] = list(prs)  # pyright: ignore[reportUnknownArgumentType]
         todo = [
             i
@@ -758,10 +874,11 @@ class Linker:
             if isinstance(e, dict) and e.get("verdict") == "unverified"  # pyright: ignore[reportUnknownMemberType]
         ][:MAX_CLAIMS]
         if not todo:
-            return
+            return False
         rejected = _list(row["rejected_claims"])
         hosts = {host_of(r) for r in board_repos(self.config, work.board)}
         verdicts: dict[int, tuple[str, str]] = {}  # index -> (verdict, pr_id or why)
+        failed_calls: set[int] = set()  # entries whose call failed: they go to the end
         waiting = list(todo)
         try:
             for _ in range(MAX_PASSES):
@@ -772,24 +889,32 @@ class Linker:
                         found = self._judge_claim(row, work, str(entries[index].get("url")), hosts)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
                     except (LowerFailure, BadOutput) as exc:
                         self._fail(work.id, exc, "show")  # left unverified: judged again next run
+                        failed_calls.add(index)
                         continue
                     if found == ("retry", "base_chain"):
                         still.append(index)
+                    elif found[0] == "unverified":  # whoami failed: no verdict
+                        failed_calls.add(index)
                     else:
                         verdicts[index] = found
                         progress = progress or found[0] == "linked"
                 waiting = still
                 if not waiting or not progress:
                     break
-            for index in waiting:
-                verdicts[index] = ("rejected", "base_chain")
+            if waiting and final and not failed_calls:
+                for index in waiting:
+                    verdicts[index] = ("rejected", "base_chain")
         finally:
-            self._store_claims(row, work.id, artifact, entries, rejected, verdicts, out)
+            self._store_claims(
+                row, work.id, artifact, entries, rejected, verdicts, failed_calls, out
+            )
+        return bool(waiting) and not final
 
     def _judge_claim(
         self, row: sqlite3.Row, work: Work, url: str, hosts: set[str]
     ) -> tuple[str, str]:
-        """``("linked", pr_id)``, ``("rejected", why)`` or ``("retry", "base_chain")``."""
+        """``("linked", pr_id)``, ``("rejected", why)``, ``("retry", "base_chain")`` or
+        ``("unverified", why)`` (``whoami`` failed: no verdict, the next run asks again)."""
         ref = normalize_ref(url)
         if ref is None:
             return "rejected", "bad_reference"
@@ -807,14 +932,19 @@ class Linker:
             return "linked", shown.pr_id
         if self.linked_elsewhere(work.id, shown.pr_id):
             return "rejected", "linked_elsewhere"
-        why = self.eligible(work, shown, same_head=True)
+        why = self.structural(work, shown, same_head=True)
         if why is None:
-            why = self.whoami.why(shown)
+            why = self.whoami.why(shown)  # the author before the age and the chain
+            if why == "author_unknown" and self.whoami.unreadable(shown):
+                return "unverified", why
+        if why is None:
+            why = self.timing(work, shown)
         if why == "base_chain":
             return "retry", "base_chain"
         if why is not None:
             return "rejected", why
-        self.link(row, shown, tier="claimed")
+        if self.link(row, shown, tier="claimed") == "linked_elsewhere":
+            return "rejected", "linked_elsewhere"
         return "linked", shown.pr_id
 
     def _store_claims(
@@ -825,9 +955,10 @@ class Linker:
         entries: list[Any],
         rejected: list[Any],
         verdicts: Mapping[int, tuple[str, str]],
+        failed_calls: set[int],
         out: Outcome,
     ) -> None:
-        if not verdicts:
+        if not verdicts and not failed_calls:
             return
         claims = list(rejected)
         for index, (verdict, detail) in verdicts.items():
@@ -845,19 +976,43 @@ class Linker:
             ):
                 claims.append({"url": url, "why": detail})
             out.rejected.append(detail)
+        # an entry whose call failed goes to the end, so persistent failures cannot starve the
+        # claims behind them (at most ``MAX_CLAIMS`` are judged per run)
+        ordered = [e for i, e in enumerate(entries) if i not in failed_calls]
+        ordered += [entries[i] for i in sorted(failed_calls)]
+        if not verdicts and ordered == entries:
+            return
         with self.transaction() as conn:
             workstore.update_item(
-                conn, work_id, last_artifact={**artifact, "prs": entries}, rejected_claims=claims
+                conn, work_id, last_artifact={**artifact, "prs": ordered}, rejected_claims=claims
             )
-        out.changed = True
+        out.changed = out.changed or bool(verdicts)
 
     # branch and title ---------------------------------------------------------------------------
+
+    def _drop_stale(self, work: Work, state: DiscoveryState, out: Outcome) -> None:
+        """Drop the ``candidate`` rows of ``work`` that cannot be right any more: the pull request
+        is linked to another work item, is merged or closed, or is missing from a complete listing
+        of the repository."""
+        assert work.repo is not None
+        complete = any(r.casefold() == work.repo.casefold() for r in state.complete)
+        for pr_id, link in self._rows(work.id).items():
+            if link["state"] != "candidate":
+                continue
+            item = state.items.get(pr_id)
+            gone = item is None and complete
+            closed = item is not None and item.state != "open"
+            if (gone or closed or self.linked_elsewhere(work.id, pr_id)) and self.drop_candidate(
+                work.id, pr_id
+            ):
+                out.changed = True
 
     def _listed(self, row: sqlite3.Row, work: Work, state: DiscoveryState, out: Outcome) -> None:
         assert work.repo is not None
         works = active_in_repo(self.conn, work.repo)
         if not any(w.id == work.id for w in works):
             return
+        self._drop_stale(work, state, out)
         mine = self._rows(work.id)
         listed = [
             i
@@ -877,36 +1032,46 @@ class Linker:
             and i.is_fork is False
         ]
         done: set[str] = set()
-        results: dict[
-            str, str
-        ] = {}  # pr_id -> "skip" (never a candidate) or "retry" (a call failed)
+        # pr_id -> "skip" (never a candidate), "retry" (a call failed) or "candidate" (verified by
+        # ``show``, but too old or its chain is not resolved yet)
+        results: dict[str, str] = {}
+        shown_at: dict[str, int] = {}  # pr_id -> number of links made when it was shown
+        made = 0
         for _ in range(MAX_PASSES):
             progress = False
             for item in sure:
-                if item.pr_id in done or item.pr_id in results:
+                if item.pr_id in done or results.get(item.pr_id) in ("skip", "retry"):
                     continue
+                if shown_at.get(item.pr_id, -1) >= made:
+                    continue  # shown already and nothing was linked since: the answer is the same
                 if self.eligible(work, item) is not None:
                     continue
+                shown_at[item.pr_id] = made
                 result = self._link_listed(row, work, item)
+                results[item.pr_id] = result
                 if result == "linked":
                     done.add(item.pr_id)
                     out.linked.append(item.pr_id)
+                    made += 1
                     progress = True
-                elif result in ("skip", "retry"):
-                    results[item.pr_id] = result
             if not progress:
                 break
         out.changed = out.changed or bool(done)
         for item in listed:
-            if item.pr_id in done or results.get(item.pr_id) == "retry":
+            result = results.get(item.pr_id)
+            if item.pr_id in done or result == "retry":
                 continue
             verdict = verdicts[item.pr_id]
             if (
-                results.get(item.pr_id) == "skip"
+                result == "skip"
                 or work.id not in verdict.owners
                 or item.is_fork is not False
+                or item.state != "open"
+                or (result != "candidate" and self.whoami.why(item) is not None)
             ):
-                self.drop_candidate(work.id, item.pr_id)  # the evidence is gone, or a fork
+                # the evidence is gone, a fork, over, or another author's (never a candidate)
+                if self.drop_candidate(work.id, item.pr_id):
+                    out.changed = True
                 continue
             if self.candidate(work.id, item, tier=verdict.tier or "title"):
                 out.candidates.append(item.pr_id)
@@ -929,12 +1094,13 @@ class Linker:
         verdict = classify(shown, active_in_repo(self.conn, work.repo or ""))
         if verdict.tier != "branch" or verdict.owners != (work.id,):
             return "skip"
-        why = self.eligible(work, shown)
-        if why in ("before_start", "base_chain"):
-            return "candidate"
-        if why is not None or self.whoami.why(shown) is not None:
+        # the author is judged before the age and the chain: another author's is never a candidate
+        if self.structural(work, shown) is not None or self.whoami.why(shown) is not None:
             return "skip"
-        return "linked" if self.link(row, shown, tier="branch") != "unchanged" else "skip"
+        if self.timing(work, shown) is not None:
+            return "candidate"
+        written = self.link(row, shown, tier="branch")
+        return "linked" if written in ("linked", "promoted") else "skip"
 
 
 def _finish(attempt: Attempt, result: str, changed: bool | None, reason: str | None = None) -> None:
