@@ -20,6 +20,7 @@ Rules the code keeps:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -441,7 +442,7 @@ class Reader:
         """A ``show`` or rename answer is used only when its ``pr`` is ``<repo>#<number>`` and its
         repository is on the host the link is stored on (a rename or a move stays on its host)."""
         number = item.pr[len(item.repo) + 1 :]
-        if not item.pr.startswith(item.repo + "#") or not number.isdigit():
+        if not item.pr.startswith(item.repo + "#") or re.fullmatch(r"[0-9]+", number) is None:
             raise BadOutput("forgectl answered with a pull request reference of another repository")
         if host_of(item.repo) != host_of(self._stored_repo(link)):
             raise BadOutput("forgectl answered with a repository on another host")
@@ -483,13 +484,15 @@ class Reader:
         return out
 
     def _lookup_start(self, host: str, link: sqlite3.Row) -> str | None:
-        """The oldest of the cursor-derived start and the last known ``updated_at`` of the missing
-        links on ``host`` (this one included): an idle pull request older than the cursor is still
-        listed. Computed once, before the first lookup of the run."""
+        """The oldest of the cursor-derived start and the last known ``updated_at`` of every linked
+        or missing link on ``host`` (this one included): an idle pull request older than the cursor
+        is still listed, also when its own ``show`` has not answered 10 yet. Computed once, before
+        the first lookup of the run."""
         known = [v for r, v in self.cursors.items() if host_of(r) == host]
         starts = [min(known) if known else norm_ts(link["created"])]
         cursor = self.conn.execute(
-            "SELECT facts, created, repo_display, url FROM links WHERE state = 'missing'"
+            "SELECT facts, created, repo_display, url FROM links"
+            " WHERE state IN ('linked', 'missing')"
         )
         cursor.row_factory = sqlite3.Row
         rows = cursor.fetchall()

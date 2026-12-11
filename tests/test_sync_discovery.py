@@ -837,6 +837,64 @@ def test_r1_with_several_missing_links_the_oldest_update_starts_the_one_lookup(
     assert link_row(env, 1)["state"] == link_row(env, 2)["state"] == "missing"
 
 
+def test_t1_the_lookup_starts_from_every_linked_link_of_the_host_not_only_missing_ones(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    set_cursor(env, "2026-12-07T11:30:00Z")
+    rename_setup(env, 1, "2026-12-01T00:00:00Z")  # A, newer, read first
+    link(
+        env,
+        2,
+        url=f"{OLD}#2",
+        repo_display=OLD,
+        facts=facts_of(2, updated_at="2026-11-15T00:00:00Z"),
+    )
+    env.fakes.fail_error(
+        "forgectl", 10, "not_found", "gone", "show", argv_has=(f"{OLD}#2",), first=True
+    )
+    items = [
+        pr(1, NEW, updated_at="2026-12-01T00:00:00Z"),
+        pr(2, NEW, updated_at="2026-11-15T00:00:00Z"),
+    ]
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(*items), argv_has=("--host",), first=True)
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, NEW), argv_has=(f"{NEW}#1",))
+    env.fakes.respond("forgectl", "show", payload=show_doc(2, NEW), argv_has=(f"{NEW}#2",))
+    run_sync(env, capsys)
+    [wide] = wide_calls(env)
+    assert flag(wide, "--updated-since") == "2026-11-14T23:00:00Z"
+    assert link_row(env, 1)["state"] == link_row(env, 2)["state"] == "linked"
+    assert link_row(env, 2)["url"] == f"{NEW}#2"
+
+
+def test_t2_a_pr_number_with_a_non_ascii_digit_is_refused(env: StartEnv) -> None:
+    import dataclasses
+
+    from ticket_work.discovery import DiscoveryState, Forge, Reader
+    from ticket_work.prlist import parse_item
+
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, updated_at="2026-12-01T00:00:00Z"))
+    shown = dataclasses.replace(parse_item(show_doc(1)), pr=f"{REPO}#²")
+
+    class Stub(Forge):
+        def __init__(self) -> None:
+            pass
+
+        def show(self, ref: str) -> Any:
+            return shown
+
+    reports: list[Any] = []
+    reader = Reader(
+        config={}, conn=env.store.conn, forge=Stub(), state=DiscoveryState(),
+        report=lambda *a, **k: reports.append(a),
+    )  # fmt: skip
+    [row] = reader.links(WORK_ID)
+    stored: dict[str, Any] = {}
+    reader.read_link(WORK_ID, row, lambda pr_id, changes: stored.update(changes))
+    assert stored == {} and len(reports) == 1
+
+
 def test_r2_the_read_hands_over_the_facts_stored_before_it(env: StartEnv) -> None:
     from ticket_work import durations
     from ticket_work.discovery import DiscoveryState, Forge, Reader
