@@ -120,7 +120,9 @@ def test_validate_is_not_blocked_by_an_invalid_config(
 
 
 def test_valid_config_reaches_the_handler(good: str, capsys: pytest.CaptureFixture[str]) -> None:
-    code, envelope = run(capsys, "--config", good, "sync")
+    code, envelope = run(
+        capsys, "--config", good, "--actor", "human:sam", "unlink", "PROJ-1", "host/g/p#1"
+    )
     assert code == 1 and reason(envelope) == "not_implemented"
 
 
@@ -184,7 +186,9 @@ def test_yes_with_an_explicit_auto_actor_is_human_only_for_any_command(
 def test_yes_with_a_human_actor_passes_without_a_terminal(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "--yes", "sync", "K-1")
+    code, envelope = run(
+        capsys, "--config", good, "--actor", "human:sam", "--yes", "unlink", "K-1", "x"
+    )
     assert code == 1 and reason(envelope) == "not_implemented"
 
 
@@ -243,7 +247,7 @@ def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, envelope = run(capsys, "--config", good, "sync")
+    code, envelope = run(capsys, "--config", good, "cron", "install")
     assert code == 1 and reason(envelope) == "not_implemented"
     code, envelope = run(capsys, "--config", good, "start", "--auto")  # runs (#28): no jobsctl
     assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
@@ -309,7 +313,7 @@ def test_has_terminal_is_false_when_dev_tty_does_not_open(
 
 def test_subprocess_without_a_terminal_gets_the_auto_actor(tmp_path: Path) -> None:
     # --yes needs a human actor, and a child with pipes has none.
-    result = run_cli("--json", "sync", "--yes")
+    result = run_cli("--json", "cron", "install", "--yes")
     assert result.returncode == 2
     assert json.loads(result.stdout)["error"]["reason"] == "human_only"
 
@@ -332,7 +336,7 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
     # subprocess.run kills exactly the child it started (by its own handle) when the timeout hits.
     try:
         child = subprocess.run(
-            [sys.executable, "-m", "ticket_work", "--json", "sync", "--yes"],
+            [sys.executable, "-m", "ticket_work", "--json", "unlink", "PROJ-1", "x", "--yes"],
             stdin=slave,
             stderr=slave,
             stdout=subprocess.PIPE,

@@ -29,6 +29,7 @@ from . import (
     resume,
     start,
     stop,
+    sync,
 )
 from .config import ConfigError
 from .context import Context, ContextError, build_context
@@ -650,6 +651,49 @@ def _stop_command(args: argparse.Namespace) -> int:
 
 
 HANDLERS["stop"] = _stop_command
+
+
+def _sync_command(args: argparse.Namespace) -> int:
+    """``sync [KEY]``: the report goes to stdout; a failed step adds the error envelope on
+    stderr (exit 12, or 1 when only internal failures happened)."""
+    services = build_start_services(args, args.context)
+    try:
+        request = sync.SyncRequest(key=args.key, dry_run=args.dry_run, yes=args.yes)
+        with _stop_children_on_signal():
+            try:
+                output = sync.Sync(services, request).run()
+            except readside.CommandError as exc:
+                return _print_failure(exc, as_json=args.json)
+            except ConfigError as exc:
+                return _fail(
+                    EXIT_USAGE,
+                    "invalid_argument",
+                    str(exc),
+                    reason="invalid_config",
+                    details=exc.details(),
+                    as_json=args.json,
+                )
+        if args.json:
+            print(json.dumps(output.data))
+        elif not args.quiet:
+            for line in output.lines:
+                print(line)
+        if output.error is not None:
+            _, code, message, details = output.error
+            if args.json:
+                _print_quietly(
+                    json.dumps(error_envelope(code, message, reason=None, details=details)),
+                    sys.stderr,
+                )
+            else:
+                _print_quietly(sanitize_text(f"{PROG}: error: {code}: {message}"), sys.stderr)
+        return output.exit_code
+    finally:
+        if services.store is not None:
+            services.store.close()
+
+
+HANDLERS["sync"] = _sync_command
 
 
 def _pending_command(

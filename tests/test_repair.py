@@ -270,6 +270,14 @@ def test_a_deferral_count_of_an_item_that_left_applying_is_swept(env: StartEnv, 
     assert meta(env, DEFERRAL_META + WORK_ID) is None
 
 
+def test_a_run_for_one_item_takes_no_sweep(env: StartEnv) -> None:
+    stale_deferral(env, phase="failed")
+    run_repair(env, WORK_ID)  # ``sync KEY``: the sweep belongs to no item
+    assert meta(env, DEFERRAL_META + WORK_ID) == "2"
+    run_repair(env)
+    assert meta(env, DEFERRAL_META + WORK_ID) is None
+
+
 def test_a_deferral_count_of_a_missing_item_is_swept(env: StartEnv) -> None:
     env.store.conn.execute(
         "INSERT INTO meta(key, value) VALUES (?, '2')", (DEFERRAL_META + "s:GONE-1",)
