@@ -434,6 +434,29 @@ def _emit(
     return code
 
 
+def _listed_since(item: dict[str, Any], since: str) -> bool:
+    """An item with a real-looking time is kept when ``updated_at >= since``; one with a malformed
+    or pre-1970 time is always kept, so a test can feed hostile values through the filter."""
+    stamp = str(item.get("updated_at", ""))
+    if len(stamp) < 20 or not stamp[:4].isdigit() or stamp[:4] < "1970":
+        return True
+    return stamp >= since
+
+
+def _filter_updated_since(payload: Any, argv: list[str]) -> Any:
+    """``forgectl prs --updated-since T`` lists the pull requests with ``updated_at >= T``
+    (inclusive; the pinned timestamps compare as text)."""
+    if "--updated-since" not in argv or not isinstance(payload, dict):
+        return payload
+    items = payload.get("items")
+    index = argv.index("--updated-since") + 1
+    if not isinstance(items, list) or index >= len(argv):
+        return payload
+    since = argv[index]
+    kept = [i for i in items if not isinstance(i, dict) or _listed_since(i, since)]
+    return {**payload, "items": kept}
+
+
 def _answer_output(
     tool: str,
     command: tuple[str, ...],
@@ -457,6 +480,8 @@ def _answer_output(
             stem, case = found
         assert stem is not None
         payload = _select(tool, command, argv, stem, load_sample(tool, stem, case))
+    if tool == "forgectl" and command == ("prs",):
+        payload = _filter_updated_since(payload, argv)
     if stem is None:
         stem = (default_sample(tool, command, argv) or ("", ""))[0] or None
     problem = None

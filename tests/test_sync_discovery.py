@@ -774,3 +774,432 @@ def test_five_repositories_on_a_host_are_listed_one_by_one(
     env.fakes.respond("forgectl", "prs", payload=prs_doc())
     run_sync(env, capsys)
     assert sorted(flag(c, "--repo") or "" for c in forge_calls(env, "prs")) == sorted(repos)
+
+
+# --- review round 1 (#34) -------------------------------------------------------------------------
+
+NOW = "2026-12-07T12:00:00Z"  # the clock of make_env
+OLD, NEW = "host.example/org/old-name", "host.example/org/new-name"
+
+
+def wide_calls(env: StartEnv) -> list[Any]:
+    return [c for c in forge_calls(env, "prs") if "--host" in c.argv]
+
+
+def set_cursor(env: StartEnv, value: str, repo: str = REPO) -> None:
+    env.store.conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, ?)", (f"discovery_cursor:{repo}", value)
+    )
+    env.store.conn.commit()
+
+
+def rename_setup(env: StartEnv, n: int = 7, updated_at: str = "2026-12-01T00:00:00Z") -> None:
+    link(env, n, url=f"{OLD}#{n}", repo_display=OLD, facts=facts_of(n, updated_at=updated_at))
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())  # the per-repository calls: empty
+    env.fakes.fail_error(
+        "forgectl", 10, "not_found", "no such pull request", "show", argv_has=(f"{OLD}#{n}",)
+    )
+
+
+def test_r1_the_rename_lookup_starts_at_the_last_known_update_of_the_missing_link(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    set_cursor(env, "2026-12-07T11:30:00Z")  # newer than the idle renamed pull request
+    rename_setup(env)
+    renamed = pr(7, NEW, updated_at="2026-12-01T00:00:00Z")
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(renamed), argv_has=("--host",), first=True)
+    env.fakes.respond("forgectl", "show", payload=show_doc(7, NEW), argv_has=(f"{NEW}#7",))
+    code, _, _ = run_sync(env, capsys)
+    assert code == 0
+    [wide] = wide_calls(env)
+    assert flag(wide, "--updated-since") == "2026-11-30T23:00:00Z"  # updated_at minus the overlap
+    row = link_row(env, 7)
+    assert row["state"] == "linked" and row["url"] == f"{NEW}#7"
+
+
+def test_r1_with_several_missing_links_the_oldest_update_starts_the_one_lookup(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    set_cursor(env, "2026-12-07T11:30:00Z")
+    rename_setup(env, 1, "2026-12-01T00:00:00Z")
+    link(
+        env, 2, url=f"{OLD}#2", repo_display=OLD, state="missing",
+        facts=facts_of(2, updated_at="2026-11-15T00:00:00Z"),
+    )  # fmt: skip
+    env.fakes.fail_error(
+        "forgectl", 10, "not_found", "gone", "show", argv_has=(f"{OLD}#2",), first=True
+    )
+    run_sync(env, capsys)
+    [wide] = wide_calls(env)  # one lookup per host and run (R11)
+    assert flag(wide, "--updated-since") == "2026-11-14T23:00:00Z"
+    assert link_row(env, 1)["state"] == link_row(env, 2)["state"] == "missing"
+
+
+def test_r2_the_read_hands_over_the_facts_stored_before_it(env: StartEnv) -> None:
+    from ticket_work import durations
+    from ticket_work.discovery import DiscoveryState, Forge, Reader
+    from ticket_work.prlist import parse_item
+
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, state="open", read_at="2026-12-01T00:00:00Z"))
+    merged = parse_item(show_doc(1, state="merged", merged_head_sha="a" * 40))
+
+    class Stub(Forge):
+        def __init__(self) -> None:  # no gateway: only show is used
+            pass
+
+        def show(self, ref: str) -> Any:
+            return merged
+
+    reader = Reader(
+        config={}, conn=env.store.conn, forge=Stub(), state=DiscoveryState(),
+        report=lambda *a, **k: None,
+    )  # fmt: skip
+    stored: dict[str, Any] = {}
+    [row] = reader.links(WORK_ID)
+    assert durations.now() is not None
+    reader.read_link(WORK_ID, row, lambda pr_id, changes: stored.update(changes))
+    previous = reader.prev_facts["PR_1"]
+    assert previous is not None and previous["state"] == "open"
+    assert json.loads(stored["facts"])["state"] == "merged"
+
+
+def test_r2_a_link_without_facts_hands_over_none(env: StartEnv) -> None:
+    from ticket_work.discovery import DiscoveryState, Forge, Reader
+    from ticket_work.prlist import parse_item
+
+    add_pending(env)
+    link(env, 1)
+    shown = parse_item(show_doc(1))
+
+    class Stub(Forge):
+        def __init__(self) -> None:
+            pass
+
+        def show(self, ref: str) -> Any:
+            return shown
+
+    reader = Reader(
+        config={}, conn=env.store.conn, forge=Stub(), state=DiscoveryState(),
+        report=lambda *a, **k: None,
+    )  # fmt: skip
+    [row] = reader.links(WORK_ID)
+    reader.read_link(WORK_ID, row, lambda pr_id, changes: None)
+    assert reader.prev_facts == {"PR_1": None}
+
+
+def test_r3_a_future_update_time_never_moves_the_cursor_past_now(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(1, updated_at="2099-01-01T00:00:00Z"), pr(2))
+    )
+    code, _, _ = run_sync(env, capsys)
+    assert code == 0 and cursor(env) == NOW
+    assert attention(env).get("sync_failed") is None
+
+
+def test_r3_a_poisoned_stored_cursor_is_clamped_when_loaded(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    set_cursor(env, "2099-01-01T00:00:00Z")
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1)))
+    run_sync(env, capsys)
+    assert flag(forge_calls(env, "prs")[0], "--updated-since") == "2026-12-07T11:00:00Z"
+
+
+def test_r3_a_list_item_before_1970_is_bad_output(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(1, updated_at="0001-01-01T00:00:00Z")), validate=False
+    )
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and cursor(env) is None
+    assert attention(env)["sync_failed"] == {"step": "discovery", "code": "bad_output"}
+
+
+def test_r4_show_cannot_move_a_link_to_another_host(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, updated_at="2026-12-01T00:00:00Z"))
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, "evil.example/x/y"))
+    before = link_row(env, 1)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and link_row(env, 1) == before
+    assert attention(env)["sync_failed"] == {"step": "read", "code": "bad_output"}
+
+
+def test_r4_show_whose_pr_is_not_its_repository_is_refused(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, updated_at="2026-12-01T00:00:00Z"))
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, pr="host.example/org/other#1"))
+    before = link_row(env, 1)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and link_row(env, 1) == before
+
+
+def test_r4_a_rename_to_another_host_is_refused(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    rename_setup(env)
+    evil = "evil.example/org/new-name"
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(7, evil)), argv_has=("--host",), first=True
+    )
+    env.fakes.respond("forgectl", "show", payload=show_doc(7, evil), argv_has=(f"{evil}#7",))
+    before = link_row(env, 7)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and link_row(env, 7) == before
+    assert attention(env)["sync_failed"] == {"step": "read", "code": "bad_output"}
+    assert not [c for c in forge_calls(env, "show") if c.argv[-1] == f"{evil}#7"]
+
+
+def test_r4_a_second_show_on_another_host_is_refused(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    rename_setup(env)
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(7, NEW)), argv_has=("--host",), first=True
+    )
+    env.fakes.respond(
+        "forgectl", "show", payload=show_doc(7, "evil.example/org/z"), argv_has=(f"{NEW}#7",)
+    )
+    before = link_row(env, 7)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and link_row(env, 7) == before
+
+
+def test_r5_repositories_that_differ_in_case_are_still_linked_and_move_the_cursor(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    shouting = REPO.upper()
+    env.fakes.respond(
+        "forgectl",
+        "prs",
+        payload=prs_doc(pr(1, shouting, updated_at="2026-12-07T11:20:00Z")),
+        validate=False,
+    )
+    code, _, _ = run_sync(env, capsys)
+    assert code == 0 and cursor(env) == "2026-12-07T11:20:00Z"
+
+
+def test_r5_a_per_repository_call_that_lists_only_another_repository_fails(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    set_cursor(env, "2026-12-07T10:00:00Z")
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1, "host.example/org/other")))
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and cursor(env) == "2026-12-07T10:00:00Z"
+    assert attention(env)["sync_failed"] == {"step": "discovery", "code": "bad_output"}
+
+
+def probe_setup(env: StartEnv) -> None:
+    add_pending(env)
+    link(
+        env, 1, facts=facts_of(1, updated_at="2026-11-01T00:00:00Z", read_at="2026-12-07T10:00:00Z")
+    )  # read two hours ago: due, and idle (updated a month ago)
+    old = "2026-11-01T00:00:00Z"
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1, updated_at=old)))
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, updated_at=old))
+
+
+def test_r6_a_failed_idle_probe_is_retried_until_it_succeeds(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe_setup(env)
+    env.fakes.fail_error("forgectl", 12, "network_error", "unreachable", "snapshot")
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and attention(env)["sync_failed"]["step"] == "read"
+    assert json.loads(link_row(env, 1)["facts"])["read_at"] == "2026-12-07T10:00:00Z"
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and len(forge_calls(env, "snapshot")) == 2  # the probe was retried
+    assert attention(env)["sync_failed"]["step"] == "read"
+    snap = copy.deepcopy(sample("forgectl/snapshot/github-open"))
+    snap.update({"pr": f"{REPO}#1", "pr_id": "PR_1", "repo": REPO})
+    env.fakes.respond("forgectl", "snapshot", payload=snap, first=True)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 0 and "sync_failed" not in attention(env)
+    assert json.loads(link_row(env, 1)["facts"])["read_at"] == NOW
+
+
+def test_r6_a_failed_probe_on_a_link_without_facts_leaves_read_at_absent(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(env, 1)
+    old = "2026-11-01T00:00:00Z"
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, updated_at=old))
+    env.fakes.fail_error("forgectl", 12, "network_error", "unreachable", "snapshot")
+    run_sync(env, capsys)
+    assert "read_at" not in json.loads(link_row(env, 1)["facts"])
+    run_sync(env, capsys)
+    assert len(forge_calls(env, "snapshot")) == 2
+
+
+def test_r7_a_host_wide_group_with_a_repository_without_start_is_listed_from_the_beginning(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repos = [f"host.example/org/r{i}" for i in range(6)]
+    rules = "\n".join(f"      - {{match: {{}}, repo: {r}, base: main}}" for r in repos)
+    text = Path(env.cfg).read_text(encoding="utf-8")
+    text = text.replace(f"      - {{match: {{}}, repo: {REPO}, base: main}}", rules)
+    Path(env.cfg).write_text(text, encoding="utf-8")
+    add_pending(env, created="not a time")  # no `created` to start from
+    for repo in repos[:5]:
+        set_cursor(env, "2026-12-07T11:30:00Z", repo)
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    run_sync(env, capsys)
+    [call] = forge_calls(env, "prs")
+    assert flag(call, "--host") == "host.example" and "--updated-since" not in call.argv
+
+
+def test_r9_a_missing_link_is_read_again_even_when_it_looks_merged_and_fresh(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(
+        env, 1, state="missing",
+        facts=facts_of(1, state="merged", read_at="2026-12-07T11:59:00Z"),
+    )  # fmt: skip
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1, state="merged")), validate=False)
+    env.fakes.respond("forgectl", "show", payload=show_doc(1, state="merged"), validate=False)
+    run_sync(env, capsys)
+    assert len(forge_calls(env, "show")) == 1 and link_row(env, 1)["state"] == "linked"
+
+
+def test_r10_a_host_wide_answer_in_the_same_repository_costs_no_second_show(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(env, 3, facts=facts_of(3, updated_at="2026-12-01T00:00:00Z"))
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(3)))
+    env.fakes.fail_error("forgectl", 10, "not_found", "gone", "show")
+    run_sync(env, capsys)
+    assert link_row(env, 3)["state"] == "missing" and len(forge_calls(env, "show")) == 1
+
+
+def wide_board(env: StartEnv, repos: list[str]) -> None:
+    rules = "\n".join(f"      - {{match: {{}}, repo: {r}, base: main}}" for r in repos)
+    text = Path(env.cfg).read_text(encoding="utf-8")
+    text = text.replace(f"      - {{match: {{}}, repo: {REPO}, base: main}}", rules)
+    Path(env.cfg).write_text(text, encoding="utf-8")
+
+
+def test_r11_a_host_wide_group_starts_at_the_oldest_cursor(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repos = [f"host.example/org/r{i}" for i in range(6)]
+    wide_board(env, repos)
+    add_pending(env)  # created 10:00 is the start of the repositories without a cursor
+    set_cursor(env, "2026-12-07T11:30:00Z", repos[0])
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    run_sync(env, capsys)
+    [call] = forge_calls(env, "prs")
+    assert flag(call, "--updated-since") == "2026-12-07T09:00:00Z"
+
+
+def test_r11_a_listing_failure_no_covered_item_uses_goes_to_the_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = "other.example/org/x"
+    text = Path(env.cfg).read_text(encoding="utf-8")
+    line = f"      - {{match: {{}}, repo: {REPO}, base: main}}"
+    extra = f"      - {{match: {{}}, repo: {other}, base: main}}"
+    Path(env.cfg).write_text(text.replace(line, f"{line}\n{extra}"), encoding="utf-8")
+    add_pending(env)
+    env.fakes.respond("forgectl", "prs", payload=prs_doc())
+    env.fakes.fail_error(
+        "forgectl", 12, "network_error", "unreachable", "prs", argv_has=(other,), first=True
+    )
+    code, out, _ = run_sync(env, capsys)
+    assert code == 12
+    errors = [e for e in out["errors"] if e["step"] == "discovery"]
+    assert errors and all(e["work_id"] is None for e in errors)
+    assert "sync_failed" not in attention(env)
+
+
+def test_r12_exit_twelve_with_items_and_complete_true_is_still_incomplete(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(1), complete=True), code=12, validate=False
+    )
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and cursor(env) is None
+    assert [flag(c, "--state") for c in forge_calls(env, "prs")] == [
+        "all",
+        "open",
+        "closed",
+        "merged",
+    ]
+    assert attention(env)["sync_failed"] == {"step": "discovery", "code": "incomplete"}
+
+
+def test_r13_a_snapshot_older_than_updated_at_keeps_updated_at_as_activity(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe_setup(env)
+    snap = copy.deepcopy(sample("forgectl/snapshot/github-open"))
+    snap.update({"pr": f"{REPO}#1", "pr_id": "PR_1", "repo": REPO})
+    snap["head"]["pushed_at"] = "2026-10-01T08:00:00Z"
+    env.fakes.respond("forgectl", "snapshot", payload=snap)
+    run_sync(env, capsys)
+    assert json.loads(link_row(env, 1)["facts"])["activity_at"] == "2026-11-01T00:00:00Z"
+
+
+def test_r13_a_rename_whose_second_show_is_gone_rewrites_nothing(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    rename_setup(env)
+    env.fakes.respond(
+        "forgectl", "prs", payload=prs_doc(pr(7, NEW)), argv_has=("--host",), first=True
+    )
+    env.fakes.fail_error(
+        "forgectl", 10, "not_found", "gone", "show", argv_has=(f"{NEW}#7",), first=True
+    )
+    run_sync(env, capsys)
+    row = link_row(env, 7)
+    assert row["state"] == "missing" and row["url"] == f"{OLD}#7"
+    assert row["repo_display"] == OLD and row["repo_id"] == "R_kgDOexample7"
+
+
+@pytest.mark.parametrize("field_name", ["head_sha", "draft"])
+def test_r13_a_change_of_one_listed_field_alone_makes_the_link_due(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], field_name: str
+) -> None:
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, read_at="2026-12-07T11:59:00Z"))
+    changed = {"head_sha": {"head": {**pr(1)["head"], "sha": "b" * 40}}, "draft": {"draft": True}}
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1, **changed[field_name])))
+    env.fakes.respond("forgectl", "show", payload=show_doc(1))
+    run_sync(env, capsys)
+    assert len(forge_calls(env, "show")) == 1
+
+
+def test_r14_a_link_read_exactly_the_reread_interval_ago_is_due(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_pending(env)
+    link(env, 1, facts=facts_of(1, read_at="2026-12-07T11:00:00Z"))
+    env.fakes.respond("forgectl", "prs", payload=prs_doc(pr(1)))
+    env.fakes.respond("forgectl", "show", payload=show_doc(1))
+    run_sync(env, capsys)
+    assert len(forge_calls(env, "show")) == 1

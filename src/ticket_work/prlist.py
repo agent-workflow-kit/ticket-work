@@ -27,7 +27,7 @@ REPO_RE: Final = re.compile(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
 BRANCH_RE: Final = re.compile(r"[A-Za-z0-9._/@+-]{1,255}")
 SHA_RE: Final = re.compile(r"[0-9a-f]{7,64}")
 _TS_RE: Final = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:(?:[0-5][0-9]|60)(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
 )
 
 
@@ -36,10 +36,13 @@ class BadOutput(Exception):
 
 
 def parse_ts(value: object) -> datetime | None:
-    """An RFC 3339 timestamp (``Z`` or an offset, optional fraction) as UTC, else ``None``."""
+    """An RFC 3339 timestamp (``Z`` or an offset, optional fraction, lower-case ``t``/``z`` and the
+    leap second ``:60`` accepted as the pinned ``ts`` pattern allows them) as UTC, else ``None``."""
     if not isinstance(value, str) or len(value) > 40 or _TS_RE.fullmatch(value) is None:
         return None
-    text = value
+    text = value.upper()
+    if text[17:19] == "60":  # a leap second counts as the last second of the minute
+        text = f"{text[:17]}59{text[19:]}"
     if "." in text:  # datetime.fromisoformat takes at most 6 fraction digits on 3.10
         head, _, tail = text.partition(".")
         digits = re.match(r"[0-9]+", tail)
@@ -53,9 +56,11 @@ def parse_ts(value: object) -> datetime | None:
 
 
 def norm_ts(value: object) -> str | None:
-    """The store's timestamp form of ``value``, or ``None``."""
+    """The store's timestamp form of ``value``, or ``None`` (also for a year before 1970)."""
     moment = parse_ts(value)
-    return None if moment is None else durations.format_ts(moment)
+    if moment is None or moment.year < 1970:  # a stored timestamp is zero-padded and sane
+        return None
+    return durations.format_ts(moment)
 
 
 def _obj(value: object) -> Mapping[str, Any]:

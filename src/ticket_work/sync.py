@@ -147,6 +147,8 @@ class _ItemRun:
     artifact_code: str = "artifact_invalid"
     job_known: bool = False  # the job was read in this pass
     job_held: str | None = None  # the hold reason of a held job
+    # pr_id -> the facts stored before this pass's read (None: none stored); todo(#36): the events
+    prev_facts: dict[str, dict[str, Any] | None] = field(default_factory=lambda: {})
 
 
 @dataclass
@@ -914,6 +916,8 @@ class Sync:
                 reader.read_link(
                     work_id, link, lambda pr_id, changes, link=link: write(pr_id, changes, link)
                 )
+            if reader.prev_facts:
+                ps.item(work_id).prev_facts.update(reader.prev_facts)
 
     def _read_claims(self, ps: _Pass, item: sqlite3.Row, lease: Lease) -> None:
         """The host check of the artifact claims (no forgectl call)."""

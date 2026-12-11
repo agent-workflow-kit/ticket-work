@@ -136,3 +136,26 @@ def test_newest_activity_ignores_null_and_unreadable_values() -> None:
     assert prlist.newest_activity({}) is None
     with pytest.raises(BadOutput):
         prlist.newest_activity([])
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-10-02t08:30:00z", "2026-10-02T08:30:00Z"),
+        ("2026-10-02T08:30:60Z", "2026-10-02T08:30:59Z"),
+        ("2026-10-02T23:59:60.5+02:00", "2026-10-02T21:59:59Z"),
+        ("0001-01-01T00:00:00Z", None),
+        ("1969-12-31T23:59:59Z", None),
+        ("2026-10-02T08:30:61Z", None),
+    ],
+)
+def test_the_pinned_timestamp_pattern_is_accepted_and_sane_years_are_required(
+    raw: str, expected: str | None
+) -> None:
+    assert prlist.norm_ts(raw) == expected
+
+
+def test_a_list_item_with_a_lower_case_timestamp_still_parses() -> None:
+    doc = sample("prs/github-open")
+    doc["items"].append(item(updated_at="2026-10-02t08:30:60z"))
+    assert prlist.parse_listing(doc).items[-1].updated_at == "2026-10-02T08:30:59Z"

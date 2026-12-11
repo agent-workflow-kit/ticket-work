@@ -150,13 +150,15 @@ def _failure(report: Report, work_id: str | None, exc: Exception, where: str) ->
 
 
 def load_cursors(conn: sqlite3.Connection) -> dict[str, str]:
+    """The stored cursors, none later than the run clock (a poisoned store is healed on load)."""
+    clock = durations.format_ts(durations.now())
     cursors: dict[str, str] = {}
     for key, value in conn.execute(
         "SELECT key, value FROM meta WHERE key LIKE ?", (CURSOR_META + "%",)
     ):
         stamp = norm_ts(value)
         if stamp is not None:
-            cursors[str(key)[len(CURSOR_META) :]] = stamp
+            cursors[str(key)[len(CURSOR_META) :]] = min(stamp, clock)
     return cursors
 
 
@@ -226,6 +228,7 @@ def discover(
     if not mapped:
         return state
     cursors = load_cursors(conn)
+    clock = durations.format_ts(durations.now())
     starts = {repo: cursors.get(repo) or _oldest_created(rows, boards, repo) for repo in mapped}
     new_cursors: dict[str, str] = {}
     done: set[str] = set()
@@ -235,8 +238,9 @@ def discover(
         host = host_of(repo)
         group = [r for r in mapped if host_of(r) == host] if host in wide_hosts else [repo]
         done.update(group)
-        known = [s for s in (starts[r] for r in group) if s is not None]
-        since = _since(min(known), overlap) if known else None
+        known = [starts[r] for r in group]
+        # a repository with no start has to be listed from the beginning: the group then has none
+        since = _since(min(s for s in known if s is not None), overlap) if all(known) else None
         base = ["--host", host] if host in wide_hosts else ["--repo", repo]
         base += ["--author", "me"]
         try:
@@ -245,8 +249,18 @@ def discover(
             state.failed.update(group)
             _failure(_attributed(report, rows, group), None, exc, "prs")
             continue
-        wanted = set(group)
-        kept = [i for i in items if i.repo in wanted]
+        wanted = {r.casefold() for r in group}
+        kept = [i for i in items if i.repo.casefold() in wanted]
+        if items and not kept and host not in wide_hosts:
+            # forgectl was asked for this repository only: an answer about others is not usable
+            state.failed.update(group)
+            _failure(
+                _attributed(report, rows, group),
+                None,
+                BadOutput("prs listed no pull request of the repository asked for"),
+                "prs",
+            )
+            continue
         for item in kept:
             state.items[item.pr_id] = item
         if not complete:
@@ -260,9 +274,14 @@ def discover(
             continue
         state.complete.update(group)
         for repo_name in group:
-            newest = max((i.updated_at for i in kept if i.repo == repo_name), default=None)
-            if newest is not None and (cursors.get(repo_name) or "") < newest:
-                new_cursors[repo_name] = newest
+            newest = max(
+                (i.updated_at for i in kept if i.repo.casefold() == repo_name.casefold()),
+                default=None,
+            )
+            if newest is not None:
+                newest = min(newest, clock)  # a future update time never moves the cursor past now
+                if (cursors.get(repo_name) or "") < newest:
+                    new_cursors[repo_name] = newest
     if store_cursors is not None and new_cursors:
         store_cursors(new_cursors)
     return state
@@ -347,6 +366,9 @@ class Reader:
         self.idle = _duration(config, "pr_idle_after", DEFAULT_IDLE)
         self.overlap = _duration(config, "overlap", DEFAULT_OVERLAP)
         self.cursors = load_cursors(conn)
+        # pr_id -> the facts stored before this read (None: the link had none), for each link read
+        # in this run. todo(#36): derive the events from these and the facts stored by the read.
+        self.prev_facts: dict[str, dict[str, Any] | None] = {}
 
     def links(self, work_id: str) -> list[sqlite3.Row]:
         cursor = self.conn.execute(
@@ -389,6 +411,7 @@ class Reader:
                 changes["state"] = "missing"
                 found = self._renamed(link)
                 if found is not None:
+                    self._check_identity(link, found)
                     changes.update(url=found.pr, repo_display=found.repo, repo_id=found.repo_id)
                     item = self.forge.show(found.pr)
                     if item is None:
@@ -396,16 +419,37 @@ class Reader:
             if item is not None:
                 if item.pr_id != pr_id:
                     raise BadOutput("forgectl showed another pull request than asked")
+                self._check_identity(link, item)
                 changes["state"] = "linked"
                 changes.update(self._refresh(work_id, link, item))
         except (LowerFailure, BadOutput) as exc:
             _failure(self.report, work_id, exc, "show")
             return
+        if "facts" in changes:
+            self.prev_facts[pr_id] = _json_dict(link["facts"])
         write(pr_id, changes)
+
+    @staticmethod
+    def _stored_repo(link: sqlite3.Row) -> str:
+        shown = link["repo_display"]
+        if isinstance(shown, str) and shown:
+            return shown
+        ref = link["url"] if isinstance(link["url"], str) else ""
+        return ref.partition("#")[0]
+
+    def _check_identity(self, link: sqlite3.Row, item: PrItem) -> None:
+        """A ``show`` or rename answer is used only when its ``pr`` is ``<repo>#<number>`` and its
+        repository is on the host the link is stored on (a rename or a move stays on its host)."""
+        number = item.pr[len(item.repo) + 1 :]
+        if not item.pr.startswith(item.repo + "#") or not number.isdigit():
+            raise BadOutput("forgectl answered with a pull request reference of another repository")
+        if host_of(item.repo) != host_of(self._stored_repo(link)):
+            raise BadOutput("forgectl answered with a repository on another host")
 
     def _refresh(self, work_id: str, link: sqlite3.Row, item: PrItem) -> dict[str, Any]:
         stored = _json_dict(link["facts"]) or {}
         activity: str | None = item.updated_at
+        probe_failed = False
         updated = parse_ts(item.updated_at)
         if (
             item.state == "open"
@@ -417,13 +461,18 @@ class Reader:
                 newest = self.forge.snapshot(item.pr)
             except (LowerFailure, BadOutput) as exc:
                 _failure(self.report, work_id, exc, "snapshot")
+                probe_failed = True
                 kept = norm_ts(stored.get("activity_at"))
                 activity = max(filter(None, (kept, item.updated_at)))
             else:
                 if newest is not None and newest > updated:
                     activity = durations.format_ts(newest)
         facts = facts_of(item, activity_at=activity)
-        facts["read_at"] = durations.format_ts(durations.now())
+        if not probe_failed:
+            facts["read_at"] = durations.format_ts(durations.now())
+        elif isinstance(stored.get("read_at"), str):
+            # a failed probe leaves the link due, so the next run tries the probe again
+            facts["read_at"] = stored["read_at"]
         out: dict[str, Any] = {"facts": json.dumps(facts, sort_keys=True, separators=(",", ":"))}
         if item.pr != link["url"]:
             out["url"] = item.pr
@@ -433,6 +482,26 @@ class Reader:
             out["repo_id"] = item.repo_id
         return out
 
+    def _lookup_start(self, host: str, link: sqlite3.Row) -> str | None:
+        """The oldest of the cursor-derived start and the last known ``updated_at`` of the missing
+        links on ``host`` (this one included): an idle pull request older than the cursor is still
+        listed. Computed once, before the first lookup of the run."""
+        known = [v for r, v in self.cursors.items() if host_of(r) == host]
+        starts = [min(known) if known else norm_ts(link["created"])]
+        cursor = self.conn.execute(
+            "SELECT facts, created, repo_display, url FROM links WHERE state = 'missing'"
+        )
+        cursor.row_factory = sqlite3.Row
+        rows = cursor.fetchall()
+        for other in (link, *rows):
+            stored = other["repo_display"] or str(other["url"] or "").partition("#")[0]
+            if host_of(str(stored)) != host:
+                continue
+            facts = _json_dict(other["facts"]) or {}
+            starts.append(norm_ts(facts.get("updated_at")) or norm_ts(other["created"]))
+        found = [s for s in starts if s is not None]
+        return min(found) if found else None
+
     def _renamed(self, link: sqlite3.Row) -> PrItem | None:
         """One host-wide listing per host and run, matched by ``pr_id``: the pull request under
         another repository name (a rename or a move), or ``None``."""
@@ -441,10 +510,8 @@ class Reader:
         if not host:
             return None
         if host not in self.state.hostwide:
-            known = [v for r, v in self.cursors.items() if host_of(r) == host]
-            start = min(known) if known else norm_ts(link["created"])
             try:
-                since = _since(start, self.overlap)
+                since = _since(self._lookup_start(host, link), self.overlap)
                 tail = ["--updated-since", since] if since is not None else []
                 listing = self.forge.prs(
                     [
