@@ -11,7 +11,17 @@ from pathlib import Path
 import pytest
 
 from tests.helpers import ROOT, assert_golden, isolated_env, run_cli, validate_against
+from ticket_work import cli
 from ticket_work.cli import UsageError, build_parser, main, parse_arguments
+
+
+@pytest.fixture(autouse=True)
+def _link_commands_are_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise the argument grammar and the not-implemented stub with ``link`` and
+    ``unlink``; the real commands are tested in ``test_linkcmd.py``."""
+    monkeypatch.setitem(cli.HANDLERS, "link", cli._not_implemented)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setitem(cli.HANDLERS, "unlink", cli._not_implemented)  # pyright: ignore[reportPrivateUsage]
+
 
 # One valid invocation per documented command form (docs/interface.md, Commands).
 VALID_INVOCATIONS: list[list[str]] = [

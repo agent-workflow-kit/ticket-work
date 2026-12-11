@@ -4,8 +4,9 @@ run, per-item failure isolation and the attention set.
 What this module owns (#33): the lease and its rerun, Expiry, Repair, Claims, Agents, Jobs, the
 attention set (step 12) and the outbox delivery, the report and the exit code, and (#34) the
 Discovery and Read steps (``discovery.py``). The steps that other issues own are called in their
-place in the order through methods that do nothing yet, each marked ``TODO(#N)``: linking by tier
-in Read (#35), Stale flags (#38), Rules (#36, with the multi-plan dialog) and Cleanup (#37).
+place in the order through methods that do nothing yet, each marked ``TODO(#N)``: Stale
+flags (#38), Rules (#36, with the multi-plan dialog) and Cleanup (#37). Linking by tier (#35) is
+part of Read (``linking.py``).
 
 Rules the code keeps:
 
@@ -38,6 +39,7 @@ from . import (
     bundle,
     discovery,
     durations,
+    linking,
     outbox,
     pending,
     prompt,
@@ -869,17 +871,23 @@ class Sync:
                 )
 
     def _read(self, ps: _Pass) -> None:
-        """Step 8: ``forgectl show`` of the linked pull requests and the host check of the
-        artifact claims. TODO(#35): ``show`` of the claims on mapped hosts and linking by tier."""
+        """Step 8: ``forgectl show`` of the linked pull requests, the host check of the artifact
+        claims and linking by tier (``linking``: ``claimed``, ``branch``, ``title``)."""
         state = ps.listing or discovery.DiscoveryState()
         forge = discovery.Forge(self.svc.gateway)
+        whoami = linking.WhoAmI(self.svc.gateway)  # one answer per host and run
         for row in discovery.covered_rows(self._rows(ps)):
             work_id = str(row["id"])
             with self._isolated(ps, "read", work_id):
-                self._read_item(ps, work_id, state, forge)
+                self._read_item(ps, work_id, state, forge, whoami)
 
     def _read_item(
-        self, ps: _Pass, work_id: str, state: discovery.DiscoveryState, forge: discovery.Forge
+        self,
+        ps: _Pass,
+        work_id: str,
+        state: discovery.DiscoveryState,
+        forge: discovery.Forge,
+        whoami: linking.WhoAmI,
     ) -> None:
         with self._item_lease(ps, work_id) as lease:
             if lease is None:
@@ -918,6 +926,20 @@ class Sync:
                 )
             if reader.prev_facts:
                 ps.item(work_id).prev_facts.update(reader.prev_facts)
+            linker = linking.Linker(
+                conn=self.conn,
+                transaction=lambda: self.store.transaction(lease),
+                gateway=self.svc.gateway,
+                forge=forge,
+                whoami=whoami,
+                config=self.svc.config.data,
+                actor=self.svc.actor,
+                decision_ids=self.svc.decision_ids,
+                state_dir=self.svc.state_dir,
+                report=self._report(ps, "read"),
+            )
+            if linker.run_item(work_id, state).changed:
+                ps.item(work_id).touched = True
 
     def _read_claims(self, ps: _Pass, item: sqlite3.Row, lease: Lease) -> None:
         """The host check of the artifact claims (no forgectl call)."""
@@ -1039,16 +1061,18 @@ class Sync:
         if facts is not None and not facts.agent_missing:
             clears = facts.live is True or facts.last_outcome == "done"
             blocked = attention.agent_blocked(facts)
+            no_pr = facts.last_outcome == "done" and not self._has_pr(str(item["id"]))
             failed = attention.agent_failed(
                 facts,
                 phase,
                 artifact_code=run.artifact_code,
-                no_pr_after_done=False,  # TODO(#35): no pull request after ``done``
+                no_pr_after_done=no_pr,
             )
             if blocked is not None or clears:
                 holds["agent_blocked"] = blocked
             if failed is not None or clears:
                 holds["agent_failed"] = failed
+        holds["candidate_link"] = linking.candidate_hold(self.conn, str(item["id"]))
         if run.job_known:
             if run.job_held is not None and item["last_report"] is None:
                 existing = {
@@ -1063,6 +1087,14 @@ class Sync:
             elif run.job_held is None or item["last_report"] is not None:
                 holds["job_held"] = None
         return holds
+
+    def _has_pr(self, work_id: str) -> bool:
+        """Whether a pull request is linked (``linked`` or ``missing``; a candidate or an ignored
+        one is none): the ``no pull request after done`` part of ``agent_failed``."""
+        found = self.conn.execute(
+            "SELECT 1 FROM links WHERE work_id = ? AND state IN ('linked', 'missing')", (work_id,)
+        ).fetchone()
+        return found is not None
 
     def _hooks(self, ps: _Pass) -> None:
         """The outbox rows that no per-item section delivered (Expiry and Claims write some)."""

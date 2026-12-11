@@ -374,6 +374,11 @@ def _links(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
     return links
 
 
+def link_objects(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
+    """The ``link`` objects of a work item (every state), as ``show`` prints them."""
+    return _links(conn, work_id)
+
+
 def _events(conn: sqlite3.Connection, work_id: str) -> list[dict[str, Any]]:
     return [
         {

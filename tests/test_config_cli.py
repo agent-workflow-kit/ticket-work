@@ -120,9 +120,7 @@ def test_validate_is_not_blocked_by_an_invalid_config(
 
 
 def test_valid_config_reaches_the_handler(good: str, capsys: pytest.CaptureFixture[str]) -> None:
-    code, envelope = run(
-        capsys, "--config", good, "--actor", "human:sam", "unlink", "PROJ-1", "host/g/p#1"
-    )
+    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "cron", "install")
     assert code == 1 and reason(envelope) == "not_implemented"
 
 
@@ -187,7 +185,7 @@ def test_yes_with_a_human_actor_passes_without_a_terminal(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, envelope = run(
-        capsys, "--config", good, "--actor", "human:sam", "--yes", "unlink", "K-1", "x"
+        capsys, "--config", good, "--actor", "human:sam", "--yes", "cron", "install"
     )
     assert code == 1 and reason(envelope) == "not_implemented"
 
@@ -206,10 +204,9 @@ def test_human_only_commands_refuse_an_auto_actor(
     code, envelope = run(capsys, "--config", good, *command)
     assert code == 2 and reason(envelope) == "human_only"
     code, envelope = run(capsys, "--config", good, "--actor", "human:sam", *command)
-    # prune --item (#21) is implemented: no state directory means no such work item.
-    expected = 10 if command[0] == "prune" else 1
-    assert code == expected
-    assert reason(envelope) == (None if command[0] == "prune" else "not_implemented")
+    # prune --item (#21), link and unlink (#35) are implemented: no state directory means no such
+    # work item.
+    assert code == 10 and reason(envelope) is None
 
 
 def test_prune_without_item_needs_no_human(good: str, capsys: pytest.CaptureFixture[str]) -> None:
@@ -336,7 +333,7 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
     # subprocess.run kills exactly the child it started (by its own handle) when the timeout hits.
     try:
         child = subprocess.run(
-            [sys.executable, "-m", "ticket_work", "--json", "unlink", "PROJ-1", "x", "--yes"],
+            [sys.executable, "-m", "ticket_work", "--json", "cron", "install", "--yes"],
             stdin=slave,
             stderr=slave,
             stdout=subprocess.PIPE,
