@@ -719,10 +719,14 @@ def test_an_artifact_claim_on_an_unmapped_host_is_rejected_without_a_forgectl_ca
     row = env.row()
     assert row is not None
     verdicts = {p["url"]: p["verdict"] for p in json.loads(row["last_artifact"])["prs"]}
-    assert verdicts[mine] == "unverified" and verdicts[theirs] == "rejected"
+    assert verdicts[theirs] == "rejected"
+    assert verdicts[mine] == "rejected"  # show (the default sample) is not the claimed pull request
     rejected = json.loads(row["rejected_claims"])
-    assert {"url": theirs, "why": "repo_not_mapped"} in rejected and len(rejected) == 2
-    assert all(c.command != ("show",) for c in env.fakes.calls("forgectl"))  # TODO(#35) owns show
+    assert {"url": theirs, "why": "repo_not_mapped"} in rejected and len(rejected) == 3
+    # only the claim on the mapped host reached show, and only in the normalized form
+    assert [c.argv[-1] for c in env.fakes.calls("forgectl") if c.command == ("show",)] == [
+        f"{REPO}#4"
+    ]
     before = dump(env)
     run_sync(env, capsys)
     assert dump(env) == before  # idempotent: a rejected claim is not judged again

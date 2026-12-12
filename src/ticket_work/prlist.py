@@ -3,9 +3,11 @@ idle signal of ``snapshot --no-bodies`` (docs/interface.md, Discovery and read).
 
 Everything here is untrusted forge output (titles, branch names, ids). Pure: no I/O. A value that
 does not fit the closed grammar makes the whole answer ``BadOutput`` (a caller treats it as a
-failed lower call and keeps its old state); text that is not needed (the title, the body, labels)
-is never read. Ids and display strings are checked against the grammars of ``schemas/defs.json``
-because they later reach argv (``show <pr>``) and the store.
+failed lower call and keeps its old state); the body and the labels are never read. The title
+and the author login are read only for the linking tiers (#35): the title is cut and never stored,
+printed or passed on, and the login is compared with the login of ``forgectl whoami``. Ids and
+display strings are checked against the
+grammars of ``schemas/defs.json`` because they later reach argv (``show <pr>``) and the store.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ PR_REF_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#@+=,%~-]{0,1022}")
 PR_ID_RE: Final = re.compile(r"[A-Za-z0-9:/_=-]{1,128}")
 REPO_RE: Final = re.compile(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
 BRANCH_RE: Final = re.compile(r"[A-Za-z0-9._/@+-]{1,255}")
+LOGIN_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+\[\]-]{0,127}")
+MAX_TITLE: Final = 2048
 SHA_RE: Final = re.compile(r"[0-9a-f]{7,64}")
 _TS_RE: Final = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:(?:[0-5][0-9]|60)(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
@@ -92,6 +96,9 @@ class PrItem:
     created_at: str | None
     updated_at: str
     merged_head_sha: str | None = None
+    title: str | None = None  # untrusted text, cut to ``MAX_TITLE``; only matched against keys
+    author: str | None = None  # the login of the author when it fits ``LOGIN_RE``
+    merged_at: str | None = None
 
 
 def parse_item(raw: object) -> PrItem:
@@ -112,6 +119,7 @@ def parse_item(raw: object) -> PrItem:
     head, base = _obj(data.get("head")), _obj(data.get("base"))
     fork = head.get("is_fork")
     merged_sha = data.get("merged_head_sha")
+    title = data.get("title")
     return PrItem(
         pr=pr,
         pr_id=pr_id,
@@ -126,6 +134,9 @@ def parse_item(raw: object) -> PrItem:
         created_at=norm_ts(data.get("created_at")),
         updated_at=updated,
         merged_head_sha=_matching(merged_sha, SHA_RE),
+        title=title[:MAX_TITLE] if isinstance(title, str) else None,
+        author=_matching(_obj(data.get("author")).get("login"), LOGIN_RE),
+        merged_at=norm_ts(data.get("merged_at")),
     )
 
 

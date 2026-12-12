@@ -26,7 +26,7 @@ from tests.jobfix import (
 from tests.repairfix import YOUNG, agent_ran, build, dead_pid, foreground_marker, no_agent
 from tests.restorefix import live, revert_plans
 from tests.startfix import WORK_ID, StartEnv, make_env, sample
-from tests.storefix import add_item, add_pending
+from tests.storefix import add_item, add_link, add_pending
 from tests.test_sync import arm_job, attention, claims_of, run_sync, with_agent, write_calls
 from ticket_work import attention_store, claims, outbox, pending, repair, restore, sync
 from ticket_work.leases import Lease, Leases
@@ -667,6 +667,12 @@ def test_agent_failed_stays_until_a_valid_artifact_and_the_artifact_is_stored_on
                     runs=[run_entry(outcome)])  # fmt: skip
     done["agent"]["last_outcome"] = "done"
     env.fakes.respond("agent-spawn", "show", payload=done, first=True)
+    # a pull request exists (no_pr otherwise); merged facts, so that Read has nothing to ask
+    merged = {"state": "merged", "draft": False, "head_sha": None, "head_ref": None}
+    merged.update(base_ref="main", is_fork=False, merged_head_sha=None, updated_at=YOUNG)
+    merged.update(activity_at=YOUNG)
+    add_link(env.store, WORK_ID, "p1", state="linked", facts=json.dumps(merged))
+    env.store.conn.commit()
     code, _, _ = run_sync(env, capsys)
     row = env.row()
     assert code == 0 and "agent_failed" not in attention(env)

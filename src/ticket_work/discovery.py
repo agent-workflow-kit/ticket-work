@@ -3,8 +3,9 @@
 Discovery lists the user's pull requests per mapped repository (``forgectl prs``) with a cursor per
 repository; Read refreshes the stored facts of the linked pull requests (``forgectl show``, and
 ``snapshot --no-bodies`` for the idle signal) and checks the hosts of the agent's artifact claims.
-Linking by tier belongs to #35 and the stale flags to #38: this module stores facts and nothing else
-about a link, and hands the listing to later steps through ``DiscoveryState``.
+Linking by tier is ``linking`` (#35) and the stale flags belong to #38: this module stores
+facts and nothing else about a link, and hands the listing to later steps through
+``DiscoveryState``.
 
 Rules the code keeps:
 
@@ -469,6 +470,8 @@ class Reader:
                 if newest is not None and newest > updated:
                     activity = durations.format_ts(newest)
         facts = facts_of(item, activity_at=activity)
+        if item.state == "merged" and item.merged_at is not None:
+            facts["merged_at"] = item.merged_at  # internal, for the landing rule (``linking``)
         if not probe_failed:
             facts["read_at"] = durations.format_ts(durations.now())
         elif isinstance(stored.get("read_at"), str):
@@ -554,7 +557,7 @@ def reject_unmapped_claims(
 
     An ``unverified`` url whose host (the whole authority, lower case) is not the host of a
     repository the board maps becomes ``rejected`` (``why: repo_not_mapped``) without a forgectl
-    call. TODO(#35): ``forgectl show`` of the others and the ``claimed`` tier."""
+    call; ``linking`` shows the others and applies the ``claimed`` tier."""
     prs = artifact.get("prs")
     if not isinstance(prs, list):
         return None

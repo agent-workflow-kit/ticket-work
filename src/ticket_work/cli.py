@@ -22,6 +22,7 @@ from . import (
     autoscan,
     job,
     jobspec,
+    linkcmd,
     pending,
     pendingcmd,
     prune,
@@ -651,6 +652,25 @@ def _stop_command(args: argparse.Namespace) -> int:
 
 
 HANDLERS["stop"] = _stop_command
+
+
+def _link_command(args: argparse.Namespace) -> int:
+    """``link KEY PR`` and ``unlink KEY PR``: commands on an existing store."""
+    services = build_start_services(args, args.context, create=False)
+    try:
+        if services.store is None:
+            readside.parse_typed_key(args.key)  # a value that is not a key is exit 2, not exit 10
+            return _print_failure(readside.not_found("work item"), as_json=args.json)
+        request = linkcmd.LinkRequest(key=args.key, pr=args.pr, dry_run=args.dry_run)
+        runner = linkcmd.Link if args.command == "link" else linkcmd.Unlink
+        return _run_runner(lambda: runner(services, request).run(), args)
+    finally:
+        if services.store is not None:
+            services.store.close()
+
+
+HANDLERS["link"] = _link_command
+HANDLERS["unlink"] = _link_command
 
 
 def _sync_command(args: argparse.Namespace) -> int:
