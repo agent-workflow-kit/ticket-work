@@ -33,6 +33,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 from . import attention, attention_store, linking, outbox, pending, statusmap, workstore
+from . import confirm as confirm_module
 from .attention import Hold, Trigger
 from .events import (
     PR_EVENT_ORDER,
@@ -47,14 +48,16 @@ from .events import (
 )
 from .hook_payloads import build_payload
 from .leases import Lease
+from .pendingcmd import renew_claim
 from .rulewrite import SNAKE_RE, Deferred, RuleResult, RuleWriter, is_final
 from .scope import ACTIVE
-from .start import Failure, Services
+from .start import Candidate, Failure, Services
 from .startseams import Verdict
 
 PR_STATES: Final = ("open", "closed", "merged")
-# jobsctl statuses that end a job: any other status (or none) is a job that may still run
-TERMINAL_JOB_STATUSES: Final = frozenset({"failed", "canceled", "succeeded", "done", "completed"})
+# jobsctl statuses that end a job (its status enum: queued, starting, running, held, done, failed,
+# canceled): any other status, known or not, is a job that may still run
+TERMINAL_JOB_STATUSES: Final = frozenset({"failed", "canceled", "done"})
 MAX_PR_IDS: Final = 100
 MERGED_FROM: Final = ("starting", "working", "in_review")
 PR_ORDER: Final = {name: i for i, name in enumerate(PR_EVENT_ORDER)}
@@ -379,36 +382,80 @@ class RulesStep:
                 self._ask(waiting)
 
     def _ask(self, waiting: list[_Eval]) -> None:
-        verdicts = self._dialog(waiting)
+        try:
+            verdicts = self._dialog(waiting)
+        except BaseException:
+            for found in waiting:  # nothing was answered: drop every plan (its body file)
+                for deferred in found.deferred:
+                    found.writer.abandon(deferred)
+            raise
         for found in waiting:
             with self.host.isolated(str(found.item["id"])):
-                for deferred in found.deferred:
-                    verdict = verdicts[id(deferred)]
-                    if verdict is Verdict.PROCEED:
-                        self._record(found, deferred.event, found.writer.finish(deferred))
-                    elif verdict is Verdict.PENDING:
-                        self._record(found, deferred.event, found.writer.to_pending(deferred))
-                    else:  # a no records nothing: the events stay due
-                        found.writer.abandon(deferred)
-                if any(verdicts[id(d)] is not Verdict.DECLINED for d in found.deferred):
-                    self._flush(found)
-                found.deferred.clear()
-                found.postponed.clear()
-                self._finalize(found)
+                self._settle(found, verdicts)
+
+    def _settle(self, found: _Eval, verdicts: dict[int, Verdict]) -> None:
+        """What the answer means for one item: apply, record as pending or drop each plan."""
+        if any(verdicts[id(d)] is Verdict.PROCEED for d in found.deferred) and not self._renewed(
+            found
+        ):
+            # the claim is not ours or could not be checked: nothing is applied, the events stay
+            # due for the next sync, and the skips of this evaluation are not recorded
+            for deferred in found.deferred:
+                found.writer.abandon(deferred)
+            found.deferred.clear()
+            found.postponed.clear()
+            self._finalize(found)
+            return
+        for deferred in found.deferred:
+            verdict = verdicts[id(deferred)]
+            if verdict is Verdict.PROCEED:
+                self._record(found, deferred.event, found.writer.finish(deferred))
+            elif verdict is Verdict.PENDING:
+                self._record(found, deferred.event, found.writer.to_pending(deferred))
+            else:  # a no records nothing: the events stay due
+                found.writer.abandon(deferred)
+        if any(verdicts[id(d)] is not Verdict.DECLINED for d in found.deferred):
+            self._flush(found)
+        found.deferred.clear()
+        found.postponed.clear()
+        self._finalize(found)
+
+    def _renewed(self, found: _Eval) -> bool:
+        """After a yes and before any write: renew and re-verify the claim of the item as ``start``
+        and ``confirm`` do after their dialogs (the leases were held for a while). Not renewed when
+        the item's claim is not held (``cleanup_claim``). A failure is reported as the item's step
+        error; a lost claim releases nothing."""
+        item = self.host.load(str(found.item["id"])) or found.item
+        if item["cleanup_claim"] != "held":
+            return True
+        cand = Candidate(
+            site=str(item["site"]),
+            key=str(item["key"]),
+            work_id=str(item["id"]),
+            claim=None,
+            renewed=None,
+            item=item,
+            restart=False,
+        )
+        try:
+            renew_claim(self.svc, found.lease, cand)
+        except Failure as exc:
+            self._fail(str(item["id"]), exc)
+            return False
+        return True
 
     def _dialog(self, waiting: Sequence[_Eval]) -> dict[int, Verdict]:
         """One dialog for every plan that needs a person (the multi-plan dialog of ``sync``): the
-        verdict of each deferred plan by identity. A policy without the multi-plan dialog is asked
-        plan by plan."""
+        verdict of each deferred plan by identity. A yes applies the plans that were shown (at most
+        ``confirm.MAX_SYNC_PLANS``); the rest become pending records. A policy without the
+        multi-plan dialog is asked plan by plan."""
         deferred = [d for found in waiting for d in found.deferred]
         policy: Any = self.svc.confirmation
         ask = getattr(policy, "decide_sync", None)
         if ask is None:
             return {id(d): policy.decide(d.request) for d in deferred}
-        from .confirm import SyncPlan
-
         views = [
-            SyncPlan(
+            confirm_module.SyncPlan(
                 work_id=str(found.item["id"]),
                 key=str(found.item["key"]),
                 title=str(found.item["title"] or ""),
@@ -420,7 +467,11 @@ class RulesStep:
         ]
         verdict = ask(views)
         assert isinstance(verdict, Verdict)
-        return {id(d): verdict for d in deferred}
+        shown = confirm_module.MAX_SYNC_PLANS
+        return {
+            id(d): Verdict.PENDING if verdict is Verdict.PROCEED and n >= shown else verdict
+            for n, d in enumerate(deferred)
+        }
 
     # --- one item -------------------------------------------------------------------------------
 
@@ -429,7 +480,11 @@ class RulesStep:
         if item is None:
             return None
         phase = str(item["phase"])
-        if phase not in ACTIVE and not self._merged_retry(item):
+        shape: tuple[Event, ...] = ()
+        waiting: tuple[Event, ...] = ()
+        if phase == "merged":
+            shape, waiting = self._merged_view(work_id)
+        if phase not in ACTIVE and not waiting:
             return None
         boards = self.svc.config.data["boards"]
         name = str(item["board"] or "")
@@ -441,14 +496,19 @@ class RulesStep:
         codes = attention_codes(self.conn, work_id)
         if phase in ACTIVE:
             derived = derive(self.conn, item, self.host.inputs(work_id), codes)
-        else:  # a merged item: the stored ``pr_merged`` events that wait for a retry
-            derived = Derived(pr=self._merged_events(work_id))
+            events = derived.all
+            pr_live = derived.pr
+        else:
+            # a merged item: the stored events that wait are due; every stored pull request event
+            # (whatever its outcome) shapes the catch-up chain exactly as in an Active phase
+            derived = Derived(pr=shape)
+            events = waiting
+            pr_live = shape
         report = self.host.report(work_id)
         report.ran = True
         writer = RuleWriter(self.svc, lease, item)
         writer.record_transient = False
         found = _Eval(item, lease, writer, derived, report)
-        events = derived.all
         due = [e for e in events if not is_final(_stored(self.conn, work_id, e))]
         diverged = "ticket_diverged" in codes
         live: str | None = None
@@ -458,17 +518,19 @@ class RulesStep:
             except Failure as exc:  # transient: the events stay due
                 self._fail(work_id, exc)
                 return found
-        pr_live = tuple(e for e in events if e.name in PR_ORDER)
         chain: list[statusmap.Rule] = []
         due_ids = {e.ident for e in due}
         for decision in statusmap.evaluate_due(smap, pr_live, live):
             event = decision.event
+            caught = decision.skip_reason == "caught_up" and decision.rule is not None
             if event.ident not in due_ids:
-                if decision.skip_reason == "caught_up" and decision.rule is not None:
+                if caught and self._widens(work_id, event):
+                    assert decision.rule is not None
                     chain.append(decision.rule)
                 continue
-            self._one(found, smap, event, decision, tuple(chain), live, diverged)
-            if decision.skip_reason == "caught_up" and decision.rule is not None:
+            handled = self._one(found, smap, event, decision, tuple(chain), live, diverged)
+            if caught and handled:
+                assert decision.rule is not None
                 chain.append(decision.rule)
         for event in events:
             if event.name not in PR_ORDER and event.ident in due_ids:
@@ -477,33 +539,49 @@ class RulesStep:
             self._flush(found)
         return found
 
+    def _widens(self, work_id: str, event: Event) -> bool:
+        """Whether a pull request event that is not evaluated now still widens the ``from`` chain
+        of a later one: only when it was applied, is pending (a later event supersedes it) or was
+        caught up. A declined, failed or otherwise skipped event does not: a move that was refused
+        must not let a later event fire from the old status."""
+        row = workstore.load_event(self.conn, work_id, event.name, event.key)
+        if row is None:
+            return False
+        outcome, reason = row["outcome"], row["reason"]
+        return outcome in ("applied", "pending") or (outcome == "skipped" and reason == "caught_up")
+
     def _flush(self, found: _Eval) -> None:
         """Record the skips of this evaluation (they wait for the dialog when a plan does)."""
         for event, record in found.postponed:
             self._record(found, event, record())
         found.postponed.clear()
 
-    def _merged_events(self, work_id: str) -> tuple[Event, ...]:
-        """The ``pr_merged`` events of a merged item that still wait: a reserved row (the item
-        became ``merged`` before the event was evaluated, say after a transient failure) or a
-        retry-on-change outcome."""
+    def _merged_view(self, work_id: str) -> tuple[tuple[Event, ...], tuple[Event, ...]]:
+        """The stored pull request events of a merged item and those of them that still wait: a
+        reserved row (the item became ``merged`` before the event was evaluated, say after a
+        transient failure, a no in the dialog or an expired record), and a ``pr_merged`` with a
+        retry-on-change outcome. Whatever the teardown setting says: cleanup is not decided here."""
         rows = self.conn.execute(
-            "SELECT event_key, outcome, reason FROM events "
-            "WHERE work_id = ? AND event = 'pr_merged' ORDER BY ts, event_key",
+            "SELECT event, event_key, outcome, reason FROM events WHERE work_id = ? "
+            "ORDER BY ts, event_key",
             (work_id,),
         ).fetchall()
-        return tuple(
-            Event("pr_merged", str(key))
-            for key, outcome, reason in rows
-            if outcome is None
-            or outcome == "failed"
-            or (outcome == "skipped" and reason in statusmap.RETRY_SKIP_REASONS)
-        )
-
-    def _merged_retry(self, item: sqlite3.Row) -> bool:
-        """A ``merged`` item whose cleanup is outstanding keeps re-evaluating a retry-on-change
-        ``pr_merged`` event (Events, Teardown: cleanup gating): the gate only opens once it ends."""
-        return str(item["phase"]) == "merged" and item["cleanup_teardown"] in ("pending", "refused")
+        shape: list[Event] = []
+        waiting: list[Event] = []
+        for name, key, outcome, reason in rows:
+            if name not in PR_ORDER:
+                continue
+            event = Event(str(name), str(key))
+            shape.append(event)
+            if outcome is None or (
+                name == "pr_merged"
+                and (
+                    outcome == "failed"
+                    or (outcome == "skipped" and reason in statusmap.RETRY_SKIP_REASONS)
+                )
+            ):
+                waiting.append(event)
+        return tuple(shape), tuple(waiting)
 
     def _one(
         self,
@@ -514,9 +592,10 @@ class RulesStep:
         chain: tuple[statusmap.Rule, ...],
         live: str | None,
         diverged: bool,
-    ) -> None:
+    ) -> bool:
         """One due event: record the skip the catch-up or the rule decided, or hand the rule to
-        the writer."""
+        the writer. Returns whether the event was evaluated now (a retry-on-change outcome whose
+        rule and ticket status did not change is not)."""
         work_id = str(found.item["id"])
         writer = found.writer
         rule = smap.rules.get(event.name)
@@ -528,7 +607,7 @@ class RulesStep:
             statusmap.rule_hash(rule) if rule is not None else None,
             live,
         ):
-            return  # a retry-on-change outcome whose rule and ticket status did not change
+            return False  # a retry-on-change outcome whose rule and ticket status did not change
         skip: tuple[statusmap.Rule | None, str] | None = None
         if rule is not None and rule.confirm != "never" and diverged:
             skip = (rule, "item_diverged")
@@ -543,13 +622,14 @@ class RulesStep:
             found.postponed.append(
                 (event, lambda: writer.record_skip(event, skipped, live, reason))
             )
-            return
+            return True
         assert rule is not None
         outcome = writer.begin(event, rule, yes=self.yes, live=live, caught_up=chain, defer=True)
         if isinstance(outcome, Deferred):
             found.deferred.append(outcome)
-            return
+            return True
         self._record(found, event, outcome)
+        return True
 
     def _record(self, found: _Eval, event: Event, result: RuleResult) -> None:
         """What one evaluation ended as: the report entry, or the failure to plan it again."""
@@ -612,11 +692,25 @@ class RulesStep:
             attention_store.reconcile(
                 conn,
                 work_id,
-                {"rule_failed": rule_failed_hold(conn, work_id, found.derived.all)},
+                {"rule_failed": rule_failed_hold(conn, work_id, self._held_events(conn, found))},
                 actor=self.svc.actor,
                 state_dir=self.svc.state_dir,
             )
         self.host.deliver(found.lease, work_id)
+
+    def _held_events(self, conn: sqlite3.Connection, found: _Eval) -> tuple[Event, ...]:
+        """The events whose recorded outcomes hold ``rule_failed``: those that hold now for an
+        item that is covered, every recorded event of an item that is ``merged`` (a permanent
+        failure of ``pr_opened`` stays after the merge)."""
+        work_id = str(found.item["id"])
+        row = conn.execute("SELECT phase FROM work_items WHERE id = ?", (work_id,)).fetchone()
+        if row is None or row[0] != "merged":
+            return found.derived.all
+        rows = conn.execute(
+            "SELECT event, event_key FROM events WHERE work_id = ? ORDER BY ts, event_key",
+            (work_id,),
+        ).fetchall()
+        return tuple(Event(str(n), str(k)) for n, k in rows)
 
     def _merge_wait(self, conn: sqlite3.Connection, item: sqlite3.Row, found: _Eval) -> None:
         derived = found.derived
@@ -664,9 +758,10 @@ class RulesStep:
             return
         fields: dict[str, Any] = {"phase": target}
         if target == "merged":
-            for event in derived.pr:  # the event stays due while the item is no longer covered
-                if event.name == "pr_merged":
-                    workstore.reserve_event(conn, work_id, event.name, event.key)
+            # every pull request event stays due while the item is no longer covered by the
+            # Active phases, and keeps its place in the catch-up chain of the retry
+            for event in derived.pr:
+                workstore.reserve_event(conn, work_id, event.name, event.key)
             if item["cleanup_teardown"] == "not_needed" and self._teardown_wanted(item):
                 fields["cleanup_teardown"] = "pending"
             attention_store.clear_on(conn, work_id, Trigger.MERGED)

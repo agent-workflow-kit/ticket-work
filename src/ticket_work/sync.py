@@ -781,7 +781,11 @@ class Sync:
             )
         if status in TERMINAL_JOB:
             return _JobView("terminal", status, status)
-        return _JobView("done", status)
+        if status == "done":
+            return _JobView("done", status)
+        # a status that jobsctl's enum does not have (a newer jobsctl): the job may still run, so
+        # it blocks ``pr_merged`` (Events: the agent condition) and is otherwise left alone
+        return _JobView("active", status)
 
     def _job_ended(self, ps: _Pass, item: sqlite3.Row, view: _JobView, lease: Lease) -> None:
         """A terminal failed or canceled job (or a dead foreground run, or a pruned job): restore
@@ -1268,8 +1272,8 @@ class Sync:
 @dataclass(frozen=True)
 class _JobView:
     """What one read of the item's job says. ``state``: ``active`` (queued, starting, running, or
-    a live foreground run), ``held``, ``done`` or ``terminal`` (failed, canceled, pruned or a dead
-    foreground run: ``detail`` names which)."""
+    a live foreground run, or a status that is not known), ``held``, ``done`` or ``terminal``
+    (failed, canceled, pruned or a dead foreground run: ``detail`` names which)."""
 
     state: str
     status: str | None

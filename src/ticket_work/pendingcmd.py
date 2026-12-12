@@ -30,6 +30,7 @@ from . import durations, launchpending, outbox, workstore
 from .audit import Attempt
 from .claims import ClaimError, store_claim
 from .job import parse_snapshot
+from .leases import Lease
 from .pending import PendingEnv, drop_record, end_start, expire_record, is_past
 from .readside import pending_record
 from .rulewrite import RuleWriter
@@ -100,6 +101,36 @@ def env_of(svc: Services) -> PendingEnv:
         gateway=svc.gateway,
         restorer=svc.restorer,
     )
+
+
+def renew_claim(svc: Services, lease: Lease, cand: Candidate) -> None:
+    """Renew the claim of ``cand`` and re-verify it, under the ticket lease the caller holds: a
+    refused renewal tries a new ``claim``, and a refusal of that is ``claim_lost`` (exit 20, the
+    claim is not ours: nothing is released). The renewed claim is stored on the item."""
+    claims = svc.claims
+    assert claims is not None
+    try:
+        result = claims.claim(cand.site, cand.key, renew=True, work_id=cand.work_id)
+        if not result.held:
+            if result.status != "refused":
+                raise Start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
+            result = claims.claim(cand.site, cand.key, work_id=cand.work_id)
+            if result.status == "refused":
+                raise _refusal(
+                    "claim_lost",
+                    "the claim on the ticket cannot be taken again",
+                    {"lower_reason": result.reason or "refused"},
+                )
+            if not result.held:
+                raise Start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
+    except ClaimError as exc:
+        raise Failure.own(2, "invalid_argument", str(exc), reason="invalid_argument") from exc
+    if result.claim is None:
+        raise Start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
+    cand.claim = result.claim
+    assert svc.store is not None
+    with svc.store.transaction(lease) as conn:
+        store_claim(conn, cand.work_id, result.claim)
 
 
 class _Command:
@@ -537,32 +568,10 @@ class Confirm(_Command):
         return self._apply(row, prep, cand, start)
 
     def _renew_claim(self, start: Start, cand: Candidate) -> None:
-        """Live re-check: the claim (a refused renewal tries a new ``claim``; a refusal of that is
-        ``claim_lost``)."""
-        claims = self.svc.claims
-        assert claims is not None
-        try:
-            result = claims.claim(cand.site, cand.key, renew=True, work_id=cand.work_id)
-            if not result.held:
-                if result.status != "refused":
-                    raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
-                result = claims.claim(cand.site, cand.key, work_id=cand.work_id)
-                if result.status == "refused":
-                    raise _refusal(
-                        "claim_lost",
-                        "the claim on the ticket cannot be taken again",
-                        {"lower_reason": result.reason or "refused"},
-                    )
-                if not result.held:
-                    raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
-        except ClaimError as exc:
-            raise Failure.own(2, "invalid_argument", str(exc), reason="invalid_argument") from exc
-        if result.claim is None:
-            raise start._claim_failure(result)  # pyright: ignore[reportPrivateUsage]
-        cand.claim = result.claim
-        assert self.svc.store is not None
-        with self.svc.store.transaction(self.lease) as conn:
-            store_claim(conn, cand.work_id, result.claim)
+        """Live re-check: the claim (see ``renew_claim``)."""
+        del start
+        assert self.lease is not None
+        renew_claim(self.svc, self.lease, cand)
 
     def _recheck_failed(self, row: sqlite3.Row, failure: Failure, *, release: bool = True) -> None:
         """A permanent refusal of a live re-check (exit 20 with a reason of ``PERMANENT_REASONS``)

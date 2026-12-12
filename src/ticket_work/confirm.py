@@ -163,7 +163,10 @@ def render_sync_dialog(plans: Sequence[SyncPlan]) -> str:
         else:
             lines.append("    changes:    none")
     if len(plans) > MAX_SYNC_PLANS:
-        lines.append(f"  ... and {len(plans) - MAX_SYNC_PLANS} more plan(s)")
+        lines.append(
+            f"  ... and {len(plans) - MAX_SYNC_PLANS} more plan(s): a yes does not apply them, "
+            "they become pending confirmations"
+        )
     lines.append(QUESTION)
     return "\n".join(lines)
 
@@ -266,8 +269,9 @@ class TtyConfirmation:
 
     def decide_sync(self, plans: Sequence[SyncPlan]) -> Verdict:
         """One dialog for every plan a human ``sync`` has to confirm (matrix row 7 for each): a
-        yes applies them all, a no (or an interrupt, a hangup, the timeout) none; when nobody
-        can be asked (no usable terminal) every plan becomes a pending record."""
+        yes applies the plans shown (the caller makes the ones beyond ``MAX_SYNC_PLANS`` pending
+        records), a no (or an interrupt, a hangup, the timeout) none; when nobody can be asked
+        (no usable terminal) every plan becomes a pending record."""
         return self._ask(render_sync_dialog(plans))
 
     def _ask(self, text: str) -> Verdict:

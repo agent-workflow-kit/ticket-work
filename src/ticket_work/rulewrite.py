@@ -31,7 +31,7 @@ from typing import Any, Final
 
 from . import durations, outbox, prompt, statusmap, workstore
 from .audit import Attempt
-from .events import Event
+from .events import PR_EVENT_ORDER, Event
 from .exits import CallContext, Subject, map_lower
 from .gateway import LowerFailure, LowerResult
 from .hook_payloads import WorkRef, build_payload
@@ -50,6 +50,9 @@ PERMANENT_REASONS: Final = frozenset({"rejected", "lookup_incomplete"})
 SNAKE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MAX_CHAIN: Final = 64
 COMMENT_BODY: Final = "ticket-work ran the status-map rule of the event {event}."
+COMMENT_URL: Final = "Pull request: {url}"
+# the characters of a stored link url that may go into a comment body (no blank, no control)
+URL_RE: Final = re.compile(r"[A-Za-z0-9._~:/?#@!$&'()*+,;=%\[\]-]{1,512}")
 
 
 @dataclass
@@ -80,6 +83,9 @@ class _Set:
     writes: list[Write]
     # the rule as the ``from`` guard reads it: its ``from`` widened through the catch-up chain
     guard: statusmap.Rule | None = None
+    # the comment body file of this plan (one per plan: a plan that waits for the dialog keeps its
+    # own while other events of the item are evaluated and finished)
+    body: Path | None = None
 
     @property
     def hashes(self) -> dict[str, str]:
@@ -91,7 +97,7 @@ class Deferred:
     """An evaluation that stopped before the Confirmation matrix's dialog (row 7): the plans are
     made and the ``pre-transition`` hooks ran. ``finish`` applies it after a yes, ``to_pending``
     records it as a pending confirmation, ``abandon`` drops it (a no records nothing: the event
-    stays due). The writer keeps the comment body file until one of the three is called."""
+    stays due). The plan keeps its comment body file until one of the three is called."""
 
     event: Event
     planned: _Set
@@ -105,6 +111,18 @@ class Deferred:
 def dedupe_key(site: str, key: str, event: str, event_key: str) -> str:
     text = f"{site}:{key}:{event}:{event_key}"
     return "ticket-work:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def _state_of(facts: object) -> str | None:
+    """The ``state`` of stored link facts (text of a JSON object), or none."""
+    if not isinstance(facts, str):
+        return None
+    try:
+        value: Any = json.loads(facts)
+    except ValueError:
+        return None
+    state = value.get("state") if isinstance(value, dict) else None  # pyright: ignore[reportUnknownMemberType]
+    return state if isinstance(state, str) else None
 
 
 def is_final(stored: sqlite3.Row | None) -> bool:
@@ -128,7 +146,6 @@ class RuleWriter:
         self.site = str(item["site"])
         self.key = str(item["key"])
         self.decision_ids: list[str] = list(svc.decision_ids)
-        self._body: Path | None = None
         self.phase: str = str(item["phase"])
         # a transient failure of a write is recorded as a ``failed`` event by ``stop`` (it is
         # never evaluated again); ``sync`` leaves the event unrecorded so the next run plans it
@@ -184,49 +201,65 @@ class RuleWriter:
         event_key: str,
         guard: statusmap.Rule | None = None,
     ) -> _Set:
-        writes: list[Write] = []
-        transition = ["transition", self.key, "--site", self.site, f"--to={rule.to}"]
-        if rule.assign == "me":
-            transition += ["--assign", "me"]
-        if rule.resolution is not None:
-            transition.append(f"--resolution={rule.resolution}")
-        transition.append(f"--if-status={live}")
-        calls: list[tuple[str, str, list[str]]] = [("transition", "transition", transition)]
-        if rule.comment or self._link_comment(event):
-            body = self._body_file(event)
-            calls.append(
-                (
-                    "comment",
-                    "comment",
-                    [
+        """The write set of ``rule`` for ``event``, planned with ticketctl's dry runs. A comment has
+        its own body file, owned by the returned set (``_drop`` removes it); a plan that fails
+        removes it at once."""
+        body: Path | None = None
+        try:
+            writes: list[Write] = []
+            transition = ["transition", self.key, "--site", self.site, f"--to={rule.to}"]
+            if rule.assign == "me":
+                transition += ["--assign", "me"]
+            if rule.resolution is not None:
+                transition.append(f"--resolution={rule.resolution}")
+            transition.append(f"--if-status={live}")
+            calls: list[tuple[str, str, list[str]]] = [("transition", "transition", transition)]
+            if rule.comment or self._link_comment(event):
+                body = self._body_file(event)
+                dedupe = dedupe_key(self.site, self.key, event.name, event_key)
+                calls.append(
+                    (
                         "comment",
-                        self.key,
-                        "--site",
-                        self.site,
-                        "--body-file",
-                        str(body),
-                        f"--dedupe-key={dedupe_key(self.site, self.key, event.name, event_key)}",
-                    ],
+                        "comment",
+                        [
+                            "comment",
+                            self.key,
+                            "--site",
+                            self.site,
+                            "--body-file",
+                            str(body),
+                            f"--dedupe-key={dedupe}",
+                        ],
+                    )
                 )
-            )
-        for name, action, args in calls:
-            full = [*args, "--actor", self.svc.actor, *self._decision_args(), "--dry-run", "--json"]
-            result, outcome = self._call(full)
-            if not outcome.ok:
-                raise Failure.from_outcome(outcome)
-            try:
-                plan = parse_plan(result.data, live_status=live)
-            except PlanError as exc:
-                raise Failure.own(
-                    12,
-                    "lower_failed",
-                    "ticketctl printed a plan ticket-work cannot read",
-                    tool="ticketctl",
-                    details={"cause": "bad_output"},
-                ) from exc
-            if not plan.empty:
-                writes.append(Write(name, action, args, plan))
-        return _Set(live, rule, writes, guard or rule)
+            for name, action, args in calls:
+                full = [
+                    *args,
+                    "--actor",
+                    self.svc.actor,
+                    *self._decision_args(),
+                    "--dry-run",
+                    "--json",
+                ]
+                result, outcome = self._call(full)
+                if not outcome.ok:
+                    raise Failure.from_outcome(outcome)
+                try:
+                    plan = parse_plan(result.data, live_status=live)
+                except PlanError as exc:
+                    raise Failure.own(
+                        12,
+                        "lower_failed",
+                        "ticketctl printed a plan ticket-work cannot read",
+                        tool="ticketctl",
+                        details={"cause": "bad_output"},
+                    ) from exc
+                if not plan.empty:
+                    writes.append(Write(name, action, args, plan))
+            return _Set(live, rule, writes, guard or rule, body)
+        except BaseException:
+            self._drop(body)
+            raise
 
     def _link_comment(self, event: Event) -> bool:
         """``link_comment: true`` on the board puts the comment into the write set of the
@@ -239,15 +272,37 @@ class RuleWriter:
     def _decision_args(self) -> list[str]:
         return [f"--decision-id={d}" for d in self.decision_ids]
 
-    def _body_file(self, event: Event) -> Path:
-        if self._body is None:
-            self._body = prompt.write_prompt_file(
-                self.svc.state_dir, COMMENT_BODY.format(event=event.name)
-            )
-        return self._body
+    def _pr_url(self, event: Event) -> str | None:
+        """The url of the pull request a comment on a pull request event names: the stored link
+        record (state ``linked``, counting; for ``pr_merged`` a merged one first), the first in
+        link order. Only the record's own url, never anything from the pull request's text; a url
+        that does not fit the closed grammar is left out."""
+        if event.name not in PR_EVENT_ORDER:
+            return None
+        rows = self.conn.execute(
+            "SELECT url, facts FROM links WHERE work_id = ? AND state = 'linked' AND counts = 1 "
+            "ORDER BY created, pr_id",
+            (self.work_id,),
+        ).fetchall()
+        if event.name == "pr_merged":
+            merged = [r for r in rows if _state_of(r[1]) == "merged"]
+            rows = merged or rows
+        for row in rows:
+            url = row[0]
+            if isinstance(url, str) and URL_RE.fullmatch(url):
+                return url
+        return None
 
-    def _cleanup(self) -> None:
-        body, self._body = self._body, None
+    def _body_file(self, event: Event) -> Path:
+        """A new comment body file for ``event`` (fixed text from trusted data: the event name and
+        the url of the stored link)."""
+        text = COMMENT_BODY.format(event=event.name)
+        url = self._pr_url(event)
+        if url is not None:
+            text += "\n" + COMMENT_URL.format(url=url)
+        return prompt.write_prompt_file(self.svc.state_dir, text)
+
+    def _drop(self, body: Path | None) -> None:
         if body is not None:
             prompt.remove_prompt_file(self.svc.state_dir, body)
 
@@ -336,6 +391,7 @@ class RuleWriter:
             assert stored is not None
             return self._already(stored)
         keep = False
+        planned: _Set | None = None
         try:
             status = live if live is not None else self.live_status()
             if stored is not None and not statusmap.needs_reevaluation(
@@ -364,27 +420,26 @@ class RuleWriter:
         except Failure as exc:
             return self._failed(event, rule, live, exc)
         finally:
-            if not keep:
-                self._cleanup()
+            if not keep and planned is not None:
+                self._drop(planned.body)
 
     def finish(self, deferred: Deferred) -> RuleResult:
         """Apply a deferred evaluation the person confirmed (the dialog's yes)."""
         try:
             return self._apply(deferred.event, deferred.planned, unasked=False)
         finally:
-            self._cleanup()
+            self._drop(deferred.planned.body)
 
     def to_pending(self, deferred: Deferred) -> RuleResult:
         """Record a deferred evaluation as a pending confirmation (nobody could be asked)."""
         try:
             return self._record_pending(deferred.event, deferred.planned, escalated_by=None)
         finally:
-            self._cleanup()
+            self._drop(deferred.planned.body)
 
     def abandon(self, deferred: Deferred) -> None:
         """Drop a deferred evaluation: a no records nothing, the event stays due."""
-        del deferred
-        self._cleanup()
+        self._drop(deferred.planned.body)
 
     @staticmethod
     def _permanent(failure: Failure) -> bool:
@@ -689,15 +744,18 @@ class RuleWriter:
             fresh = self._plan(planned.rule, live, event, event.key, planned.guard)
         except Failure as exc:
             return _Sent("failed", failure=exc)
-        again = next((w for w in fresh.writes if w.name == write.name), None)
-        if again is None:
-            return _Sent("done", status="unchanged")
-        if again.plan.sha256 != write.plan.sha256 and not unasked:
-            return _Sent("failed", failure=sent.failure, reason="stale_ticket")
-        second = self._send_retrying(event, again)
-        if second.kind == "stale":  # twice: transient (the next evaluation plans again)
-            return _Sent("failed", failure=second.failure, reason="stale_ticket")
-        return second
+        try:
+            again = next((w for w in fresh.writes if w.name == write.name), None)
+            if again is None:
+                return _Sent("done", status="unchanged")
+            if again.plan.sha256 != write.plan.sha256 and not unasked:
+                return _Sent("failed", failure=sent.failure, reason="stale_ticket")
+            second = self._send_retrying(event, again)
+            if second.kind == "stale":  # twice: transient (the next evaluation plans again)
+                return _Sent("failed", failure=second.failure, reason="stale_ticket")
+            return second
+        finally:
+            self._drop(fresh.body)
 
     @staticmethod
     def _transient(failure: Failure | None, reason: str | None) -> Failure | None:
@@ -985,6 +1043,7 @@ class RuleWriter:
         the event. ``stale`` hashes make a new record and the old one ``rejected``."""
         details = workstore.pending_details(self.conn, str(row["id"]))
         event = Event(str(row["event"]), str(details.get("event_key") or "once"))
+        planned: _Set | None = None
         try:
             live = self.live_status()
             guard = self._record_guard(rule, details)
@@ -1039,7 +1098,8 @@ class RuleWriter:
                 before_apply()
             return self._apply(event, planned, unasked=False, pending_id=pending_id)
         finally:
-            self._cleanup()
+            if planned is not None:
+                self._drop(planned.body)
 
 
 @dataclass
