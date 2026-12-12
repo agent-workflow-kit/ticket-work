@@ -285,7 +285,7 @@ GRAMMAR: dict[str, dict[tuple[str, ...], Cmd]] = {
             (2, -1), "--session", write=True, pairs_from=1, alt=("--session", (1, -1), 0)
         ),
         ("label", "remove"): C((2, -1), write=True, pairs_from=1),
-        ("teardown",): C((1, 1), switch="--force", write=True),
+        ("teardown",): C((1, 1), "--merged-head", "--force", write=True),
     },
     "jobsctl": {
         ("add",): C(

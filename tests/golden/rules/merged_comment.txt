@@ -1,0 +1,2 @@
+ticket-work ran the status-map rule of the event pr_merged.
+Pull request: {url}

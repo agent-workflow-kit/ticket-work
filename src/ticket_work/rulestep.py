@@ -122,19 +122,13 @@ def link_rows(conn: sqlite3.Connection, work_id: str) -> list[sqlite3.Row]:
     return cursor.fetchall()
 
 
-def pr_facts(rows: Iterable[sqlite3.Row], base: str | None) -> list[PrFact]:
-    """The facts that drive pull request events: one ``PrFact`` per ``linked`` link. A link with
-    no readable stored facts is a fact that cannot be read (``unsure``: it drives nothing, since
-    it might be open). A ``missing`` link is never counted (PR linking) and is left out; a
-    candidate or an ignored link is no pull request of the item. ``landed`` is the landing rule
-    over the stored facts (``linking.landed_ids``)."""
-    linked = [r for r in rows if r["state"] == "linked"]
+def landed_pr_ids(rows: Iterable[sqlite3.Row], base: str | None) -> set[str]:
+    """The ``pr_id`` of the ``linked`` pull requests that landed (the landing rule,
+    ``linking.landed_ids``, over the stored facts)."""
     merged: list[linking.MergedLink] = []
-    parsed: dict[str, dict[str, Any] | None] = {}
-    for row in linked:
+    for row in rows:
         facts = _facts_of(row["facts"])
-        parsed[str(row["pr_id"])] = facts
-        if facts is None or facts.get("state") != "merged":
+        if row["state"] != "linked" or facts is None or facts.get("state") != "merged":
             continue
         head, tip, at = facts.get("head_ref"), facts.get("base_ref"), facts.get("merged_at")
         merged.append(
@@ -148,7 +142,18 @@ def pr_facts(rows: Iterable[sqlite3.Row], base: str | None) -> list[PrFact]:
                 merged_at=at if isinstance(at, str) else None,
             )
         )
-    landed = linking.landed_ids(merged, base)
+    return linking.landed_ids(merged, base)
+
+
+def pr_facts(rows: Iterable[sqlite3.Row], base: str | None) -> list[PrFact]:
+    """The facts that drive pull request events: one ``PrFact`` per ``linked`` link. A link with
+    no readable stored facts is a fact that cannot be read (``unsure``: it drives nothing, since
+    it might be open). A ``missing`` link is never counted (PR linking) and is left out; a
+    candidate or an ignored link is no pull request of the item. ``landed`` is the landing rule
+    over the stored facts (``landed_pr_ids``)."""
+    linked = [r for r in rows if r["state"] == "linked"]
+    parsed = {str(r["pr_id"]): _facts_of(r["facts"]) for r in linked}
+    landed = landed_pr_ids(linked, base)
     out: list[PrFact] = []
     for row in linked:
         pr_id = str(row["pr_id"])
@@ -780,13 +785,17 @@ class RulesStep:
         workstore.update_item(conn, work_id, **fields)
 
     def _teardown_wanted(self, item: sqlite3.Row) -> bool:
-        data = self.svc.config.data
-        wanted = data.get("cleanup", {}).get("teardown", True)
-        override = data.get("repos", {}).get(str(item["repo"] or ""), {})
-        override = override.get("cleanup", {}) if isinstance(override, dict) else {}
-        if isinstance(override, dict) and "teardown" in override:  # pyright: ignore[reportUnknownVariableType]
-            wanted = override["teardown"]  # pyright: ignore[reportUnknownVariableType]
-        return wanted is not False
+        return teardown_wanted(self.svc.config.data, str(item["repo"] or ""))
+
+
+def teardown_wanted(data: dict[str, Any], repo: str) -> bool:
+    """``cleanup.teardown`` of the configuration, with the per-repository override."""
+    wanted = data.get("cleanup", {}).get("teardown", True)
+    override = data.get("repos", {}).get(repo, {})
+    override = override.get("cleanup", {}) if isinstance(override, dict) else {}
+    if isinstance(override, dict) and "teardown" in override:  # pyright: ignore[reportUnknownVariableType]
+        wanted = override["teardown"]  # pyright: ignore[reportUnknownVariableType]
+    return wanted is not False
 
 
 def rule_failed_hold(conn: sqlite3.Connection, work_id: str, live: Iterable[Event]) -> Hold | None:
@@ -809,6 +818,8 @@ __all__ = [
     "RulesStep",
     "StepInputs",
     "derive",
+    "landed_pr_ids",
     "rule_failed_hold",
+    "teardown_wanted",
     "would_events",
 ]
