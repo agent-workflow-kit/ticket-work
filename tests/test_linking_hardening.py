@@ -146,6 +146,24 @@ def test_a_failed_parent_show_leaves_the_stacked_child_unverified(
     assert {r["state"] for r in links(env).values()} == {"linked"} and len(links(env)) == 2
 
 
+def test_a_failed_show_of_a_listed_parent_leaves_the_claimed_child_unverified(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    work(env, last_artifact=artifact(claim_url(2)))
+    prime(env, listed(1, PARENT), shows={1: shown(1, PARENT), 2: shown(2, base={"ref": PARENT})})
+    env.fakes.fail_exit("forgectl", 12, "show", argv_has=(f"{REPO}#1",), first=True)
+    code, _, _ = run_sync(env, capsys)
+    assert code == 12 and links(env) == {}
+    assert [c["verdict"] for c in stored_claims(env)] == ["unverified"]
+    row = env.row()
+    assert row is not None and json.loads(row["rejected_claims"]) == []
+    env.fakes.respond(
+        "forgectl", "show", payload=shown(1, PARENT), argv_has=(f"{REPO}#1",), first=True
+    )
+    sync(env, capsys)
+    assert {r["state"] for r in links(env).values()} == {"linked"} and len(links(env)) == 2
+
+
 def test_a_claimed_child_of_a_parent_the_listing_links_in_the_same_run_links(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -514,6 +532,15 @@ def test_a_pull_request_linked_elsewhere_after_the_check_is_refused_in_the_trans
         ),
         ("https://host.example/org/repo/pull/4/", "host.example/org/repo#4"),
         ("https://host.example/org/repo/pull/4?files=1", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/pull/4/files", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/pull/4/commits", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/pull/4/checks", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/pull/4/files#diff-1", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/-/merge_requests/4/diffs", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/-/merge_requests/4/commits", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/-/merge_requests/4/pipelines", "host.example/org/repo#4"),
+        ("https://host.example/org/repo/-/merge_requests/4/changes?x=1", "host.example/org/repo#4"),
+        ("https://host.example/g/pull/7/pull/3/files", "host.example/g/pull/7#3"),
     ],
 )
 def test_normalize_ref_takes_the_number_of_the_last_segment(text: str, want: str) -> None:
@@ -523,7 +550,9 @@ def test_normalize_ref_takes_the_number_of_the_last_segment(text: str, want: str
 @pytest.mark.parametrize(
     "text",
     [
-        "https://host.example/org/repo/pull/4/files",
+        "https://host.example/org/repo/pull/4/filesx",
+        "https://host.example/org/repo/pull/4/files/extra",
+        "https://host.example/org/repo/pull/4/other",
         "https://host.example/org/repo/pull/4x",
         "https://host.example/org/repo/pull/7/-/merge_requests/3/extra",
         "https://host.example/org/repo/pull/1?" + "q" * 2100,  # over 2048 characters

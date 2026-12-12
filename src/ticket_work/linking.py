@@ -54,7 +54,7 @@ MAX_CLAIMS: Final = 20  # at most this many artifact claims are judged per run a
 MAX_PASSES: Final = 8  # the chain of stacked pull requests is resolved in at most this many passes
 REF_URL_RE: Final = re.compile(
     r"https?://([^/\s@?#]+)/([A-Za-z0-9._/-]{1,512}?)/(?:-/)?(?:pull|merge_requests)/([0-9]{1,9})"
-    r"/?(?:[?#][^\s]*)?",
+    r"(?:/(?:files|commits|checks|diffs|pipelines|changes))?/?(?:[?#][^\s]*)?",
     re.IGNORECASE,
 )
 REF_SHORT_RE: Final = re.compile(
@@ -518,7 +518,7 @@ class Linker:
         self.decision_ids = list(decision_ids)
         self.state_dir = state_dir
         self.report = report
-        self.warnings: list[tuple[str, str]] = []  # (code, pr_id), e.g. ``label_skipped``
+        self.call_failed = False  # a ``show`` of the current ``run_item`` failed (any tier)
 
     # --- helpers --------------------------------------------------------------------------------
 
@@ -717,18 +717,17 @@ class Linker:
 
     def _skip_label(self, work_id: str, pr_id: str) -> None:
         """Record the label as skipped for good (``label_synced``): a torn-down agent or a value
-        that agent-spawn would refuse. One warning ``label_skipped`` per link, none later."""
+        that agent-spawn would refuse. No audit pair, and no later call."""
         with self.transaction() as conn:
             conn.execute(
                 "UPDATE links SET label_synced = 1 WHERE work_id = ? AND pr_id = ?",
                 (work_id, pr_id),
             )
-        self.warnings.append(("label_skipped", pr_id))
 
     def _label(self, row: sqlite3.Row, pr_id: str, pr: str, attempt: Attempt) -> str:
         """``agent-spawn label add <agent> pr=<pr>``. ``added`` when the label is in place;
         ``skipped`` when it never will be (a value outside the label grammar, or a torn-down
-        agent: the link is marked and warns ``label_skipped``); ``pending`` when no agent is stored
+        agent: the link is marked label-synced); ``pending`` when no agent is stored
         (``sync`` adds it later); ``failed`` when the call failed."""
         agent_id = agent_id_of(row)
         if agent_id is None:
@@ -837,6 +836,7 @@ class Linker:
         then the counting rule and the missing labels. Claims that wait for a parent are judged
         once more after the listing (the parent may be a ``branch`` link of this run)."""
         out = Outcome()
+        self.call_failed = False
         row = workstore.load_item(self.conn, work_id)
         if row is None:
             return out
@@ -890,18 +890,20 @@ class Linker:
                     except (LowerFailure, BadOutput) as exc:
                         self._fail(work.id, exc, "show")  # left unverified: judged again next run
                         failed_calls.add(index)
+                        self.call_failed = True
                         continue
                     if found == ("retry", "base_chain"):
                         still.append(index)
                     elif found[0] == "unverified":  # whoami failed: no verdict
                         failed_calls.add(index)
+                        self.call_failed = True
                     else:
                         verdicts[index] = found
                         progress = progress or found[0] == "linked"
                 waiting = still
                 if not waiting or not progress:
                     break
-            if waiting and final and not failed_calls:
+            if waiting and final and not failed_calls and not self.call_failed:
                 for index in waiting:
                     verdicts[index] = ("rejected", "base_chain")
         finally:
@@ -1087,6 +1089,7 @@ class Linker:
             shown = self.forge.show(item.pr)
         except (LowerFailure, BadOutput) as exc:
             self._fail(work.id, exc, "show")
+            self.call_failed = True
             return "retry"
         if shown is None or shown.pr_id != item.pr_id or host_of(shown.repo) != host_of(item.repo):
             return "skip"
@@ -1095,7 +1098,10 @@ class Linker:
         if verdict.tier != "branch" or verdict.owners != (work.id,):
             return "skip"
         # the author is judged before the age and the chain: another author's is never a candidate
-        if self.structural(work, shown) is not None or self.whoami.why(shown) is not None:
+        if self.structural(work, shown) is not None:
+            return "skip"
+        if self.whoami.why(shown) is not None:
+            self.call_failed = self.call_failed or self.whoami.unreadable(shown)
             return "skip"
         if self.timing(work, shown) is not None:
             return "candidate"
