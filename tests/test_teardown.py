@@ -232,6 +232,7 @@ def test_two_merged_pull_requests_with_different_heads_are_ambiguous(
     run_sync(made, capsys)
     assert teardowns(made) == []
     assert attention_of(made)["teardown_refused"] == {"code": "ambiguous_pr"}
+    assert state_of(made) == ("pending", "held")  # nothing was asked of agent-spawn
 
 
 def test_a_stacked_pull_request_of_another_branch_does_not_change_the_head(
@@ -514,6 +515,217 @@ def test_an_unknown_agent_is_refused_never_assumed_gone(
     run_sync(env, capsys)
     assert teardowns(env) == [] and releases(env) == []
     assert attention_of(env)["teardown_refused"] == {"code": "agent_unknown"}
+
+
+# --- a tombstone is done before the job and the pull request are judged -------------------------
+
+
+def test_a_tombstone_is_done_although_no_pull_request_matches(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = merged_env(monkeypatch, fakes, tmp_path, prs=[PR(1, state="merged", head="other")])
+    tombstone(made)
+    run_sync(made, capsys)
+    assert teardowns(made) == [] and state_of(made) == ("done", "released")
+    assert "teardown_refused" not in attention_of(made)
+
+
+def test_a_tombstone_after_no_matching_pr_clears_the_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = merged_env(monkeypatch, fakes, tmp_path, prs=[PR(1, state="merged", head="other")])
+    run_sync(made, capsys)
+    assert attention_of(made)["teardown_refused"] == {"code": "no_matching_pr"}
+    made.fakes.reset_rules()
+    quiet(made, live="Done")
+    prime(made)
+    tombstone(made)  # torn down by hand
+    run_sync(made, capsys)
+    assert state_of(made) == ("done", "released")
+    assert "teardown_refused" not in attention_of(made)
+
+
+def test_a_tombstone_is_done_although_the_pull_requests_are_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prs = [PR(1, state="merged", head=BRANCH), PR(2, state="merged", head=BRANCH)]
+    made = merged_env(monkeypatch, fakes, tmp_path, prs=prs)
+    tombstone(made)
+    run_sync(made, capsys)
+    assert teardowns(made) == [] and state_of(made) == ("done", "released")
+
+
+def test_a_tombstone_is_done_although_the_job_may_still_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond("jobsctl", "show", payload=job_object("running"), first=True, validate=False)
+    env.store.conn.execute("UPDATE work_items SET job = json_set(job, '$.status', 'running')")
+    env.store.conn.commit()
+    tombstone(env)
+    run_sync(env, capsys)
+    assert teardowns(env) == [] and state_of(env) == ("done", "released")
+
+
+def test_a_tombstone_is_done_although_the_job_cannot_be_read(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.fail_exit("jobsctl", 12, "show", first=True)
+    tombstone(env)
+    run_sync(env, capsys)
+    assert teardowns(env) == [] and state_of(env) == ("done", "released")
+
+
+def test_a_live_agent_with_no_matching_pull_request_still_refuses_without_a_call(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = merged_env(monkeypatch, fakes, tmp_path, prs=[PR(1, state="merged", head="other")])
+    run_sync(made, capsys)
+    assert teardowns(made) == [] and releases(made) == []
+    assert state_of(made) == ("pending", "held")
+    assert attention_of(made)["teardown_refused"] == {"code": "no_matching_pr"}
+
+
+# --- the interrupted teardown (tearing_down) -------------------------------------------------
+
+
+def tearing_down_error(env: StartEnv) -> None:
+    env.fakes.fail_error(
+        "agent-spawn",
+        10,
+        "not_found",
+        command="show",
+        details={"status": "tearing_down", "cause": None, "retryable": False, "hint": "x"},
+        first=True,
+    )
+
+
+def test_exit_10_tearing_down_from_show_continues_with_the_stored_id(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tearing_down_error(env)
+    run_sync(env, capsys)
+    (call,) = teardowns(env)
+    assert call.argv[:2] == ("teardown", AGENT)
+    assert state_of(env) == ("done", "released")
+
+
+def test_a_printed_tearing_down_agent_is_label_checked(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "show",
+        payload=parked_agent(status="tearing_down", labels=["ticket=DEMO-9", "owner=ticket-work"]),
+        first=True,
+        validate=False,
+    )
+    run_sync(env, capsys)
+    assert teardowns(env) == [] and releases(env) == []
+    assert attention_of(env)["teardown_refused"] == {"code": "agent_mismatch"}
+
+
+def test_a_printed_tearing_down_agent_on_another_branch_is_refused(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "show",
+        payload=parked_agent(status="tearing_down"),
+        first=True,
+        validate=False,
+    )
+    env.fakes.respond(
+        "wtctl", "show", payload={**sample("wtctl/show/default"), "branch": "other"}, first=True
+    )
+    run_sync(env, capsys)
+    assert teardowns(env) == []
+    assert attention_of(env)["teardown_refused"] == {"code": "agent_mismatch"}
+
+
+def test_a_printed_tearing_down_agent_that_is_ours_continues(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "show",
+        payload=parked_agent(status="tearing_down"),
+        first=True,
+        validate=False,
+    )
+    run_sync(env, capsys)
+    assert len(teardowns(env)) == 1 and state_of(env) == ("done", "released")
+
+
+def test_no_stored_id_never_reaches_a_teardown_call_on_the_continue_path(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    made = merged_env(monkeypatch, fakes, tmp_path, agent=False)
+    made.fakes.respond("agent-spawn", "list", payload={"agents": [parked_agent()["agent"]]})
+    tearing_down_error(made)
+    run_sync(made, capsys)
+    assert teardowns(made) == []
+
+
+def test_an_agent_repo_in_another_case_is_refused_as_a_mismatch(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond(
+        "agent-spawn",
+        "show",
+        payload=parked_agent(repo=str(item(env)["repo"]).upper()),
+        first=True,
+        validate=False,
+    )
+    run_sync(env, capsys)
+    assert teardowns(env) == []
+    assert attention_of(env)["teardown_refused"] == {"code": "agent_mismatch"}
+
+
+# --- the job that is judged (mutation survivors) ----------------------------------------------
+
+
+def test_a_job_with_foreign_labels_does_not_count_as_ended(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.respond(
+        "jobsctl",
+        "show",
+        payload=job_object("done", labels=["ticket=DEMO-2"]),
+        first=True,
+        validate=False,
+    )
+    run_sync(env, capsys)
+    assert teardowns(env) == [] and releases(env) == []
+    assert attention_of(env)["teardown_refused"] == {"code": "job_unknown"}
+
+
+def test_a_live_foreground_process_without_a_recorded_start_is_not_ended(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import os
+
+    job = {"id": None, "foreground": True, "pid": os.getpid()}
+    env.store.conn.execute("UPDATE work_items SET job = ?", (json.dumps(job),))
+    env.store.conn.commit()
+    run_sync(env, capsys)
+    assert teardowns(env) == []
+    assert attention_of(env)["teardown_refused"] == {"code": "job_live"}
 
 
 # --- isolation, dry run, one item ---------------------------------------------------------------

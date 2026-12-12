@@ -159,12 +159,12 @@ class Cleanup:
                 return True
             # a stored id is never replaced by a label match, and only the stored id is acted on
             raise _Refusal("agent_unknown" if found.result == "unknown" else "agent_unstored")
-        self._job_ended(item)
-        head = self._merged_head(item)
         verdict, agent = self._verify(item, agent_id)
-        if verdict == "gone":
+        if verdict == "gone":  # a tombstone is done whatever the job or the pull request say
             self._settle(work_id, lease, "done", "torn_down")
             return True
+        self._job_ended(item)
+        head = self._merged_head(item)
         if verdict != "ok":
             raise _Refusal(verdict)
         assert agent is not None
@@ -213,7 +213,7 @@ class Cleanup:
         branch = item["branch"]
         heads: set[str] = set()
         for row in rows:
-            if row["state"] != "linked" or str(row["pr_id"]) not in landed:
+            if str(row["pr_id"]) not in landed:
                 continue
             facts = _facts(row["facts"])
             sha = facts.get("merged_head_sha")

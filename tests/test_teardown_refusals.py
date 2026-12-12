@@ -83,7 +83,11 @@ def test_a_held_refusal_names_the_holder_agents(
     refuse(
         env,
         "held",
-        lower_error={"holders": ["ag-cccccccc", "not an id", "ag-bbbbbbbb"], "x": {"holders": []}},
+        lower_error={
+            "holders": ["ag-cccccccc", "not an id", "ag-bbbbbbbb"],
+            "x": {"holders": []},
+            "others": ["ag-dddddddd"],  # a list under another key is not a holder list
+        },
     )
     run_sync(env, capsys)
     assert attention_of(env)["teardown_refused"] == {

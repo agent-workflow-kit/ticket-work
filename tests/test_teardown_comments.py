@@ -17,7 +17,9 @@ from ticket_work.rulewrite import RuleWriter, dedupe_key
 
 WITH_COMMENT = "      pr_merged: {to: Done, from: [In Review], confirm: auto, comment: true}\n"
 WITHOUT = "      pr_merged: {to: Done, from: [In Review], confirm: auto}\n"
-GOLDEN = "ticket-work ran the status-map rule of the event pr_merged.\nPull request: {url}"
+GOLDEN = (Path(__file__).parent / "golden" / "rules" / "merged_comment.txt").read_text(
+    encoding="utf-8"
+)
 
 
 def bodies(monkeypatch: pytest.MonkeyPatch) -> list[str]:
