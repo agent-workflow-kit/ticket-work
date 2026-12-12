@@ -266,23 +266,27 @@ def supersede_earlier(
                 "superseded_by_event": by_event,
             },
         )
-        _release_event(conn, row, "rejected")
+        _release_event(conn, row, "rejected", reason="superseded")
         ended.append(pending_id)
     return ended
 
 
-def _release_event(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> None:
+def _release_event(
+    conn: sqlite3.Connection, row: sqlite3.Row, status: str, *, reason: str | None = None
+) -> None:
     """The event of an ended ``transition`` or ``comment`` record (Events): a rejected record marks
-    its event ``declined``; an expired one drops the event row so the next evaluation creates the
-    record again (an event that is still ``pending`` for this very record only)."""
+    its event ``declined`` (reason ``superseded`` when a newer event ended the record, none for a
+    refusal; only a superseded event still widens a later ``from`` chain); an expired one drops the
+    event row so the next evaluation creates the record again (an event that is still ``pending``
+    for this very record only)."""
     work_id, event, pending_id = str(row["work_id"]), row["event"], str(row["id"])
     if event is None:
         return
     if status == "rejected":
         conn.execute(
-            "UPDATE events SET outcome = 'declined', reason = NULL WHERE work_id = ? AND "
+            "UPDATE events SET outcome = 'declined', reason = ? WHERE work_id = ? AND "
             "event = ? AND pending_id = ? AND outcome = 'pending'",
-            (work_id, event, pending_id),
+            (reason, work_id, event, pending_id),
         )
     elif status == "expired":
         phase = conn.execute("SELECT phase FROM work_items WHERE id = ?", (work_id,)).fetchone()

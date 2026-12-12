@@ -180,7 +180,7 @@ def test_a_newer_event_supersedes_the_open_record_of_an_earlier_one(
     assert by_event["pr_opened"]["status"] == "rejected"
     assert json.loads(by_event["pr_opened"]["details"])["superseded_by_event"] == "pr_merged"
     assert by_event["pr_merged"]["status"] == "open"
-    assert outcomes(env)["pr_opened"] == ("declined", None)
+    assert outcomes(env)["pr_opened"] == ("declined", "superseded")
     assert outcomes(env)["pr_merged"] == ("pending", None)
 
 

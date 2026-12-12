@@ -406,14 +406,20 @@ class RulesStep:
             found.postponed.clear()
             self._finalize(found)
             return
-        for deferred in found.deferred:
-            verdict = verdicts[id(deferred)]
-            if verdict is Verdict.PROCEED:
-                self._record(found, deferred.event, found.writer.finish(deferred))
-            elif verdict is Verdict.PENDING:
-                self._record(found, deferred.event, found.writer.to_pending(deferred))
-            else:  # a no records nothing: the events stay due
-                found.writer.abandon(deferred)
+        settled = 0
+        try:
+            for deferred in found.deferred:
+                settled += 1
+                verdict = verdicts[id(deferred)]
+                if verdict is Verdict.PROCEED:
+                    self._record(found, deferred.event, found.writer.finish(deferred))
+                elif verdict is Verdict.PENDING:
+                    self._record(found, deferred.event, found.writer.to_pending(deferred))
+                else:  # a no records nothing: the events stay due
+                    found.writer.abandon(deferred)
+        finally:
+            for later in found.deferred[settled:]:  # an exception leaves no body file behind
+                found.writer.abandon(later)
         if any(verdicts[id(d)] is not Verdict.DECLINED for d in found.deferred):
             self._flush(found)
         found.deferred.clear()
@@ -541,14 +547,19 @@ class RulesStep:
 
     def _widens(self, work_id: str, event: Event) -> bool:
         """Whether a pull request event that is not evaluated now still widens the ``from`` chain
-        of a later one: only when it was applied, is pending (a later event supersedes it) or was
-        caught up. A declined, failed or otherwise skipped event does not: a move that was refused
+        of a later one: only when it was applied, is pending (a later event supersedes it), was
+        caught up or was declined because a later event superseded its record (nobody refused the
+        move). A refused, failed or otherwise skipped event does not: a move that was refused
         must not let a later event fire from the old status."""
         row = workstore.load_event(self.conn, work_id, event.name, event.key)
         if row is None:
             return False
         outcome, reason = row["outcome"], row["reason"]
-        return outcome in ("applied", "pending") or (outcome == "skipped" and reason == "caught_up")
+        return (
+            outcome in ("applied", "pending")
+            or (outcome == "skipped" and reason == "caught_up")
+            or (outcome == "declined" and reason == "superseded")
+        )
 
     def _flush(self, found: _Eval) -> None:
         """Record the skips of this evaluation (they wait for the dialog when a plan does)."""
