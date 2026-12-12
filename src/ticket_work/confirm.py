@@ -22,7 +22,8 @@ import re
 import select
 import termios
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from .sanitize import sanitize_line, sanitize_text
@@ -128,6 +129,48 @@ def render_dialog(request: ConfirmRequest) -> str:
     return "\n".join(lines)
 
 
+MAX_SYNC_PLANS = 20
+
+
+@dataclass(frozen=True)
+class SyncPlan:
+    """One plan of the multi-plan dialog of ``sync``: a status-map rule of one work item. The
+    ``title`` and the host text in ``changes`` are untrusted (sanitized when shown)."""
+
+    work_id: str
+    key: str
+    title: str
+    event: str
+    changes: Sequence[Mapping[str, Any]] = field(default=())
+
+
+def render_sync_dialog(plans: Sequence[SyncPlan]) -> str:
+    """The text of the dialog a human ``sync`` shows for every due ``confirm: ask`` plan: one
+    block per plan (key, quoted title, event, its changes), then the one question as the last
+    line (no final newline). Every value is sanitized and cut like the start dialog's, and shown
+    after a fixed label on its own line, so ticket text cannot look like the question."""
+    lines = [f"ticket-work: sync: {len(plans)} plan(s) need a confirmation"]
+    for plan in plans[:MAX_SYNC_PLANS]:
+        lines.append(f"  ticket:       {_value(plan.key, 64, '?')}")
+        lines.append(f"    title:      {_quoted(plan.title, TITLE_LIMIT)}")
+        lines.append(f"    event:      {_value(plan.event, 32, '?')}")
+        changes = list(plan.changes)
+        if changes:
+            lines.append("    changes:")
+            lines.extend("  " + _change_line(c) for c in changes[:MAX_CHANGES])
+            if len(changes) > MAX_CHANGES:
+                lines.append(f"      ... and {len(changes) - MAX_CHANGES} more")
+        else:
+            lines.append("    changes:    none")
+    if len(plans) > MAX_SYNC_PLANS:
+        lines.append(
+            f"  ... and {len(plans) - MAX_SYNC_PLANS} more plan(s): a yes does not apply them, "
+            "they become pending confirmations"
+        )
+    lines.append(QUESTION)
+    return "\n".join(lines)
+
+
 # --- the terminal -------------------------------------------------------------------------------
 
 
@@ -222,10 +265,20 @@ class TtyConfirmation:
             return Verdict.PROCEED
         if row != 7:  # rows 5 and 8
             return Verdict.PENDING
+        return self._ask(render_dialog(request))
+
+    def decide_sync(self, plans: Sequence[SyncPlan]) -> Verdict:
+        """One dialog for every plan a human ``sync`` has to confirm (matrix row 7 for each): a
+        yes applies the plans shown (the caller makes the ones beyond ``MAX_SYNC_PLANS`` pending
+        records), a no (or an interrupt, a hangup, the timeout) none; when nobody can be asked
+        (no usable terminal) every plan becomes a pending record."""
+        return self._ask(render_sync_dialog(plans))
+
+    def _ask(self, text: str) -> Verdict:
         path = self.tty_path if self.tty_path is not None else TTY_PATH
         timeout = self.timeout if self.timeout is not None else TIMEOUT_SECONDS
         try:
-            answer = ask_on_terminal(render_dialog(request), path, timeout=timeout)
+            answer = ask_on_terminal(text, path, timeout=timeout)
         except NoTerminal:
             return Verdict.PENDING
         return Verdict.PROCEED if answer is Answer.YES else Verdict.DECLINED

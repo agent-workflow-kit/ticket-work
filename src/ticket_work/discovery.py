@@ -369,7 +369,8 @@ class Reader:
         self.overlap = _duration(config, "overlap", DEFAULT_OVERLAP)
         self.cursors = load_cursors(conn)
         # pr_id -> the facts stored before this read (None: the link had none), for each link read
-        # in this run. todo(#36): derive the events from these and the facts stored by the read.
+        # in this run. Diagnostic only: events are derived from the stored facts and the recorded
+        # events, which needs no previous facts (docs/interface.md: Rules, as implemented (1)).
         self.prev_facts: dict[str, dict[str, Any] | None] = {}
 
     def links(self, work_id: str) -> list[sqlite3.Row]:

@@ -8,7 +8,8 @@ place in the order through methods that do nothing yet, each marked ``TODO(#N)``
 flags (#38), Rules (#36, with the multi-plan dialog) and Cleanup (#37). Linking by tier (#35) is
 part of Read (``linking.py``).
 
-Rules the code keeps:
+Rules (#36) is ``rulestep.py``; this module gives it what the earlier steps of the pass learned
+(``_ItemRun``) and prints its results in the report. Rules the code keeps:
 
 * One run holds the sync lease for all its steps (a second ``sync`` sets ``sync_rerun`` and exits
   0; the run that finds the flag set runs its steps once more). Every per-item section takes the
@@ -44,6 +45,7 @@ from . import (
     pending,
     prompt,
     readside,
+    rulestep,
     workstore,
 )
 from . import claims as claims_module
@@ -115,6 +117,7 @@ RUNNING_JOB: Final = frozenset({"queued", "starting", "running"})
 TERMINAL_JOB: Final = frozenset({"failed", "canceled"})
 LINK_COLUMNS: Final = frozenset({"state", "url", "repo_display", "repo_id", "facts"})
 MAX_ITEM_ERRORS: Final = 64
+MAX_REPORT_LIST: Final = 64
 MAX_ERROR_TEXT: Final = 4096
 MESSAGE_LIMIT: Final = 512
 
@@ -149,8 +152,9 @@ class _ItemRun:
     artifact_code: str = "artifact_invalid"
     job_known: bool = False  # the job was read in this pass
     job_held: str | None = None  # the hold reason of a held job
-    # pr_id -> the facts stored before this pass's read (None: none stored); todo(#36): the events
-    prev_facts: dict[str, dict[str, Any] | None] = field(default_factory=lambda: {})
+    adoption: str | None = None  # the result of Agent adoption (``adopted``, ``none``, ``unknown``)
+    job_active: bool | None = None  # the job may still run (None: the job was not read)
+    rules: rulestep.ItemReport | None = None  # what the Rules step did for the item
 
 
 @dataclass
@@ -208,6 +212,13 @@ class _Pass:
             mine.touched = mine.touched or theirs.touched
             mine.lease_held = theirs.lease_held  # the newest look at the lease
             mine.lease_age_s = theirs.lease_age_s
+            if theirs.rules is not None:  # what the Rules step did in either pass
+                done = mine.rules if mine.rules is not None else rulestep.ItemReport()
+                mine.rules = done
+                done.ran = done.ran or theirs.rules.ran
+                done.events.extend(theirs.rules.events)
+                done.applied.extend(theirs.rules.applied)
+                done.pending.extend(theirs.rules.pending)
 
     def lease_held(self, work_id: str, age_s: int | None = None) -> None:
         run = self.item(work_id)
@@ -514,6 +525,7 @@ class Sync:
         if item["phase"] == "starting" and job.get("status") == "queued":
             return None
         found = adoption.adopt(self.svc.gateway, item)
+        ps.item(work_id).adoption = "unknown" if found.ambiguous else found.result
         if found.result == "adopted" and found.agent_id is not None:
             with self.store.transaction(lease) as conn:
                 workstore.update_item(
@@ -720,6 +732,7 @@ class Sync:
                 return
             run = ps.item(work_id)
             run.job_known = True
+            run.job_active = view.state in ("active", "held")
             run.job_held = view.hold_reason if view.state == "held" else None
             if view.status is not None and job.get("status") != view.status:
                 with self.store.transaction(lease) as conn:
@@ -768,7 +781,11 @@ class Sync:
             )
         if status in TERMINAL_JOB:
             return _JobView("terminal", status, status)
-        return _JobView("done", status)
+        if status == "done":
+            return _JobView("done", status)
+        # a status that jobsctl's enum does not have (a newer jobsctl): the job may still run, so
+        # it blocks ``pr_merged`` (Events: the agent condition) and is otherwise left alone
+        return _JobView("active", status)
 
     def _job_ended(self, ps: _Pass, item: sqlite3.Row, view: _JobView, lease: Lease) -> None:
         """A terminal failed or canceled job (or a dead foreground run, or a pruned job): restore
@@ -924,8 +941,6 @@ class Sync:
                 reader.read_link(
                     work_id, link, lambda pr_id, changes, link=link: write(pr_id, changes, link)
                 )
-            if reader.prev_facts:
-                ps.item(work_id).prev_facts.update(reader.prev_facts)
             linker = linking.Linker(
                 conn=self.conn,
                 transaction=lambda: self.store.transaction(lease),
@@ -969,10 +984,53 @@ class Sync:
         ``ticket_diverged`` for items in an Active phase."""
 
     def _rules(self, ps: _Pass) -> None:
-        """Step 10. TODO(#36): derive the due events, read the live ticket once per item, evaluate
-        the status map through ``rulewrite.RuleWriter`` (``agent_blocked``/``agent_failed`` events
-        come from the agent facts of ``_Pass``) and show the multi-plan dialog (one
-        ``render_dialog`` for all due ``confirm: ask`` plans of a human ``sync`` at a terminal)."""
+        """Step 10: the due events of every item in an Active phase (and the retry of a merged
+        item's ``pr_merged``), evaluated through ``rulestep`` (``rulewrite.RuleWriter``)."""
+        if self.svc.leases is None:
+            return
+        ids = [
+            str(r["id"])
+            for r in self._rows(ps)
+            if str(r["phase"]) in ACTIVE or str(r["phase"]) == "merged"
+        ]
+        if not ids:
+            return
+
+        def fail(
+            work_id: str, code: str, message: str, mark: str, tool: str | None, lower: Any
+        ) -> None:
+            ps.error(
+                work_id,
+                "rules",
+                code,
+                message,
+                mark=_token(mark, "lower_failed"),
+                tool=tool,
+                lower_error=lower,
+            )
+
+        def inputs(work_id: str) -> rulestep.StepInputs:
+            run = ps.item(work_id)
+            return rulestep.StepInputs(run.facts, run.adoption, run.job_active)
+
+        def report(work_id: str) -> rulestep.ItemReport:
+            run = ps.item(work_id)
+            run.touched = True
+            if run.rules is None:
+                run.rules = rulestep.ItemReport()
+            return run.rules
+
+        host = rulestep.Host(
+            lease=lambda work_id: self._item_lease(ps, work_id),
+            load=self._load,
+            inputs=inputs,
+            isolated=lambda work_id: self._isolated(ps, "rules", work_id),
+            fail=fail,
+            report=report,
+            deliver=lambda lease, work_id: self._deliver(ps, lease, work_id),
+        )
+        with self._isolated(ps, "rules", None):
+            rulestep.RulesStep(self.svc, host, yes=self.request.yes).run(ids)
 
     def _cleanup(self, ps: _Pass) -> None:
         """Step 11. TODO(#37): teardown after ``pr_merged`` and the plain claim release."""
@@ -1118,17 +1176,20 @@ class Sync:
     def _item_entry(
         self, row: sqlite3.Row, run: _ItemRun | None, *, dry_run: bool
     ) -> dict[str, Any]:
+        done = run.rules if run is not None and run.rules is not None else rulestep.ItemReport()
         entry: dict[str, Any] = {
             "id": str(row["id"]),
             "phase": str(row["phase"]),
-            "events": [],  # TODO(#36): the events evaluated in this run
-            "applied": [],  # TODO(#36)
-            "pending": [],  # TODO(#36)
+            "events": done.events[:MAX_REPORT_LIST],
+            "applied": done.applied[:MAX_REPORT_LIST],
+            "pending": done.pending[:MAX_REPORT_LIST],
             "errors": list(run.errors) if run is not None else [],
             "lease_held": bool(run and run.lease_held),
         }
-        if dry_run:
-            entry["would_events"] = []  # TODO(#36): the event names a run would evaluate
+        if dry_run:  # the events a run would evaluate, from the stored facts alone
+            entry["would_events"] = (
+                rulestep.would_events(self.conn, row) if str(row["phase"]) in ACTIVE else []
+            )
         if run is not None and run.lease_held:
             entry["lease_age_s"] = run.lease_age_s
         return entry
@@ -1211,8 +1272,8 @@ class Sync:
 @dataclass(frozen=True)
 class _JobView:
     """What one read of the item's job says. ``state``: ``active`` (queued, starting, running, or
-    a live foreground run), ``held``, ``done`` or ``terminal`` (failed, canceled, pruned or a dead
-    foreground run: ``detail`` names which)."""
+    a live foreground run, or a status that is not known), ``held``, ``done`` or ``terminal``
+    (failed, canceled, pruned or a dead foreground run: ``detail`` names which)."""
 
     state: str
     status: str | None

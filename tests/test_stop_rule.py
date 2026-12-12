@@ -262,6 +262,31 @@ def test_an_escalation_by_a_hook_records_a_pending_transition(
     assert writes(env) == [] and phase(env) == "stopped"
 
 
+def test_a_write_that_stays_stale_twice_is_the_transient_exit_12_not_the_lower_exit_20(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = env_with(monkeypatch, fakes, tmp_path, STOPPED_AUTO)
+    env.fakes.fail_error(
+        "ticketctl",
+        20,
+        "refused",
+        command="transition",
+        argv_has=("--yes",),
+        reason="stale_ticket",
+        validate=False,
+        first=True,
+    )  # every write is stale: the re-plan is stale again
+    code, out = stop(env, capsys)
+    error = out["error"]
+    assert code == 12 and error["code"] == "lower_failed" and error["reason"] == "stale_ticket"
+    assert error["details"]["cause"] == "stale_twice"
+    assert len(writes(env)) == 2 and phase(env) == "stopped"
+    assert event_of(env)[0] == "failed"  # a stopped item is not evaluated again
+
+
 def test_a_lower_failure_of_the_write_does_not_undo_the_stop(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,

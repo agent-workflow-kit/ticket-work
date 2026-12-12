@@ -879,7 +879,8 @@ class Start:
     def _take_lease_after_claim(self, cand: Candidate) -> None:
         self._take_lease(cand.work_id)
 
-    def _claim_failure(self, result: ClaimResult) -> Failure:
+    @staticmethod
+    def _claim_failure(result: ClaimResult) -> Failure:
         outcome = result.call.outcome
         if result.call.failure is not None:
             return Failure.from_lower(result.call.failure)

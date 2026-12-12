@@ -189,23 +189,41 @@ class Evaluation:
         return self.skip_reason is None
 
 
-def guard_passes(rule: Rule, caught_up: Sequence[Rule], live_status: str | None) -> bool:
-    """The ``from`` guard with the catch-up chain (Events). ``caught_up`` lists the rules of the
-    caught-up events in event order (earliest first). Start with the set F of the rule's
-    ``from``; walking the caught-up rules latest first, a rule whose ``to`` is in F adds its
-    ``from`` to F; the guard passes when the live status is in F. A rule without ``from`` has no
-    guard, but it is not applied while the live status is unreadable (not text, or empty): the
-    outcome is ``from_mismatch``, which is re-evaluated once a status is seen. A caught-up rule
-    without ``from`` adds nothing (the narrower reading)."""
-    if not isinstance(live_status, str) or not live_status:
-        return False
+def effective_from(rule: Rule, caught_up: Sequence[Rule]) -> tuple[str, ...] | None:
+    """The statuses the ``from`` guard accepts through the catch-up chain (Events): the rule's
+    ``from`` (``None`` when it has none: no guard) widened, walking the caught-up rules latest
+    first, by the ``from`` of each one whose ``to`` is already accepted. A caught-up rule without
+    ``from`` adds nothing (the narrower reading). The order of the result is stable."""
     if rule.from_ is None:
-        return True
-    allowed = set(rule.from_)
+        return None
+    allowed = dict.fromkeys(rule.from_)
     for earlier in reversed(caught_up):
         if earlier.to in allowed and earlier.from_ is not None:
-            allowed.update(earlier.from_)
-    return live_status in allowed
+            allowed.update(dict.fromkeys(earlier.from_))
+    return tuple(allowed)
+
+
+def guard_passes(rule: Rule, caught_up: Sequence[Rule], live_status: str | None) -> bool:
+    """The ``from`` guard with the catch-up chain (Events). ``caught_up`` lists the rules of the
+    caught-up events in event order (earliest first); ``effective_from`` widens the rule's
+    ``from`` through it and the guard passes when the live status is in the result. A rule without
+    ``from`` has no guard, but it is not applied while the live status is unreadable (not text, or
+    empty): the outcome is ``from_mismatch``, which is re-evaluated once a status is seen."""
+    if not isinstance(live_status, str) or not live_status:
+        return False
+    allowed = effective_from(rule, caught_up)
+    return allowed is None or live_status in allowed
+
+
+def evaluate_with_chain(
+    rule: Rule | None, event: Event, caught_up: Sequence[Rule], live_status: str | None
+) -> Evaluation:
+    """One event evaluated alone against ``rule`` with the rules of the events it caught up (the
+    chain ``evaluate_due`` builds): what ``rulewrite`` needs to re-judge an event after a stale
+    answer or a confirmation without losing the chain. A ``None`` or ``confirm: never`` rule is a
+    skip (``no_rule``, ``never``)."""
+    smap = StatusMap({event.name: rule} if rule is not None else {})
+    return _evaluate(smap, event, caught_up, live_status)
 
 
 def evaluate_due(
@@ -222,7 +240,8 @@ def evaluate_due(
     The caller must pass every pull request event of the item that is still live, including the
     ones already applied (they are final and only shape the catch-up). A stale retry event
     evaluated alone, after a later pull request event was applied, would apply again.
-    todo(#36): the sync step builds that set from the stored events."""
+    The sync Rules step (``rulestep``) builds that set from the live pull request events of the
+    item, whatever their stored outcome."""
     events = list(due)
     order = {name: i for i, name in enumerate(EVENT_NAMES)}
     events.sort(key=lambda e: order.get(e.name, len(order)))  # stable
@@ -290,8 +309,8 @@ def needs_reevaluation(
     from the one seen at the last evaluation. An outcome that is not known is final.
 
     This looks at one stored event. A retry event whose item has since applied a later pull
-    request event must be evaluated together with it (see ``evaluate_due``), not alone.
-    todo(#36): the sync step passes every live pull request event."""
+    request event must be evaluated together with it (see ``evaluate_due``), not alone: the sync
+    Rules step passes every live pull request event."""
     if stored is None:
         return True
     retry = stored.outcome == "failed" or (
