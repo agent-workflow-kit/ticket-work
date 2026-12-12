@@ -262,7 +262,12 @@ class Confirm(_Command):
             # a record of the event ``stopped`` is the stop's: it applies to a stopped item only
             # (a restart rejects it; this guards one that was missed)
             wanted = "stopped" if row["event"] == "stopped" else None
-            if (wanted is not None and phase != wanted) or (wanted is None and phase not in ACTIVE):
+            # the record of ``pr_merged`` outlives the phase it was made in: the item is
+            # ``merged`` as soon as the event is due, and its cleanup waits for this record
+            allowed = ACTIVE | {"merged"} if row["event"] == "pr_merged" else ACTIVE
+            if (wanted is not None and phase != wanted) or (
+                wanted is None and phase not in allowed
+            ):
                 raise _refusal("not_pending", "the item is not active", {"phase": phase})
             assert item is not None
             return self._confirm_rule(row, item)

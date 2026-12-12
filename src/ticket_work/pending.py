@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -238,6 +238,39 @@ def reject_stopped_records(conn: sqlite3.Connection, work_id: str) -> list[str]:
     return ended
 
 
+def supersede_earlier(
+    conn: sqlite3.Connection, work_id: str, by_event: str, earlier: Iterable[str]
+) -> list[str]:
+    """A newer pull request event of the item was evaluated (applied or recorded pending): every
+    open ``transition`` or ``comment`` record of an earlier pull request event is rejected
+    (``details.superseded_by_event``) and its event marked ``declined``, in the caller's
+    transaction (Pending confirmations). Returns the ids."""
+    wanted = frozenset(earlier)
+    ended: list[str] = []
+    stamp = workstore.now_ts()
+    for pending_id in workstore.open_pending_ids(conn, work_id):
+        row = workstore.load_pending(conn, pending_id)
+        if (
+            row is None
+            or row["event"] not in wanted
+            or row["action"] not in ("transition", "comment")
+        ):
+            continue
+        workstore.update_pending(
+            conn,
+            pending_id,
+            status="rejected",
+            resolved=stamp,
+            details={
+                **workstore.pending_details(conn, pending_id),
+                "superseded_by_event": by_event,
+            },
+        )
+        _release_event(conn, row, "rejected")
+        ended.append(pending_id)
+    return ended
+
+
 def _release_event(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> None:
     """The event of an ended ``transition`` or ``comment`` record (Events): a rejected record marks
     its event ``declined``; an expired one drops the event row so the next evaluation creates the
@@ -252,11 +285,21 @@ def _release_event(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> N
             (work_id, event, pending_id),
         )
     elif status == "expired":
-        conn.execute(
-            "DELETE FROM events WHERE work_id = ? AND event = ? AND pending_id = ? "
-            "AND outcome = 'pending'",
-            (work_id, event, pending_id),
-        )
+        phase = conn.execute("SELECT phase FROM work_items WHERE id = ?", (work_id,)).fetchone()
+        if event == "pr_merged" and phase is not None and phase[0] == "merged":
+            # a merged item is not covered by the Rules step any more except for the events that
+            # still wait: the row stays as a reserved one, so the next sync creates the record again
+            conn.execute(
+                "UPDATE events SET outcome = NULL, reason = NULL, pending_id = NULL "
+                "WHERE work_id = ? AND event = ? AND pending_id = ? AND outcome = 'pending'",
+                (work_id, event, pending_id),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM events WHERE work_id = ? AND event = ? AND pending_id = ? "
+                "AND outcome = 'pending'",
+                (work_id, event, pending_id),
+            )
 
 
 def expire_record(env: PendingEnv, lease: Lease, pending_id: str) -> str:

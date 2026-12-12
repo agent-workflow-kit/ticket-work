@@ -1,4 +1,4 @@
-"""Event derivation from stored per-pull-request facts and new facts.
+"""Event derivation from the stored per-pull-request facts (the facts the Read step stored).
 
 docs/interface.md (Status map, Events) is normative. This module is pure: no I/O, no subprocess,
 no clock. Every fact is untrusted text read from another tool, so a malformed fact is ignored
@@ -164,9 +164,9 @@ def agent_condition(agent: AgentFacts) -> bool:
     and adoption returned ``none``; or the agent is not live, its last outcome is ``done`` with a
     valid stored artifact and every artifact pull request is settled (linked and not open,
     rejected, or its link is ignored)."""
-    # The spec lists the blockers as making the condition fail, so they beat ``torn_down``.
-    # todo(#36): whether a manually torn-down agent may beat ``agent_missing`` is settled with
-    # the sync step that sets that attention.
+    # The spec lists the blockers as making the condition fail, so they beat ``torn_down``. The
+    # sync Rules step does not pass the ``agent_missing`` that a torn-down agent itself caused
+    # (docs/interface.md: Rules, as implemented (2)).
     if agent.job_active or agent.agent_missing or agent.adoption == "unknown":
         return False
     if agent.torn_down:
