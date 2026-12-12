@@ -74,6 +74,8 @@ P, F, N = ReleaseMode.PLAIN, ReleaseMode.FAILED, ReleaseMode.NONE
         # row 7: a keyless refusal for an active item: nothing is released
         (Outcome.FOUND_ACTIVE_ITEM, {}, Decision(N, False, False)),
         (Outcome.FOUND_ACTIVE_ITEM, {"auto": True}, Decision(N, True, False)),
+        # row 8: sync Cleanup after the teardown (or none needed): plain
+        (Outcome.CLEANUP_DONE, {}, Decision(P, False, False)),
     ],
 )
 def test_release_table_row(outcome: Outcome, kwargs: dict[str, bool], expected: Decision) -> None:

@@ -5,8 +5,8 @@ What this module owns (#33): the lease and its rerun, Expiry, Repair, Claims, Ag
 attention set (step 12) and the outbox delivery, the report and the exit code, and (#34) the
 Discovery and Read steps (``discovery.py``). The steps that other issues own are called in their
 place in the order through methods that do nothing yet, each marked ``TODO(#N)``: Stale
-flags (#38), Rules (#36, with the multi-plan dialog) and Cleanup (#37). Linking by tier (#35) is
-part of Read (``linking.py``).
+flags (#38). Rules (#36, with the multi-plan dialog) and Cleanup (#37, ``teardown.py``) are
+implemented. Linking by tier (#35) is part of Read (``linking.py``).
 
 Rules (#36) is ``rulestep.py``; this module gives it what the earlier steps of the pass learned
 (``_ItemRun``) and prints its results in the report. Rules the code keeps:
@@ -46,6 +46,7 @@ from . import (
     prompt,
     readside,
     rulestep,
+    teardown,
     workstore,
 )
 from . import claims as claims_module
@@ -1033,7 +1034,27 @@ class Sync:
             rulestep.RulesStep(self.svc, host, yes=self.request.yes).run(ids)
 
     def _cleanup(self, ps: _Pass) -> None:
-        """Step 11. TODO(#37): teardown after ``pr_merged`` and the plain claim release."""
+        """Step 11: the teardown of every merged item whose ``pr_merged`` rule is settled, then
+        the plain claim release (``teardown.Cleanup``). A failure is the failure of one item."""
+        if self.svc.leases is None or self.svc.claims is None:
+            return
+        ids = [str(r["id"]) for r in self._rows(ps) if covers("cleanup", str(r["phase"]))]
+        if not ids:
+            return
+
+        def released() -> None:
+            ps.released += 1
+
+        host = teardown.Host(
+            lease=lambda work_id: self._item_lease(ps, work_id),
+            load=self._load,
+            isolated=lambda work_id: self._isolated(ps, "cleanup", work_id),
+            touch=lambda work_id: setattr(ps.item(work_id), "touched", True),
+            released=released,
+            deliver=lambda lease, work_id: self._deliver(ps, lease, work_id),
+        )
+        with self._isolated(ps, "cleanup", None):
+            teardown.Cleanup(self.svc, host).run(ids)
 
     # --- step 12: attention and hooks -----------------------------------------------------------
 

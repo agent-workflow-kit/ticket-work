@@ -51,7 +51,7 @@ def _moment(value: object) -> datetime | None:
     return moment if moment.tzinfo is not None else None
 
 
-def _keys_of(item: sqlite3.Row) -> list[str]:
+def keys_of(item: sqlite3.Row) -> list[str]:
     found: list[str] = []
     try:
         requested = json.loads(item["requested_keys"] or "[]")
@@ -74,7 +74,7 @@ def _job_id_of(item: sqlite3.Row) -> str | None:
 
 def adopt(gateway: Gateway, item: sqlite3.Row) -> Adoption:
     """Run the adoption procedure for ``item`` (a ``work_items`` row)."""
-    keys = _keys_of(item)
+    keys = keys_of(item)
     job_id = _job_id_of(item)
     started = _moment(item["run_started_at"])
     if not keys or started is None:
@@ -179,7 +179,7 @@ def _accept(
             readable = False
             continue
         if record not in branches:
-            branches[record] = _branch_of(gateway, record)
+            branches[record] = branch_of(gateway, record)
         branch = branches[record]
         if branch is None:
             readable = False
@@ -192,7 +192,7 @@ def _carries(labels: object, required: list[str]) -> bool:
     return isinstance(labels, list) and all(label in labels for label in required)  # pyright: ignore[reportUnknownVariableType]
 
 
-def _branch_of(gateway: Gateway, record: str) -> str | None:
+def branch_of(gateway: Gateway, record: str) -> str | None:
     try:
         result = gateway.call("wtctl", ["show", record, "--json"], check=False)
     except LowerFailure:

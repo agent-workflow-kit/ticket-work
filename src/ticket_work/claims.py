@@ -80,6 +80,7 @@ class Outcome(enum.Enum):
     FAILURE_AFTER_WRITE = "failure_after_write"  # a failure after a write landed (restore flow)
     FOUND_FINISHED_ITEM = "found_finished_item"  # keyless refusal: item stopped, failed, merged
     FOUND_ACTIVE_ITEM = "found_active_item"  # keyless refusal: item in an Active phase
+    CLEANUP_DONE = "cleanup_done"  # sync Cleanup: the teardown is done or not needed
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,8 @@ RELEASE_TABLE: Final[Mapping[Outcome, Row]] = {
     Outcome.FOUND_FINISHED_ITEM: Row(ReleaseMode.PLAIN, True, False),
     # the claim belongs to the item and is never released by a refusal
     Outcome.FOUND_ACTIVE_ITEM: Row(ReleaseMode.NONE, True, False),
+    # Cleanup of a merged item: a plain release, never ``--failed`` and never ``--force``
+    Outcome.CLEANUP_DONE: Row(ReleaseMode.PLAIN, False, False),
 }
 
 
