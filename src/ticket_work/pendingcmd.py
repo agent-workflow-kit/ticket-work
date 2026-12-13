@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import durations, launchpending, outbox, workstore
+from . import attention_store, durations, launchpending, outbox, workstore
 from .audit import Attempt
 from .claims import ClaimError, store_claim
 from .job import parse_snapshot
@@ -388,14 +388,21 @@ class Confirm(_Command):
     def _confirm_rule(self, row: sqlite3.Row, item: sqlite3.Row) -> StartOutput:
         """Steps 1 and 3 to 6 for a status-map rule write (``rulewrite``): re-plan, compare, ask,
         renew the claim after a dialog yes (a held claim only: an item that was stopped holds
-        none), apply. A rule that is gone or turned off, a ``from`` that no longer matches and a
-        lost claim reject the record (``details.rejected_by: confirm_recheck``) and apply nothing;
+        none), apply. A rule that is gone or turned off, a ``from`` that no longer matches, a
+        diverged ticket (the attention ``ticket_diverged``) and a lost claim reject the record
+        (``details.rejected_by: confirm_recheck``) and apply nothing;
         a lost claim is not released."""
         svc = self.svc
         work_id = str(row["work_id"])
         if self.args.dry_run:
             lines = [sanitize_text(f"would confirm {row['id']} for {work_id}")]
             return self._output(row, None, [], None, 0, lines, keep_open=True)
+        if any(e["reason"] == "ticket_diverged" for e in attention_store.read(self.conn, work_id)):
+            # the ticket diverged while the record waited: no ticket write of the item follows
+            self._reject_recheck(row, "item_diverged")
+            raise _refusal(
+                "precondition_failed", "the ticket of the item diverged", {"why": "item_diverged"}
+            )
         if svc.claims is not None:
             svc.claims.decision_ids = list(svc.decision_ids)
         writer = RuleWriter(svc, self.lease, item)

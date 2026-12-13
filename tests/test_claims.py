@@ -714,6 +714,39 @@ def test_a_diverged_merged_item_releases_without_attention(env: Env) -> None:
     assert env.attention(wid) == [] and env.row(wid)["cleanup_claim"] == "released"
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [{"phase": "stopped"}, {"phase": "merged"}, {"cleanup_claim": "released"}],
+    ids=["stopped", "merged", "claim-released"],
+)
+def test_diverge_judges_only_an_active_item_that_holds_its_claim(
+    env: Env, fields: dict[str, Any]
+) -> None:
+    wid = env.item(**fields)
+    with env.leases.acquire("ticket", wid, timeout=0.0) as lease:
+        report = cl.StepReport()
+        assert cl.diverge(env.store, lease, env.claims, wid, "gone", report) is False
+    assert env.calls("release") == [] and env.attention(wid) == []
+
+
+def test_a_merged_item_with_a_leftover_divergence_mark_is_renewed_not_released(env: Env) -> None:
+    """The release of a half-done divergence belongs to an Active item: the mark is cleared when
+    an item leaves the Active phases, and a merged item that still shows it keeps its claim for
+    the cleanup."""
+    wid = env.item(phase="merged")
+    env.store.conn.execute(
+        "UPDATE work_items SET attention = ? WHERE id = ?",
+        ('[{"reason": "ticket_diverged", "detail": null, "since": "2026-12-01T00:00:00Z"}]', wid),
+    )
+    env.store.conn.commit()
+    _listing(env, entry(holder=env.holder, remaining=100))
+    env.fakes.respond(
+        "ticket-queue", "claim", payload=claim_answer(holder=env.holder, renewed=True)
+    )
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.renewed == [wid] and env.calls("release") == []
+
+
 def test_a_renewal_whose_answer_was_lost_is_checked_and_not_counted(env: Env) -> None:
     wid = env.item()
     _listing(env, entry(holder=env.holder, remaining=100))
@@ -1135,16 +1168,25 @@ def test_find_ignores_the_same_key_on_another_site(env: Env) -> None:
     assert (result.status, result.recovered) == ("failed", True)
 
 
-def test_a_failed_release_inside_a_divergence_changes_nothing(env: Env) -> None:
+def test_a_failed_release_inside_a_divergence_keeps_the_record_and_the_next_run_finishes(
+    env: Env,
+) -> None:
+    """The attention is recorded before the release: a failed release leaves ``ticket_diverged``
+    and the held claim, and the next run releases without a renewal or a re-take."""
     wid = env.item()
-    _listing(env, entry(holder=env.holder, remaining=100))
+    env.fakes.respond(
+        "ticket-queue", "claims", payload=listing(entry(holder=env.holder, remaining=100))
+    )  # the claim stays listed: the failed release is checked against the listing
     env.fakes.fail_error(
         "ticket-queue", 20, "refused", reason="gone", command="claim", argv_has=("--renew",)
     )
-    env.fakes.fail_exit("ticket-queue", 12, "release")
+    env.fakes.fail_exit("ticket-queue", 12, "release", nth=1)
     report = run_step(env.store, env.leases, env.claims)
-    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == []
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == ["ticket_diverged"]
     assert report.diverged == [] and [e["code"] for e in report.errors] == ["release_failed"]
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.diverged == [wid] and env.row(wid)["cleanup_claim"] == "released"
+    assert len(env.calls("claim")) == 1 and len(env.calls("release")) == 2  # no new claim call
 
 
 def test_a_failed_release_in_the_sweep_is_an_error_and_nothing_else(env: Env) -> None:

@@ -340,7 +340,7 @@ def test_stop_active_keeps_teardown_refused() -> None:
         (Trigger.JOB_ADDED, ["job_failed"]),
         (Trigger.SYNC_OK, ["sync_failed"]),
         (Trigger.TEARDOWN_DONE, ["teardown_refused"]),
-        (Trigger.MERGED, ["sprint_failed"]),
+        (Trigger.MERGED, ["pr_idle", "pr_closed_unmerged", "superseded", "sprint_failed"]),
         (Trigger.CLAIM_HELD, ["claim_lost"]),
         (Trigger.AGENT_FOUND, ["agent_missing"]),
         (Trigger.LEFT_ACTIVE, ["ticket_diverged"]),

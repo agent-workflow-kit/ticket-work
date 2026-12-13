@@ -221,12 +221,12 @@ def test_crash_after_a_sweep_release_needs_no_repair(env: Env, tmp_path: Path) -
     assert report.released == 0 and report.errors == [] and len(env.calls("release")) == 1
 
 
-def test_crash_after_the_divergence_release_ends_in_claim_lost_not_a_leak(
+def test_crash_after_the_divergence_release_stays_diverged_and_never_ends_in_claim_lost(
     env: Env, tmp_path: Path
 ) -> None:
-    """The release of a diverged ticket landed, the store write did not: the item still says
-    held, the claim is gone, so the next step tries a re-take; ticket-queue refuses it
-    (the ticket is gone), the item ends in claim_lost and nothing is claimed."""
+    """``ticket_diverged`` is recorded before the release, so a crash after the release that
+    landed (the store still says held) leaves a diverged item, not a lapsed claim: the next step
+    finishes the release (ticket-queue counts it released) and takes no claim."""
     wid = env.item()
     listed(env, entry(holder=env.holder, remaining=100), nth=1)
     env.fakes.fail_error(
@@ -234,12 +234,51 @@ def test_crash_after_the_divergence_release_ends_in_claim_lost_not_a_leak(
     )
     env.fakes.crash("after", "ticket-queue", "release", nth=1)
     killed(*run_child(env, tmp_path, "run_step(store, leases, claims)"))
-    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == []
-    listed(env, nth=1)
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == ["ticket_diverged"]
+    listed(env, nth=1)  # the claim is gone from ticket-queue
+    env.fakes.respond("ticket-queue", "release", sample="release/unchanged", nth=2)
     env.fakes.fail_error("ticket-queue", 20, "refused", reason="gone", command="claim")
+    report = run_step(env.store, env.leases, env.claims)
+    assert env.attention(wid) == ["ticket_diverged"]  # never claim_lost
+    assert env.row(wid)["cleanup_claim"] == "released" and report.diverged == [wid]
+    assert len(env.calls("claim")) == 1  # only the refused renewal of the first run
     run_step(env.store, env.leases, env.claims)
-    assert env.attention(wid) == ["claim_lost"]
-    assert len(env.calls("release")) == 1  # nothing else released
+    assert len(env.calls("release")) == 2  # released once more at most, then excluded
+
+
+def test_crash_before_the_divergence_release_is_finished_by_the_next_step(
+    env: Env, tmp_path: Path
+) -> None:
+    wid = env.item()
+    listed(env, entry(holder=env.holder, remaining=100), nth=1)
+    env.fakes.fail_error(
+        "ticket-queue", 20, "refused", reason="gone", command="claim", argv_has=("--renew",)
+    )
+    env.fakes.crash("before", "ticket-queue", "release", nth=1)
+    killed(*run_child(env, tmp_path, "run_step(store, leases, claims)"))
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == ["ticket_diverged"]
+    listed(env, entry(holder=env.holder, remaining=100), nth=1)
+    env.fakes.respond("ticket-queue", "release", sample="release/unchanged", nth=1)
+    run_step(env.store, env.leases, env.claims)
+    assert env.row(wid)["cleanup_claim"] == "released" and env.attention(wid) == ["ticket_diverged"]
+
+
+def test_crash_after_the_attention_before_the_release_is_a_diverged_item(
+    env: Env, tmp_path: Path
+) -> None:
+    """The window between the two writes: killed after the attention transaction."""
+    wid = env.item()
+    listed(env, entry(holder=env.holder, remaining=100), nth=1)
+    env.fakes.fail_error(
+        "ticket-queue", 20, "refused", reason="hidden", command="claim", argv_has=("--renew",)
+    )
+    env.fakes.crash("before", "ticket-queue", "release", nth=1)
+    killed(*run_child(env, tmp_path, "run_step(store, leases, claims)"))
+    listed(env, nth=1)  # the claim lapsed meanwhile
+    env.fakes.respond("ticket-queue", "release", sample="release/unchanged", nth=1)
+    run_step(env.store, env.leases, env.claims)
+    assert env.attention(wid) == ["ticket_diverged"]  # not claim_lost: no re-take was tried
+    assert env.calls("claim")[-1].argv.count("--renew") == 1 and len(env.calls("claim")) == 1
 
 
 def test_a_claim_that_is_not_ours_is_never_released_by_the_lost_path(env: Env) -> None:

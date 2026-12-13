@@ -3,10 +3,9 @@ run, per-item failure isolation and the attention set.
 
 What this module owns (#33): the lease and its rerun, Expiry, Repair, Claims, Agents, Jobs, the
 attention set (step 12) and the outbox delivery, the report and the exit code, and (#34) the
-Discovery and Read steps (``discovery.py``). The steps that other issues own are called in their
-place in the order through methods that do nothing yet, each marked ``TODO(#N)``: Stale
-flags (#38). Rules (#36, with the multi-plan dialog) and Cleanup (#37, ``teardown.py``) are
-implemented. Linking by tier (#35) is part of Read (``linking.py``).
+Discovery and Read steps (``discovery.py``). Stale flags (#38, ``stale.py``), Rules (#36, with
+the multi-plan dialog) and Cleanup (#37, ``teardown.py``) are implemented. Linking by tier (#35)
+is part of Read (``linking.py``).
 
 Rules (#36) is ``rulestep.py``; this module gives it what the earlier steps of the pass learned
 (``_ItemRun``) and prints its results in the report. Rules the code keeps:
@@ -46,6 +45,7 @@ from . import (
     prompt,
     readside,
     rulestep,
+    stale,
     teardown,
     workstore,
 )
@@ -156,6 +156,7 @@ class _ItemRun:
     adoption: str | None = None  # the result of Agent adoption (``adopted``, ``none``, ``unknown``)
     job_active: bool | None = None  # the job may still run (None: the job was not read)
     rules: rulestep.ItemReport | None = None  # what the Rules step did for the item
+    read_ok: bool = False  # the Read step refreshed the item's pull request facts in this pass
 
 
 @dataclass
@@ -165,6 +166,9 @@ class _Pass:
     errors: list[dict[str, Any]] = field(default_factory=lambda: [])
     released: int = 0
     listing: discovery.DiscoveryState | None = None  # what Discovery read (step 7)
+    discovery_failed: bool = False  # Discovery failed as a whole: the stored facts may be old
+    claims_unreadable: bool = False  # the Claims step found no complete listing (and said so)
+    accounts: dict[str, str | None] = field(default_factory=lambda: {})  # site -> account id
 
     def item(self, work_id: str) -> _ItemRun:
         return self.items.setdefault(work_id, _ItemRun())
@@ -479,6 +483,8 @@ class Sync:
             for error in report.errors:
                 work_id = error.get("work_id") or None
                 code = error.get("code")
+                if code in ("claims_unreadable", "claims_incomplete"):
+                    ps.claims_unreadable = True
                 ps.error(
                     work_id,
                     "claims",
@@ -868,6 +874,7 @@ class Sync:
         rows = discovery.covered_rows(self._rows(ps))
         if not rows:
             return
+        ps.discovery_failed = True  # until it returned: a failure that raised leaves it set
         with self._isolated(ps, "discovery", None):
             ps.listing = discovery.discover(
                 config=self.svc.config.data,
@@ -877,6 +884,7 @@ class Sync:
                 report=self._report(ps, "discovery"),
                 store_cursors=None if ps.only is not None else self._store_cursors,
             )
+            ps.discovery_failed = False
 
     def _store_cursors(self, cursors: dict[str, str]) -> None:
         assert self._sync_lease is not None
@@ -956,6 +964,7 @@ class Sync:
             )
             if linker.run_item(work_id, state).changed:
                 ps.item(work_id).touched = True
+            ps.item(work_id).read_ok = True
 
     def _read_claims(self, ps: _Pass, item: sqlite3.Row, lease: Lease) -> None:
         """The host check of the artifact claims (no forgectl call)."""
@@ -981,8 +990,138 @@ class Sync:
             )
 
     def _stale(self, ps: _Pass) -> None:
-        """Step 9. TODO(#38): ``pr_idle``, ``superseded``, ``pr_closed_unmerged`` and
-        ``ticket_diverged`` for items in an Active phase."""
+        """Step 9: ``pr_idle``, ``superseded``, ``pr_closed_unmerged`` and ``ticket_diverged`` for
+        the items in an Active phase (``stale``). One failing item does not stop the others."""
+        if self.svc.leases is None or self.svc.claims is None:
+            return
+        rows = [r for r in self._rows(ps) if covers("stale_flags", str(r["phase"]))]
+        ids = [str(r["id"]) for r in rows]
+        if not ids:
+            return
+        listing: claims_module.Listing | None = None
+        # one complete listing for the run, read only when a claim is held (a divergence needs
+        # one): an incomplete or unreadable one judges no divergence (a missing claim is never
+        # evidence). The Claims step reported that failure; reading again would report it twice.
+        if not ps.claims_unreadable and any(r["cleanup_claim"] == "held" for r in rows):
+            with self._isolated(ps, "stale", None):
+                found = self.svc.claims.holder_claims()
+                listing = found if found.complete else None
+        for work_id in ids:
+            with self._isolated(ps, "stale", work_id):
+                self._stale_item(ps, work_id, listing)
+
+    def _stale_item(self, ps: _Pass, work_id: str, listing: claims_module.Listing | None) -> None:
+        with self._item_lease(ps, work_id) as lease:
+            if lease is None:
+                return
+            item = self._load(work_id)
+            if item is None or str(item["phase"]) not in ACTIVE:
+                return
+            run = ps.item(work_id)
+            run.touched = True
+            # the flags and the divergence fail apart: a flag that cannot be written never keeps a
+            # diverged claim from being released
+            with self._isolated(ps, "stale", work_id):
+                self._pr_flags(ps, item, lease)
+            with self._isolated(ps, "stale", work_id):
+                self._diverge(ps, item, lease, listing)
+            with self._isolated(ps, "stale", work_id):
+                self._deliver(ps, lease, work_id)
+
+    def _diverge(
+        self,
+        ps: _Pass,
+        item: sqlite3.Row,
+        lease: Lease,
+        listing: claims_module.Listing | None,
+    ) -> None:
+        work_id = str(item["id"])
+        reason = self._diverged_reason(ps, item, listing)
+        if reason is None:
+            return
+        assert self.svc.claims is not None
+        report = claims_module.StepReport()
+        landed = claims_module.diverge(self.store, lease, self.svc.claims, work_id, reason, report)
+        if landed:
+            ps.released += report.released
+        for error in report.errors:  # a release that failed: the Claims step finishes it
+            ps.error(
+                work_id,
+                "stale",
+                _lower_code(error.get("code")),
+                f"{error.get('code')}: {error.get('message')}",
+                mark=str(error.get("code")),
+            )
+
+    def _pr_flags(self, ps: _Pass, item: sqlite3.Row, lease: Lease) -> None:
+        """``pr_idle``, ``pr_closed_unmerged`` and ``superseded``, level-triggered from the stored
+        facts. An item whose discovery or read failed in this run keeps its flags as they are: the
+        facts may be old, and a transient failure never sets or clears a flag."""
+        work_id = str(item["id"])
+        run = ps.item(work_id)
+        if ps.discovery_failed or not run.read_ok:
+            return  # the facts were not refreshed in this pass (a failed Discovery, an item the
+            # Read step did not reach, say a held ticket lease): they may be old
+        if any(e.get("step") in ("discovery", "read") for e in run.errors):
+            return
+        holds = stale.pr_holds(
+            rulestep.link_rows(self.conn, work_id),
+            durations.now(),
+            discovery.idle_after(self.svc.config.data),
+        )
+        if holds is None:
+            return
+        with self.store.transaction(lease) as conn:
+            attention_store.reconcile(
+                conn, work_id, holds, actor=self.svc.actor, state_dir=self.svc.state_dir
+            )
+
+    def _diverged_reason(
+        self, ps: _Pass, item: sqlite3.Row, listing: claims_module.Listing | None
+    ) -> str | None:
+        """Whether the ticket diverged (``stale.divergence``); only an item whose claim is held
+        and that is not yet marked diverged is judged, and only from a complete listing."""
+        work_id = str(item["id"])
+        if listing is None or item["cleanup_claim"] != "held":
+            return None
+        if any(e["reason"] == "ticket_diverged" for e in attention_store.read(self.conn, work_id)):
+            return None  # the Claims step finishes the release of a divergence
+        try:
+            requested = json.loads(item["requested_keys"] or "[]")
+        except ValueError:
+            requested = []
+        keys = [str(item["key"]), *(k for k in requested if isinstance(k, str))]
+        entry = claims_module.find_entry(listing, str(item["site"]), keys)
+        if entry is None or entry.hidden or entry.state is None:
+            return None
+        rows = rulestep.link_rows(self.conn, work_id)
+        account: str | None = None
+        if entry.state == "reassigned" and item["start_assignee"] is not None:
+            account = self._account(ps, str(item["site"]))
+        due = False
+        if entry.state == "done":
+            run = ps.item(work_id)
+            due = stale.rule_due(
+                self.conn,
+                item,
+                self.svc.config.data,
+                rulestep.StepInputs(run.facts, run.adoption, run.job_active),
+                entry.ticket_status,
+            )
+        return stale.divergence(item, entry, rows, account=account, due=due)
+
+    def _account(self, ps: _Pass, site: str) -> str | None:
+        """The account id of the user on ``site`` (``ticketctl whoami``), asked once per site and
+        run; a failure raises and is the failure of the item's step, so no flag is set from a
+        guess (and nothing is remembered)."""
+        if site in ps.accounts:
+            return ps.accounts[site]
+        result = self.svc.gateway.call("ticketctl", ["whoami", "--site", site, "--json"])
+        data = result.require_object()
+        value = data.get("account_id")
+        account = value if isinstance(value, str) and value else None
+        ps.accounts[site] = account
+        return account
 
     def _rules(self, ps: _Pass) -> None:
         """Step 10: the due events of every item in an Active phase (and the retry of a merged

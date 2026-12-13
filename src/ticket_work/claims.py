@@ -182,6 +182,9 @@ class Entry:
     ttl_s: int | None
     state: str | None
     hidden: bool
+    # the name of the ticket's status as ticket-queue last refreshed it (``ticket.status.name``);
+    # compared with ``last_written_status`` only, never stored or printed
+    ticket_status: str | None = None
 
     def keys(self) -> frozenset[str]:
         return frozenset({self.key.upper(), *(k.upper() for k in self.requested_keys)})
@@ -212,6 +215,9 @@ def parse_entry(raw: object) -> Entry | None:
     )
     holder = data.get("holder")
     state = data.get("ticket_state")
+    ticket = data.get("ticket")
+    status = ticket.get("status") if isinstance(ticket, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    status_name = status.get("name") if isinstance(status, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     return Entry(
         site=site,
         key=key,
@@ -223,6 +229,7 @@ def parse_entry(raw: object) -> Entry | None:
         ttl_s=_int(data.get("ttl_s")),
         state=state if isinstance(state, str) and state in CLAIM_STATES else None,
         hidden=data.get("hidden") is True,
+        ticket_status=status_name if isinstance(status_name, str) and status_name else None,
     )
 
 
@@ -868,6 +875,11 @@ def _item_step(
             return
         try:
             if scope.covers("claims_renew", item.phase, claim_held=True):
+                if item.phase in scope.ACTIVE and _has_attention(store, item.id, "ticket_diverged"):
+                    # a divergence whose release did not finish (a crash, a failed release): the
+                    # claim is released, never renewed or taken again
+                    _release_diverged(store, lease, claims, item, report)
+                    return
                 _renew_or_retake(store, lease, claims, listing, item, report)
             elif scope.covers("claims_release", item.phase, claim_held=True):
                 _release_finished(store, lease, claims, item, report)
@@ -981,19 +993,70 @@ def _diverged(
     report: StepReport,
 ) -> None:
     """A renewal refused with ``gone`` or ``hidden``: ``ticket_diverged`` and one plain release
-    (Stale and diverged work); for a merged item only the release."""
+    (Stale and diverged work); for a merged item only the release.
+
+    The attention is recorded first, in its own transaction, and the release follows: a crash
+    between them leaves an item that says ``ticket_diverged`` with the claim still held, which
+    ``_release_diverged`` completes at the next run. The reverse order would end, after a crash,
+    in a re-take that ticket-queue refuses and so in ``claim_lost``."""
+    if active:
+        with store.transaction(lease) as conn:
+            attention_store.set_attention(
+                conn, item.id, "ticket_diverged", reason, actor="auto:ticket-work"
+            )
+            # a claim that was lost earlier is not lost any more: the ticket diverged, and the
+            # item says that alone
+            attention_store.clear_attention(conn, item.id, "claim_lost")
+    _release_diverged(store, lease, claims, item, report)
+
+
+def _release_diverged(
+    store: Store, lease: Lease, claims: Claims, item: _Item, report: StepReport
+) -> None:
+    """The one plain release of a diverged item, then ``cleanup.claim: released``. The claim is
+    released with this store's holder only: a claim that is not ours is refused by ticket-queue and
+    counts as released, so nothing of another holder is ever released."""
     released = claims.release(item.site, item.key, ReleaseMode.PLAIN, work_id=item.id)
     if not released.gone:
         _error(report, item.id, "release_failed", "the claim could not be released")
         return
     with store.transaction(lease) as conn:
-        if active:
-            attention_store.set_attention(
-                conn, item.id, "ticket_diverged", reason, actor="auto:ticket-work"
-            )
         mark_released(conn, item.id)
     report.diverged.append(item.id)
     report.released += 1
+
+
+def _has_attention(store: Store, work_id: str, reason: str) -> bool:
+    return any(e["reason"] == reason for e in attention_store.read(store.conn, work_id))
+
+
+def diverge(
+    store: Store,
+    lease: Lease,
+    claims: Claims,
+    work_id: str,
+    reason: str,
+    report: StepReport,
+) -> bool:
+    """Sync step 9 (Stale and diverged work): the ticket of an Active item with a held claim
+    diverged. Records ``ticket_diverged`` (``reason`` is the claim state: ``gone``, ``reassigned``
+    or ``done``), then releases the claim plainly once and sets ``cleanup.claim: released``, in
+    that order. The caller holds the ticket lease. ``True`` when the item is diverged and its
+    claim released; a release that failed leaves the attention and the held claim for the Claims
+    step of the next run (``report.errors``)."""
+    item = _load_item(store, work_id)
+    if item is None or item.cleanup_claim != "held" or item.phase not in scope.ACTIVE:
+        return False
+    if not REASON_RE.fullmatch(reason):
+        raise ClaimError("a divergence reason is not a code")
+    _diverged(store, lease, claims, item, reason, True, report)
+    return work_id in report.diverged
+
+
+def find_entry(listing: Listing, site: str, keys: Iterable[str]) -> Entry | None:
+    """The listed claim of the item with ``site`` and ``keys`` (its key and requested keys)."""
+    wanted = {k.upper() for k in keys}
+    return next((e for e in listing.entries if e.site == site and wanted & e.keys()), None)
 
 
 def _sweep(

@@ -3,7 +3,7 @@
 Discovery lists the user's pull requests per mapped repository (``forgectl prs``) with a cursor per
 repository; Read refreshes the stored facts of the linked pull requests (``forgectl show``, and
 ``snapshot --no-bodies`` for the idle signal) and checks the hosts of the agent's artifact claims.
-Linking by tier is ``linking`` (#35) and the stale flags belong to #38: this module stores
+Linking by tier is ``linking`` (#35) and the stale flags are ``stale`` (#38): this module stores
 facts and nothing else about a link, and hands the listing to later steps through
 ``DiscoveryState``.
 
@@ -62,6 +62,11 @@ Report = Callable[..., None]
 def host_of(repo: str) -> str:
     """The host part of a ``host/path`` repository id (lower case)."""
     return repo.split("/", 1)[0].lower()
+
+
+def idle_after(config: Mapping[str, Any]) -> timedelta:
+    """``sync.pr_idle_after`` (default 14 days): the idle threshold of the probe and of the flag."""
+    return _duration(config, "pr_idle_after", DEFAULT_IDLE)
 
 
 def _duration(config: Mapping[str, Any], key: str, default: timedelta) -> timedelta:
