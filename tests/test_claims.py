@@ -714,6 +714,39 @@ def test_a_diverged_merged_item_releases_without_attention(env: Env) -> None:
     assert env.attention(wid) == [] and env.row(wid)["cleanup_claim"] == "released"
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [{"phase": "stopped"}, {"phase": "merged"}, {"cleanup_claim": "released"}],
+    ids=["stopped", "merged", "claim-released"],
+)
+def test_diverge_judges_only_an_active_item_that_holds_its_claim(
+    env: Env, fields: dict[str, Any]
+) -> None:
+    wid = env.item(**fields)
+    with env.leases.acquire("ticket", wid, timeout=0.0) as lease:
+        report = cl.StepReport()
+        assert cl.diverge(env.store, lease, env.claims, wid, "gone", report) is False
+    assert env.calls("release") == [] and env.attention(wid) == []
+
+
+def test_a_merged_item_with_a_leftover_divergence_mark_is_renewed_not_released(env: Env) -> None:
+    """The release of a half-done divergence belongs to an Active item: the mark is cleared when
+    an item leaves the Active phases, and a merged item that still shows it keeps its claim for
+    the cleanup."""
+    wid = env.item(phase="merged")
+    env.store.conn.execute(
+        "UPDATE work_items SET attention = ? WHERE id = ?",
+        ('[{"reason": "ticket_diverged", "detail": null, "since": "2026-12-01T00:00:00Z"}]', wid),
+    )
+    env.store.conn.commit()
+    _listing(env, entry(holder=env.holder, remaining=100))
+    env.fakes.respond(
+        "ticket-queue", "claim", payload=claim_answer(holder=env.holder, renewed=True)
+    )
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.renewed == [wid] and env.calls("release") == []
+
+
 def test_a_renewal_whose_answer_was_lost_is_checked_and_not_counted(env: Env) -> None:
     wid = env.item()
     _listing(env, entry(holder=env.holder, remaining=100))

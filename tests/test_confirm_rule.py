@@ -142,6 +142,27 @@ def test_a_rule_that_is_gone_rejects_the_record(
     assert status_of(env, pid) == "rejected" and writes(env) == []
 
 
+def test_a_record_of_a_diverged_item_is_rejected_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A divergence (recorded while the record waited) ends the ticket writes of the item: the
+    record is rejected as ``item_diverged`` and nothing is written."""
+    from ticket_work import attention_store
+
+    env, pid = record_env(monkeypatch, fakes, tmp_path)
+    with env.store.transaction() as conn:
+        attention_store.set_attention(conn, WORK_ID, "ticket_diverged", "done", actor="auto:test")
+    code, out = confirm(env, capsys, pid)
+    assert code == 20 and out["error"]["reason"] == "precondition_failed"
+    assert out["error"]["details"]["why"] == "item_diverged"
+    assert status_of(env, pid) == "rejected" and writes(env) == [] and releases(env) == []
+    details = json.loads(next(p["details"] for p in env.pending() if p["id"] == pid))
+    assert details["rejected_by"] == "confirm_recheck" and details["reason"] == "item_diverged"
+
+
 def test_a_from_that_no_longer_matches_rejects_the_record(
     monkeypatch: pytest.MonkeyPatch,
     fakes: FakeTools,

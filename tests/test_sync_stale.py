@@ -211,6 +211,24 @@ def test_a_newer_pull_request_on_the_same_base_supersedes_the_older_open_one(
     assert attention(env)["superseded"] == {"pr_ids": ["PR_1"]}
 
 
+def test_pull_request_numbers_order_as_numbers_not_as_text(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(9), PR(10)])
+    run_sync(env, capsys)
+    assert attention(env)["superseded"] == {"pr_ids": ["PR_9"]}
+
+
+def test_pull_requests_of_different_repositories_never_supersede(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1), PR(2)])
+    env.store.conn.execute("UPDATE links SET repo_id = 'R_other' WHERE pr_id = 'PR_2'")
+    env.store.conn.commit()
+    run_sync(env, capsys)
+    assert "superseded" not in attention(env)
+
+
 def test_a_closed_older_pull_request_is_superseded_too(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -267,6 +285,30 @@ def test_the_event_superseded_declines_are_not_confused_with_the_flag(
     assert not any(v == ("declined", "superseded") for v in events(env).values())
 
 
+@pytest.mark.parametrize(
+    ("url", "number"),
+    [
+        ("host.example/org/repo#12", 12),
+        ("https://host.example/org/repo/pull/7", 7),
+        ("https://host.example/org/repo/pull/7/", 7),
+        ("https://host.example/org/repo/-/merge_requests/3?tab=1#note", 3),
+        ("https://host.example/o/r/issues/1?a=/pull/9", None),
+        ("https://host.example/o/r/issues/1#/pull/9", None),
+        ("o/r#7\n", None),
+        ("https://host.example/o/r/pull/9\n", None),
+        ("o/r?x=#7", None),
+        ("host.example/org/repo", None),
+        (None, None),
+    ],
+)
+def test_the_number_of_a_pull_request_is_read_from_the_path_only(
+    url: str | None, number: int | None
+) -> None:
+    from ticket_work.stale import pr_number
+
+    assert pr_number(url) == number
+
+
 # --- facts that cannot be judged, failures -------------------------------------------------------
 
 
@@ -302,6 +344,27 @@ def test_a_failed_read_in_the_run_sets_and_clears_no_flag(
     code, out, _ = run_sync(env, capsys)
     assert code == 12 and "pr_idle" not in attention(env)
     assert {e["step"] for e in sync_item(out)["errors"]} & {"read", "discovery"}
+
+
+def test_a_failed_listing_of_the_repository_sets_and_clears_no_flag(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pull request listing of the item's repository failed in this run (Discovery reports
+    it for the item): the stored facts may be old, though the Read step went on."""
+    from ticket_work import discovery as discovery_module
+
+    def failing(**kwargs: Any) -> Any:
+        kwargs["report"](WORK_ID, "lower_failed", "the listing failed", mark="network_error")
+        return discovery_module.DiscoveryState()
+
+    seed(env, [PR(1, state="closed")])
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery_module, "discover", failing)
+        code, out, _ = run_sync(env, capsys)
+    assert code == 12 and "pr_closed_unmerged" not in attention(env)
+    assert "discovery" in {e["step"] for e in sync_item(out)["errors"]}
+    run_sync(env, capsys)
+    assert "pr_closed_unmerged" in attention(env)
 
 
 def test_a_failed_idle_probe_never_sets_pr_idle(
@@ -518,9 +581,230 @@ def test_a_done_ticket_diverges_only_after_the_due_rule_was_evaluated(
     claim_state(env, "done", status="Done")
     run_sync(env, capsys)
     assert "ticket_diverged" not in attention(env) and releases(env) == []
-    assert outcomes(env)["pr_opened"][0] in ("applied", "skipped", "pending")
+    assert outcomes(env)["pr_opened"] == ("applied", None)
     run_sync(env, capsys)  # the rule is settled now: the status differs from the one written
     assert "ticket_diverged" in attention(env) and len(releases(env)) == 1
+
+
+def _setup_done(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path, capsys: Any
+) -> StartEnv:
+    """A working item whose ticket was moved to Done by someone else; the first run has no stored
+    event yet (so the rule is due), and the Rules step records ``pr_opened`` as ``from_mismatch``
+    at the status ``Done``."""
+    env = rules_env(monkeypatch, fakes, tmp_path, OPENED)
+    seed(env, [PR(1)], phase="working", last_written_status="In Progress", live="Done")
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+    assert outcomes(env)["pr_opened"] == ("skipped", "from_mismatch")
+    return env
+
+
+RETRY_OUTCOMES = [
+    pytest.param("skipped", "from_mismatch", id="from_mismatch"),
+    pytest.param("failed", None, id="failed"),
+    pytest.param("skipped", "vetoed", id="vetoed"),
+]
+
+
+@pytest.mark.parametrize(("outcome", "reason"), RETRY_OUTCOMES)
+def test_a_retry_on_change_outcome_at_the_status_seen_is_not_due_so_the_done_ticket_diverges(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    reason: str | None,
+) -> None:
+    """An event that is not evaluated again until the rule or the status changes is not due
+    (statusmap.needs_reevaluation), even though the Rules step does not call it final."""
+    env = _setup_done(monkeypatch, fakes, tmp_path, capsys)
+    env.store.conn.execute(
+        "UPDATE events SET outcome = ?, reason = ? WHERE event = 'pr_opened'", (outcome, reason)
+    )
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert attention(env)["ticket_diverged"] == {"code": "done"}
+    assert len(releases(env)) == 1
+
+
+@pytest.mark.parametrize(("outcome", "reason"), RETRY_OUTCOMES)
+def test_a_retry_on_change_outcome_at_another_status_is_due_and_keeps_the_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    reason: str | None,
+) -> None:
+    env = _setup_done(monkeypatch, fakes, tmp_path, capsys)
+    env.store.conn.execute(
+        "UPDATE events SET outcome = ?, reason = ?, seen_status = 'Blocked' "
+        "WHERE event = 'pr_opened'",
+        (outcome, reason),
+    )
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)  # step 9 judges before the Rules step settles the event again
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+@pytest.mark.parametrize("final", ["applied", "declined"])
+def test_a_final_outcome_is_not_due_so_the_done_ticket_diverges(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    final: str,
+) -> None:
+    env = _setup_done(monkeypatch, fakes, tmp_path, capsys)
+    env.store.conn.execute(
+        "UPDATE events SET outcome = ?, reason = NULL WHERE event = 'pr_opened'", (final,)
+    )
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert attention(env)["ticket_diverged"] == {"code": "done"}
+
+
+def test_a_done_ticket_with_the_status_written_in_another_case_does_not_diverge(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], last_written_status="Won't Do")
+    claim_state(env, "done", status="won't do")
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_gone_entry_with_no_ticket_status_diverges(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The pinned listing has null title, status and url for a gone ticket."""
+    seed(env, [PR(1)])
+    claim = entry(KEY, holder=env.holder, state="gone")
+    claim["ticket"] = {"title": None, "status": None, "url": None}
+    env.fakes.respond("ticket-queue", "claims", payload=listing(claim), first=True)
+    run_sync(env, capsys)
+    assert attention(env)["ticket_diverged"] == {"code": "gone"}
+    assert len(releases(env)) == 1
+
+
+def test_a_done_entry_with_a_null_ticket_status_does_not_diverge(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], last_written_status="In Progress")
+    claim = entry(KEY, holder=env.holder, state="done")
+    claim["ticket"]["status"] = None
+    env.fakes.respond("ticket-queue", "claims", payload=listing(claim), first=True)
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_done_ticket_does_not_diverge_while_the_agent_could_not_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The agent rules (``agent_blocked``) are invisible when the Agents step failed for the item:
+    a rule may be due, so a transient read failure must not diverge the item."""
+    blocked = "      agent_blocked: {to: Blocked, from: [In Progress], confirm: auto}\n"
+    env = rules_env(monkeypatch, fakes, tmp_path, blocked)
+    seed(env, [PR(1)], last_written_status="In Progress")
+    claim_state(env, "done", status="Done")
+    env.fakes.fail_exit("agent-spawn", 12, "show", first=True)
+    code, out, _ = run_sync(env, capsys)
+    assert code == 12
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_done_ticket_with_a_pull_request_that_cannot_be_read_does_not_diverge(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The pull request might be merged: no evidence of a divergence."""
+    seed(env, [PR(1)], last_written_status="In Progress")
+    env.store.conn.execute("UPDATE links SET facts = NULL WHERE pr_id = 'PR_1'")
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_merged_pull_request_that_does_not_count_does_not_keep_a_done_ticket_from_diverging(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(
+        env,
+        [PR(1), PR(2, state="merged", base="elsewhere", counts=False)],
+        last_written_status="In Progress",
+    )
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert attention(env)["ticket_diverged"] == {"code": "done"}
+
+
+def test_an_event_whose_rule_text_changed_is_due_again(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _setup_done(monkeypatch, fakes, tmp_path, capsys)
+    env.store.conn.execute(
+        "UPDATE events SET rule_hash = ? WHERE event = 'pr_opened'", ("f" * 64,)
+    )  # the rule was edited since: the Rules step retries it
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_rule_that_is_never_asked_is_not_due(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    never = "      pr_opened: {to: In Review, from: [In Progress], confirm: never}\n"
+    env = rules_env(monkeypatch, fakes, tmp_path, never)
+    seed(env, [PR(1)], phase="working", last_written_status="In Progress")
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert attention(env)["ticket_diverged"] == {"code": "done"}
+
+
+def test_a_done_ticket_of_a_board_that_left_the_configuration_is_not_judged(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], last_written_status="In Progress")
+    env.store.conn.execute("UPDATE work_items SET board = 'gone-board'")
+    env.store.conn.commit()
+    claim_state(env, "done", status="Done")
+    run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and releases(env) == []
+
+
+def test_a_hidden_entry_and_a_missing_entry_judge_nothing_in_the_pure_judgement() -> None:
+    from ticket_work.claims import Entry
+    from ticket_work.stale import divergence
+
+    row = {"start_assignee": None, "last_written_status": "In Progress"}
+    hidden = Entry(
+        site="main",
+        key=KEY,
+        requested_keys=(),
+        holder=None,
+        claimed_at=None,
+        renewed_at=None,
+        expires_at=None,
+        ttl_s=None,
+        state="gone",
+        hidden=True,
+    )
+    assert divergence(row, hidden, [], account=None, due=False) is None  # type: ignore[arg-type]
+    assert divergence(row, None, [], account=None, due=False) is None  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("state", ["ok", "moved"])
@@ -543,15 +827,16 @@ def test_a_hidden_entry_and_a_missing_entry_diverge_nothing_here(
         payload=listing({"site": "main", "key": KEY, "requested_keys": [], "hidden": True}),
         first=True,
     )
-    run_sync(env, capsys)
-    assert "ticket_diverged" not in attention(env)
+    code, out, _ = run_sync(env, capsys)
+    assert "ticket_diverged" not in attention(env) and out["errors"] == [] and code == 0
     env.fakes.respond("ticket-queue", "claims", payload=listing(), first=True)
     env.fakes.respond("ticket-queue", "claim", sample="claim/default", first=True)
-    run_sync(env, capsys)
+    code, out, _ = run_sync(env, capsys)
     assert "ticket_diverged" not in attention(env)  # a lapsed claim is the Claims step's
+    assert out["errors"] == [] and code == 0
 
 
-def test_an_incomplete_or_failed_listing_judges_no_divergence(
+def test_an_incomplete_listing_judges_no_divergence_and_is_reported_once(
     env: StartEnv, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seed(env, [PR(1)])
@@ -559,10 +844,34 @@ def test_an_incomplete_or_failed_listing_judges_no_divergence(
     env.fakes.respond("ticket-queue", "claims", payload=listing(claim, complete=False), first=True)
     code, out, _ = run_sync(env, capsys)
     assert "ticket_diverged" not in attention(env) and releases(env) == []
+    assert item(env)["cleanup_claim"] == "held"
+    # the Claims step said so; step 9 neither reads the listing again nor repeats the error
+    assert [(e["step"], e["code"], e["work_id"]) for e in out["errors"]] == [
+        ("claims", "lower_failed", None)
+    ]
+    assert code == 12 and len(env.calls("ticket-queue", "claims")) == 1
+
+
+def test_a_failed_listing_judges_no_divergence_and_is_reported_once(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)])
     env.fakes.fail_exit("ticket-queue", 12, "claims", first=True)
-    run_sync(env, capsys)
+    code, out, _ = run_sync(env, capsys)
     assert "ticket_diverged" not in attention(env) and releases(env) == []
-    assert item(env)["cleanup_claim"] == "held" and code in (0, 12) and out["errors"] is not None
+    assert item(env)["cleanup_claim"] == "held"
+    assert [(e["step"], e["work_id"]) for e in out["errors"]] == [("claims", None)]
+    assert code == 12 and len(env.calls("ticket-queue", "claims")) == 1
+
+
+def test_the_claims_are_not_listed_in_step_9_when_no_item_holds_one(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], cleanup_claim="released")
+    claim_state(env, "gone")
+    run_sync(env, capsys)
+    assert len(env.calls("ticket-queue", "claims")) == 1  # the Claims step's own listing
+    assert "ticket_diverged" not in attention(env)
 
 
 def test_a_claim_held_by_another_holder_is_never_released(
@@ -591,6 +900,39 @@ def test_a_failed_release_leaves_the_record_and_the_next_run_finishes_it(
     assert any(e["step"] == "stale" for e in sync_item(out)["errors"])
     code, _, _ = run_sync(env, capsys)
     assert code == 0 and item(env)["cleanup_claim"] == "released" and claim_calls(env) == []
+
+
+def test_a_release_that_keeps_failing_is_tried_once_per_run(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The Claims step finishes the release of a recorded divergence; step 9 does not judge the
+    item again and so does not release a second time in the same run."""
+    seed(env, [PR(1)])
+    claim_state(env, "gone")
+    env.fakes.fail_exit("ticket-queue", 12, "release")
+    run_sync(env, capsys)
+    assert len(releases(env)) == 1 and "ticket_diverged" in attention(env)
+    claim_state(env, "gone")
+    run_sync(env, capsys)
+    assert len(releases(env)) == 2 and item(env)["cleanup_claim"] == "held"
+
+
+def test_an_item_that_released_its_claim_is_not_judged_for_divergence(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], cleanup_claim="released", start_assignee="acct-0001")
+    add_second_item(env, "DEMO-3", prs=[PR(31)])  # this one holds its claim: the listing is read
+    both = listing(
+        entry(KEY, holder=env.holder, state="reassigned"),
+        entry("DEMO-3", holder=env.holder, state="ok"),
+    )
+    env.fakes.respond("ticket-queue", "claims", payload=both, first=True)
+    env.fakes.respond(
+        "ticketctl", "whoami", payload=sample("ticketctl/whoami/provider"), first=True
+    )
+    run_sync(env, capsys)
+    assert env.calls("ticketctl", "whoami") == []
+    assert "ticket_diverged" not in attention(env)
 
 
 def test_one_failing_release_does_not_stop_the_other_item(
@@ -652,6 +994,95 @@ def test_a_lapsed_claim_that_cannot_be_retaken_is_claim_lost_and_held_again_clea
     claim_state(env, "ok")
     run_sync(env, capsys)
     assert "claim_lost" not in attention(env)
+
+
+# --- facts that were not refreshed in this run --------------------------------------------------
+
+
+def test_an_item_the_read_step_did_not_refresh_keeps_its_flags_as_they_are(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Read step skipped the item (its ticket lease was held, say): the stored facts may be
+    old, so a flag is neither set from them nor cleared by them."""
+    from ticket_work import sync as sync_module
+
+    def skipped(self: Any, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    seed(env, [PR(1, state="closed")])
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_module.Sync, "_read_item", skipped)
+        run_sync(env, capsys)
+    assert "pr_closed_unmerged" not in attention(env)
+    run_sync(env, capsys)
+    assert "pr_closed_unmerged" in attention(env)
+    env.store.conn.execute(
+        "UPDATE links SET facts = ? WHERE pr_id = 'PR_1'", (PR(1).facts(),)
+    )  # an open pull request now
+    env.store.conn.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_module.Sync, "_read_item", skipped)
+        run_sync(env, capsys)
+    assert "pr_closed_unmerged" in attention(env)  # not cleared from facts nobody refreshed
+
+
+def test_a_discovery_that_failed_as_a_whole_sets_and_clears_no_flag(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_work import discovery as discovery_module
+    from ticket_work.gateway import LowerFailure
+
+    def boom(**_: Any) -> Any:
+        raise LowerFailure(code="lower_failed", message="forgectl failed", tool="forgectl")
+
+    seed(env, [PR(1, state="closed")])
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery_module, "discover", boom)
+        code, out, _ = run_sync(env, capsys)
+    assert code == 12 and "pr_closed_unmerged" not in attention(env)
+    assert any(e["step"] == "discovery" for e in out["errors"])
+    run_sync(env, capsys)
+    assert "pr_closed_unmerged" in attention(env)
+
+
+def test_a_claim_lost_flag_is_cleared_when_the_divergence_is_recorded(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The renewal of a claim that was lost earlier is refused ``gone``: the item says
+    ``ticket_diverged``, not both."""
+    from ticket_work import attention_store
+
+    seed(env, [PR(1)])
+    with env.store.transaction() as conn:
+        attention_store.set_attention(conn, WORK_ID, "claim_lost", "claimed", actor="auto:test")
+    claim = entry(KEY, holder=env.holder, state="gone", remaining=60)
+    env.fakes.respond("ticket-queue", "claims", payload=listing(claim), first=True)
+    env.fakes.fail_error(
+        "ticket-queue", 20, "refused", reason="gone", command="claim", argv_has=("--renew",)
+    )
+    run_sync(env, capsys)
+    assert "ticket_diverged" in attention(env) and "claim_lost" not in attention(env)
+    assert item(env)["cleanup_claim"] == "released"
+
+
+def test_two_reassigned_items_of_one_site_ask_whoami_once(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(env, [PR(1)], start_assignee="acct-0001")
+    add_second_item(env, "DEMO-3", prs=[PR(31)])
+    env.store.conn.execute("UPDATE work_items SET start_assignee = 'acct-0001'")
+    env.store.conn.commit()
+    both = listing(
+        entry(KEY, holder=env.holder, state="reassigned"),
+        entry("DEMO-3", holder=env.holder, state="reassigned"),
+    )
+    env.fakes.respond("ticket-queue", "claims", payload=both, first=True)
+    env.fakes.respond(
+        "ticketctl", "whoami", payload=sample("ticketctl/whoami/provider"), first=True
+    )
+    run_sync(env, capsys)
+    assert len(env.calls("ticketctl", "whoami")) == 1
+    assert len(releases(env)) == 2
 
 
 # --- crash windows -------------------------------------------------------------------------------

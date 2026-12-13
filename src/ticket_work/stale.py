@@ -22,17 +22,18 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from . import attention, rulestep, statusmap, workstore
 from .attention import Hold, PrView
 from .claims import Entry
 from .prlist import parse_ts
-from .rulewrite import is_final
 
 PR_STATES: Final = ("open", "closed", "merged")
 # The number of a pull request as the stored url shows it: ``<repo>#12`` (what forgectl prints),
 # or the path of a web url (``/pull/12``, ``/merge_requests/12``).
-_NUMBER_RE: Final = re.compile(r"(?:#|/pull/|/merge_requests/)([0-9]{1,9})/?$")
+# ``\Z``, not ``$``: a trailing newline is no number
+_NUMBER_RE: Final = re.compile(r"(?:#|/pull/|/merge_requests/)([0-9]{1,9})/?\Z")
 MAX_VIEWS: Final = 200
 
 
@@ -50,7 +51,18 @@ def pr_number(url: object) -> int | None:
     """The number of a pull request from its stored url, ``None`` when it does not show one."""
     if not isinstance(url, str) or len(url) > 512:
         return None
-    found = _NUMBER_RE.search(url)
+    if any(c.isspace() or not c.isprintable() for c in url):
+        return None  # urlsplit would drop a newline silently, ``\Z`` alone does not see the rest
+    # a web url shows its number in the path only (a query or a fragment may carry anything,
+    # ``?a=/pull/9``); the forgectl form ``<repo>#12`` has no scheme and its ``#`` is the number
+    if "://" in url:
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            return None
+    else:
+        path = url.split("?", 1)[0]
+    found = _NUMBER_RE.search(path)
     return int(found.group(1)) if found is not None else None
 
 
@@ -122,10 +134,14 @@ def rule_due(
     item: sqlite3.Row,
     config: Mapping[str, Any],
     inputs: rulestep.StepInputs,
+    live_status: str | None,
 ) -> bool:
     """Whether an event with a rule (not ``confirm: never``) is still due for ``item``: the rules
-    step has yet to apply it, and a ticket that someone moved is not news until it has. A board
-    that left the configuration cannot be judged, which counts as due."""
+    step would evaluate it again (``statusmap.needs_reevaluation`` against ``live_status``, the
+    ticket's status as the claim listing shows it), and a ticket that someone moved is not news
+    until it has. An event that is final, or that retries only when the rule or the status changes
+    and neither did (``from_mismatch``, ``vetoed``, ``failed``), is not due. A board that left the
+    configuration cannot be judged, which counts as due."""
     boards = config["boards"]
     name = str(item["board"] or "")
     if name not in boards:
@@ -135,14 +151,27 @@ def rule_due(
     )
     work_id = str(item["id"])
     derived = rulestep.derive(conn, item, inputs, rulestep.attention_codes(conn, work_id))
+    if not derived.agent_known:
+        return True  # the agent events are invisible (the Agents step failed): one may be due
     for event in derived.all:
-        if smap.active(event.name) is None:
+        rule = smap.active(event.name)
+        if rule is None:
             continue
         row = workstore.load_event(conn, work_id, event.name, event.key)
-        stored = None if row is None or row["outcome"] is None else row
-        if not is_final(stored):
+        if row is None or row["outcome"] is None:
+            return True
+        stored = statusmap.StoredEvent(
+            str(row["outcome"]), row["reason"], row["rule_hash"], row["seen_status"]
+        )
+        if statusmap.needs_reevaluation(stored, statusmap.rule_hash(rule), live_status):
             return True
     return False
+
+
+def same_status(left: str, right: str) -> bool:
+    """Two names of one status: case and surrounding blanks do not tell them apart (as ``start``
+    compares the live status with the rule's)."""
+    return left.strip().casefold() == right.strip().casefold()
 
 
 def divergence(
@@ -172,7 +201,10 @@ def divergence(
             return "reassigned"
         return "reassigned" if account is not None and account == start else None
     if entry.state == "done":
-        if entry.ticket_status is None or entry.ticket_status == item["last_written_status"]:
+        written = item["last_written_status"]
+        if entry.ticket_status is None or (
+            isinstance(written, str) and same_status(entry.ticket_status, written)
+        ):
             return None
         if due or merge_possible(rows):
             return None

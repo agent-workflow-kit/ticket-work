@@ -1004,6 +1004,9 @@ def _diverged(
             attention_store.set_attention(
                 conn, item.id, "ticket_diverged", reason, actor="auto:ticket-work"
             )
+            # a claim that was lost earlier is not lost any more: the ticket diverged, and the
+            # item says that alone
+            attention_store.clear_attention(conn, item.id, "claim_lost")
     _release_diverged(store, lease, claims, item, report)
 
 
