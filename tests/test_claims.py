@@ -1135,16 +1135,25 @@ def test_find_ignores_the_same_key_on_another_site(env: Env) -> None:
     assert (result.status, result.recovered) == ("failed", True)
 
 
-def test_a_failed_release_inside_a_divergence_changes_nothing(env: Env) -> None:
+def test_a_failed_release_inside_a_divergence_keeps_the_record_and_the_next_run_finishes(
+    env: Env,
+) -> None:
+    """The attention is recorded before the release: a failed release leaves ``ticket_diverged``
+    and the held claim, and the next run releases without a renewal or a re-take."""
     wid = env.item()
-    _listing(env, entry(holder=env.holder, remaining=100))
+    env.fakes.respond(
+        "ticket-queue", "claims", payload=listing(entry(holder=env.holder, remaining=100))
+    )  # the claim stays listed: the failed release is checked against the listing
     env.fakes.fail_error(
         "ticket-queue", 20, "refused", reason="gone", command="claim", argv_has=("--renew",)
     )
-    env.fakes.fail_exit("ticket-queue", 12, "release")
+    env.fakes.fail_exit("ticket-queue", 12, "release", nth=1)
     report = run_step(env.store, env.leases, env.claims)
-    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == []
+    assert env.row(wid)["cleanup_claim"] == "held" and env.attention(wid) == ["ticket_diverged"]
     assert report.diverged == [] and [e["code"] for e in report.errors] == ["release_failed"]
+    report = run_step(env.store, env.leases, env.claims)
+    assert report.diverged == [wid] and env.row(wid)["cleanup_claim"] == "released"
+    assert len(env.calls("claim")) == 1 and len(env.calls("release")) == 2  # no new claim call
 
 
 def test_a_failed_release_in_the_sweep_is_an_error_and_nothing_else(env: Env) -> None:

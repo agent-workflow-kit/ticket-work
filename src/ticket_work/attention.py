@@ -365,7 +365,8 @@ CLEARS_ON: Final[dict[Trigger, tuple[str, ...]]] = {
     Trigger.JOB_ADDED: ("job_failed",),
     Trigger.SYNC_OK: ("sync_failed",),
     Trigger.TEARDOWN_DONE: ("teardown_refused",),
-    Trigger.MERGED: ("sprint_failed",),
+    # the pull request flags describe work in progress: an item that merged has none
+    Trigger.MERGED: ("pr_idle", "pr_closed_unmerged", "superseded", "sprint_failed"),
     Trigger.CLAIM_HELD: ("claim_lost",),
     Trigger.AGENT_FOUND: ("agent_missing",),
     Trigger.LEFT_ACTIVE: ("ticket_diverged",),
