@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
-from . import durations, outbox, prompt, statusmap, workstore
+from . import beforeconfirm, durations, outbox, prompt, statusmap, workstore
 from .audit import Attempt
 from .events import PR_EVENT_ORDER, Event
 from .exits import CallContext, Subject, map_lower
@@ -540,6 +540,15 @@ class RuleWriter:
             changes=[c for w in planned.writes for c in display_changes(w.plan)],
         )
 
+    def _gate(self, planned: _Set, request: ConfirmRequest) -> beforeconfirm.GateStop | None:
+        """ticketctl's ``before_confirm`` gate (Before-confirm gate), asked only when the matrix
+        would end in a question or a pending record."""
+        if not planned.writes or not beforeconfirm.is_gated(request):
+            return None
+        return beforeconfirm.check(
+            self.svc.gateway, planned.writes, actor=self.svc.actor, decision_ids=self.decision_ids
+        )
+
     def _decide(
         self,
         event: Event,
@@ -574,6 +583,19 @@ class RuleWriter:
             assert escalated is not None
             return self._record_pending(event, planned, escalated_by=escalated.hook)
         request = self._request(planned, gate=gate, yes=yes)
+        stop = self._gate(planned, request)
+        if stop is not None:
+            if stop.kind == "escalate":
+                return self._record_pending(event, planned, escalated_by="ticketctl")
+            failure = Start.gate_failure(stop)
+            if stop.kind == "veto":
+                return self._end(
+                    event,
+                    rule,
+                    planned.live,
+                    RuleResult("skipped", exit_code=11, reason="vetoed", failure=failure),
+                )
+            raise failure
         if defer and planned.writes and matrix_row(request) == 7:
             return Deferred(event, planned, request)
         verdict = self.svc.confirmation.decide(request)
@@ -1084,6 +1106,12 @@ class RuleWriter:
                     event, planned, escalated_by=None, supersedes=pending_id
                 )
             request = self._request(planned, gate=gate, yes=yes)
+            # rows 5 and 8 ask nobody and end in human_only: the gate runs for the dialog only
+            stop = self._gate(planned, request) if matrix_row(request) == 7 else None
+            if stop is not None:
+                if stop.kind == "escalate":
+                    return RuleResult("pending", exit_code=13, pending_id=pending_id)
+                raise Start.gate_failure(stop)
             verdict = self.svc.confirmation.decide(request)
             if verdict is Verdict.PENDING:
                 raise Failure.own(

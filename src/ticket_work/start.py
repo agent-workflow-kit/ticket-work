@@ -32,6 +32,7 @@ from typing import Any, Final, NoReturn
 
 from . import (
     attention_store,
+    beforeconfirm,
     boards,
     bundle,
     durations,
@@ -1635,6 +1636,23 @@ class Start:
         self._add_decisions(result)
         return result
 
+    def gate_stop(
+        self, writes: Sequence[Write], request: ConfirmRequest
+    ) -> beforeconfirm.GateStop | None:
+        """ticketctl's ``before_confirm`` gate (Before-confirm gate): asked only when the matrix
+        would end in a question or a pending record (rows 5, 7, 8) and a write is planned."""
+        if not writes or not beforeconfirm.is_gated(request):
+            return None
+        return beforeconfirm.check(
+            self.svc.gateway, writes, actor=self.svc.actor, decision_ids=self.decision_ids
+        )
+
+    @staticmethod
+    def gate_failure(stop: beforeconfirm.GateStop) -> Failure:
+        return Failure(
+            stop.exit_code, stop.body, transient=stop.transient, retryable=stop.retryable
+        )
+
     def _veto(self, result: PreResult) -> Failure:
         outcome = result.vetoed_by
         assert outcome is not None
@@ -1684,6 +1702,11 @@ class Start:
                 assert escalated is not None
                 return self._record_pending(prep, escalated_by=escalated.hook)
             request = self._confirm_request(prep, gate)
+            stop = self.gate_stop(prep.writes, request)
+            if stop is not None:
+                if stop.kind == "escalate":  # ticketctl's own hook: a pending start, no question
+                    return self._record_pending(prep, escalated_by="ticketctl")
+                raise self.gate_failure(stop)
             verdict = self.svc.confirmation.decide(request)
         except Failure as exc:
             exc.decision = self._release(
@@ -2232,6 +2255,15 @@ class Start:
                     escalated_by=blocking.escalated_by.hook,  # pyright: ignore[reportOptionalMemberAccess]
                 )
             request = self._confirm_request(fresh, gate)
+            stop = (
+                self.gate_stop(fresh.writes, request)
+                if fresh.plan_hashes != prep.plan_hashes
+                else None
+            )
+            if stop is not None:
+                if stop.kind == "escalate":
+                    return self._back_to_pending(fresh, run, pending_id, escalated_by="ticketctl")
+                raise self.gate_failure(stop)
             verdict = self.svc.confirmation.decide(request)
             if verdict is Verdict.PROCEED and matrix_row(request) == 7:
                 self._renew_after_dialog(fresh.cand, release=False)
