@@ -44,6 +44,7 @@ MAX_REPOS_PER_BOARD = 64
 MAX_PROJECTS_PER_BOARD = 8
 MAX_HOSTS = 16
 MAX_QUEUE_CHECKS = 16
+MAX_BOARD_ID_LENGTH = 128  # schemas/cli/validate.json, boards[].sprint_board.board
 
 _VERSION_RE = re.compile(
     r"(?:[A-Za-z][\w-]* )?v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})([-+][\w.+-]{0,32})?",
@@ -522,9 +523,9 @@ class _Probe:
 
     def sprint_boards(self) -> None:
         """A board whose ``started`` rule picks a sprint by ``open`` or ``next`` and has no
-        ``sprint_board`` is asked once: the board ticketctl derives is reported, and a board it
-        cannot derive is a warning that names ``sprint_board`` (a configured value always wins and
-        is never asked)."""
+        ``sprint_board`` is asked once: the origin board of the sprint ticketctl picked is
+        reported, and a board it cannot derive is a warning that names ``sprint_board`` (a
+        configured value always wins and is never asked)."""
         if self._skipped("ticketctl") or "ticketctl" in self.too_old:
             return
         boards: dict[str, Any] = self.config.data["boards"]
@@ -539,7 +540,10 @@ class _Probe:
             if projects:
                 args += ["--project", projects[0]]
             answer = self._call("ticketctl", [*args, "--json"])
-            if answer is None or isinstance(answer, LowerFailure):
+            if answer is None:
+                continue
+            if isinstance(answer, LowerFailure):
+                self._failed(answer, "sprint_board_check_failed", "ticketctl sprints resolve", name)
                 continue
             result, outcome = answer
             if outcome.ok:
@@ -547,49 +551,67 @@ class _Probe:
                 continue
             self._board_failure(name, site, result)
 
-    def _discovered(self, name: str, data: Any) -> None:
-        """The board of the sprint ``sprints resolve`` printed (``sprint.board``, an integer)."""
-        sprint = data.get("sprint") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType]
-        found = sprint.get("board") if isinstance(sprint, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        if isinstance(found, int) and not isinstance(found, bool) and found >= 0:
-            self.out.sprint_boards[name] = str(found)
-            return
+    def _check_failed(self, name: str, text: str) -> None:
         self.out.warnings.append(
             note(
                 "sprint_board_check_failed",
-                "ticketctl sprints resolve printed no board: set "
-                f"boards.{name}.sprint_board to the board id to report it",
+                f"{text}: set boards.{name}.sprint_board to the board id to report it",
                 board=name,
                 tool="ticketctl",
             )
         )
 
+    def _discovered(self, name: str, data: Any) -> None:
+        """The origin board of the sprint ``sprints resolve`` printed (``sprint.board``, an
+        integer; it is the board the sprint belongs to, not necessarily the board queried)."""
+        sprint = data.get("sprint") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType]
+        found = sprint.get("board") if isinstance(sprint, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if isinstance(found, int) and not isinstance(found, bool) and found >= 0:
+            text = str(found)
+            if len(text) <= MAX_BOARD_ID_LENGTH:  # the payload schema bounds the value
+                self.out.sprint_boards[name] = text
+                return
+        self._check_failed(name, "ticketctl sprints resolve printed no usable board")
+
     def _board_failure(self, name: str, site: str, result: LowerResult) -> None:
-        """The failures of the board derivation, each by ticketctl's own code (exit 21
-        ``ambiguous_board``, exit 2 ``missing_option``, exit 10 ``not_found`` with
-        ``details.option: board`` and exit 12 ``lookup_incomplete``); any other failure (a
-        sprint that is not found or ambiguous, a provider error) says nothing about the board."""
+        """The failures of the board derivation, each by ticketctl's own code and reason (exit 21
+        ``ambiguous_board``, exit 2 ``usage`` with reason ``missing_option``, exit 10 ``not_found``
+        with ``details.option: board`` and exit 12 ``lookup_incomplete``); any other failure (a
+        sprint that is not found or ambiguous, a provider error) is
+        ``sprint_board_check_failed``."""
         error = result.error or {}
         lower = error.get("code")
+        reason = error.get("reason")
         details = error.get("details")
         option = details.get("option") if isinstance(details, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         key = f"boards.{name}.sprint_board"
         if result.exit_code == 21 and lower == "ambiguous_board":
-            code, text = "sprint_board_missing", f"ticketctl finds several boards for site {site}"
-        elif result.exit_code == 2 and lower == "missing_option":
-            code, text = "sprint_board_missing", "ticketctl has nothing to derive a board from"
+            code, text = (
+                "sprint_board_missing",
+                f"ticketctl finds several boards for site {site}: set {key} to the board id",
+            )
+        elif result.exit_code == 2 and lower == "usage" and reason == "missing_option":
+            code, text = (
+                "sprint_board_missing",
+                "validate cannot derive a board for the first match.project (or a board without "
+                "a match.project); start derives the board from the ticket's own project and may "
+                f"still work, set {key} to the board id to be sure",
+            )
         elif result.exit_code == 10 and lower == "not_found" and option == "board":
-            code, text = "sprint_board_not_found", f"ticketctl finds no board for site {site}"
+            code, text = (
+                "sprint_board_not_found",
+                f"ticketctl finds no board for site {site}: set {key} to the board id",
+            )
         elif result.exit_code == 12 and lower == "lookup_incomplete":
             code, text = (
                 "sprint_board_lookup_incomplete",
-                "ticketctl could not finish its board or sprint lookup (it is not retried)",
+                "ticketctl's board or sprint lookup was cut off (it is not retried): set "
+                f"{key} to the board id or use a numeric started.sprint",
             )
         else:
+            self._check_failed(name, f"ticketctl sprints resolve failed (exit {result.exit_code})")
             return
-        self.out.warnings.append(
-            note(code, f"{text}: set {key} to the board id", board=name, tool="ticketctl")
-        )
+        self.out.warnings.append(note(code, text, board=name, tool="ticketctl"))
 
 
 def _has_login(data: Any) -> bool:

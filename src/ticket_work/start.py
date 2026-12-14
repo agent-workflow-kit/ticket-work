@@ -1333,8 +1333,12 @@ class Start:
             )
         elif lower_code == "lookup_incomplete":
             message = (
-                "ticketctl could not finish its board or sprint lookup, so it picks nothing "
-                f"(it is not retried): set {key} to the board id"
+                "ticketctl's board or sprint lookup was cut off, so it picks nothing "
+                f"(it is not retried): set {key} to the board id or use a numeric started.sprint"
+            )
+        elif lower.get("reason") == "invalid_value" and option == "board":
+            message = (
+                f"the board has no sprints (a kanban board): set {key} to the id of a scrum board"
             )
         else:
             return None

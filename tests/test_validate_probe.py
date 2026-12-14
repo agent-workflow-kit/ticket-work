@@ -977,6 +977,7 @@ def test_other_sprint_failures_are_not_the_board_notice(
     )
     code, payload = run(capsys, write(tmp_path, SPRINT_BOARD))
     assert code == 0 and "sprint_board_missing" not in codes(payload["warnings"])
+    assert "sprint_board_check_failed" in codes(payload["warnings"])  # said, never silent
 
 
 # #48: the sprint board that validate reports, and the lower failures of its discovery
@@ -1028,7 +1029,7 @@ def test_a_board_without_a_sprint_rule_has_no_sprint_board(
     ("exit_code", "error_code", "fields", "notice"),
     [
         (21, "ambiguous_board", {}, "sprint_board_missing"),
-        (2, "missing_option", {"reason": "missing_option"}, "sprint_board_missing"),
+        (2, "usage", {"reason": "missing_option"}, "sprint_board_missing"),
         (10, "not_found", {"details": {"option": "board"}}, "sprint_board_not_found"),
         (12, "lookup_incomplete", {}, "sprint_board_lookup_incomplete"),
     ],
@@ -1043,7 +1044,13 @@ def test_each_board_lookup_failure_is_a_warning_naming_the_setting(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fakes.fail_error(
-        "ticketctl", exit_code, error_code, "x", command="sprints resolve", validate=False, **fields
+        "ticketctl",
+        exit_code,
+        error_code,
+        "x",
+        command="sprints resolve",
+        validate=error_code == "usage",  # the real ticketctl shape, checked against its schema
+        **fields,
     )
     code, payload = run(capsys, write(tmp_path, SPRINT_BOARD))
     assert code == 0 and payload["ok"] is True and payload["problems"] == []
@@ -1051,9 +1058,13 @@ def test_each_board_lookup_failure_is_a_warning_naming_the_setting(
     assert warning["code"] == notice and warning["board"] == "main"
     assert "boards.main.sprint_board" in warning["message"]
     assert board_entry(payload)["sprint_board"] is None
+    if notice == "sprint_board_lookup_incomplete":  # a cut-off sprint listing too: neutral text
+        assert "numeric" in warning["message"] and "board or sprint lookup" in warning["message"]
+    if error_code == "usage":  # start derives the board from the ticket's own project
+        assert "start derives" in warning["message"]
 
 
-@pytest.mark.parametrize("option", ["sprint", None])
+@pytest.mark.parametrize("option", ["sprint", None, "other"])
 def test_a_sprint_not_found_is_not_a_board_failure(
     option: str | None, tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1067,7 +1078,9 @@ def test_a_sprint_not_found_is_not_a_board_failure(
         details={} if option is None else {"option": option},
     )
     _, payload = run(capsys, write(tmp_path, SPRINT_BOARD))
-    assert not [w for w in payload["warnings"] if w["code"].startswith("sprint_board_")]
+    assert codes([w for w in payload["warnings"] if w["code"].startswith("sprint_board_")]) == [
+        "sprint_board_check_failed"
+    ]
 
 
 @pytest.mark.parametrize("answer", [{"site": "alpha"}, {"site": "alpha", "sprint": {"id": 1}}, []])
@@ -1079,6 +1092,65 @@ def test_an_answer_without_a_board_is_a_warning_not_a_traceback(
     assert code == 0
     assert "sprint_board_check_failed" in codes(payload["warnings"])
     assert board_entry(payload)["sprint_board"] is None
+
+
+def test_a_sprints_resolve_the_gateway_cannot_finish_is_a_check_failed_warning(
+    tmp_path: Path, fakes: FakeTools
+) -> None:
+    gw = FailingGateway(fakes, "ticketctl", ("sprints", "resolve"), "timeout")
+    payload = probe_with(tmp_path, SPRINT_BOARD, gw)
+    (warning,) = [w for w in payload["warnings"] if w["code"].startswith("sprint_board_")]
+    assert warning["code"] == "sprint_board_check_failed" and warning["board"] == "main"
+    assert "timeout" in warning["message"]
+    assert board_entry(payload)["sprint_board"] is None and payload["ok"] is True
+
+
+def test_a_provider_failure_of_sprints_resolve_is_a_check_failed_warning(
+    tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakes.fail_error("ticketctl", 12, "unavailable", "x", command="sprints resolve", validate=False)
+    code, payload = run(capsys, write(tmp_path, SPRINT_BOARD))
+    assert code == 0 and "sprint_board_check_failed" in codes(payload["warnings"])
+    assert board_entry(payload)["sprint_board"] is None
+
+
+def test_an_overlong_board_id_is_a_warning_and_the_payload_stays_valid(
+    tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = {"site": "alpha", "sprint": {"id": 1, "board": 10**200}}
+    fakes.respond("ticketctl", "sprints resolve", payload=answer, validate=False)
+    code, payload = run(capsys, write(tmp_path, SPRINT_BOARD))  # validated against validate.json
+    assert code == 0 and "sprint_board_check_failed" in codes(payload["warnings"])
+    assert board_entry(payload)["sprint_board"] is None
+
+
+def test_a_numeric_started_sprint_is_never_probed(
+    tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, payload = run(capsys, write(tmp_path, SPRINT_BOARD.replace("sprint: open", "sprint: 7")))
+    assert sprint_calls(fakes) == [] and board_entry(payload)["sprint_board"] is None
+
+
+def test_the_first_match_project_of_several_is_sent(
+    tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = SPRINT_BOARD.replace("match: {}", "match: {project: AAA}").replace(
+        "    repos:\n",
+        "    repos:\n      - {match: {project: BBB}, repo: host.example/org/other, base: main}\n",
+    )
+    run(capsys, write(tmp_path, text))
+    (call,) = sprint_calls(fakes)
+    assert call.argv.count("--project") == 1
+    assert call.argv[call.argv.index("--project") + 1] == "BBB"  # the first rule of the file
+
+
+def test_an_unsafe_only_project_is_never_sent(
+    tmp_path: Path, fakes: FakeTools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = SPRINT_BOARD.replace("match: {}", "match: {project: '-x --site y'}")
+    run(capsys, write(tmp_path, text))
+    (call,) = sprint_calls(fakes)
+    assert "--project" not in call.argv and "-x --site y" not in call.argv
 
 
 # 18: duplicates are asked once

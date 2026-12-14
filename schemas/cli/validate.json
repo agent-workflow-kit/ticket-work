@@ -94,7 +94,7 @@
                 "type": "null"
               }
             ],
-            "description": "The sprint board of the board: the configured sprint_board, or with --probe the board ticketctl derived (its id); null when neither is known."
+            "description": "The sprint board of the board: the configured sprint_board, or with --probe the origin board of the sprint ticketctl picked (its id, not necessarily the board queried); null when neither is known."
           }
         },
         "additionalProperties": false,
