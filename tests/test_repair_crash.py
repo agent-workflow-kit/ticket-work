@@ -300,7 +300,8 @@ def test_a_confirm_killed_before_the_retry_is_finished_by_the_repair_step(env: S
             action="launch",
             actor="human:t",
             summary="Launch for DEMO-2 needs a decision",
-            expires_in=timedelta(days=7),
+            # the frozen test clock is not the child's real one (see tests/test_launch_pending.py)
+            expires_in=timedelta(days=3650),
             plan_sha256={},
             launch_sha256="a" * 64,
             details={"job_id": JOB, "reason": "launch_escalated"},
