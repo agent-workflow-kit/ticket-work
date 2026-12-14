@@ -17,7 +17,7 @@ The crontab is a shared, persistent, user-global resource, so every step is cons
 ``cron.json`` in the state directory records whether the block starts tickets automatically, so
 offline ``validate`` can warn about unattended runs without starting a process.
 
-TODO(#40): the README, the install commands and the example configuration document these commands.
+The README (Scheduling with cron) documents these commands for users.
 """
 
 from __future__ import annotations
