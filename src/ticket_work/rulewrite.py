@@ -1106,7 +1106,8 @@ class RuleWriter:
                     event, planned, escalated_by=None, supersedes=pending_id
                 )
             request = self._request(planned, gate=gate, yes=yes)
-            stop = self._gate(planned, request)
+            # rows 5 and 8 ask nobody and end in human_only: the gate runs for the dialog only
+            stop = self._gate(planned, request) if matrix_row(request) == 7 else None
             if stop is not None:
                 if stop.kind == "escalate":
                     return RuleResult("pending", exit_code=13, pending_id=pending_id)

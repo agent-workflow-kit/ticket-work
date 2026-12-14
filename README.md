@@ -29,7 +29,7 @@ L3 (workflow). A skill-wrapper tool for the `implement-ticket` slot. It works st
 | wtctl | A (hard) | repository check before a start, agent adoption | `uv tool install git+https://github.com/agent-workflow-kit/wtctl` |
 | jobsctl | A (required for `start --auto`, optional otherwise) | the `tickets` job queue | `uv tool install git+https://github.com/agent-workflow-kit/jobsctl` |
 
-A missing required tool is exit 12 `tool_missing`, and the message names its install command. Minimum versions: ticketctl 0.32.0 and forgectl 0.52.0 (the others are not pinned yet). Linux, WSL and macOS are supported, with Python 3.12 or later; tmux is needed only for interactive agents (through agent-spawn), and `--mode headless` needs none.
+A missing required tool is exit 12 `tool_missing`, and the message names its install command. Minimum versions: ticketctl 0.39.0 (`sites resolve --project` needs 0.32.0, which is below that minimum) and forgectl 0.52.0 (the others are not pinned yet). Linux, WSL and macOS are supported, with Python 3.12 or later; tmux is needed only for interactive agents (through agent-spawn), and `--mode headless` needs none.
 
 ## Install
 

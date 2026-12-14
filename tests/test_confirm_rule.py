@@ -13,7 +13,7 @@ import pytest
 
 from tests.confirmfix import person
 from tests.fakes import FakeTools
-from tests.pendfix import confirm
+from tests.pendfix import confirm, run
 from tests.startfix import WORK_ID, StartEnv
 from tests.stopfix import events, phase, prime_rule, releases, stop_env, writes
 from tests.test_pending_dialog import confirm_api
@@ -201,3 +201,74 @@ def test_an_expired_record_drops_its_event_so_the_next_evaluation_creates_it_aga
     report = expire_due(penv, Leases(env.store))
     assert report.expired == [pid]
     assert status_of(env, pid) == "expired" and events(env) == []
+
+
+def prechecks(env: StartEnv) -> list[Any]:
+    return [c for c in env.calls("ticketctl", "transition") if "--run-hooks" in c.argv]
+
+
+def test_a_dialog_confirm_is_gated_and_a_veto_leaves_the_record_open(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env, pid = record_env(monkeypatch, fakes, tmp_path)
+    env.fakes.fail_error(
+        "ticketctl",
+        11,
+        "vetoed",
+        "vetoed (dry run)",
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        details={"hook": "pre-transition", "hook_stderr": "frozen"},
+    )
+    with person([b"y\n"]) as terminal:
+        out = confirm_api(env, pid, terminal.path)
+        assert terminal.prompts == 0
+    assert isinstance(out, Failure) and out.exit_code == 11
+    assert out.body["hook_stderr"] == "frozen" and len(prechecks(env)) == 1
+    assert writes(env) == [] and status_of(env, pid) == "open"
+
+
+def test_a_dialog_confirm_is_gated_and_an_escalation_leaves_the_record_open(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    env, pid = record_env(monkeypatch, fakes, tmp_path)
+    env.fakes.fail_error(
+        "ticketctl",
+        13,
+        "escalated",
+        "escalated (dry run)",
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        details={"hook": "pre-transition"},
+    )
+    with person([b"y\n"]) as terminal:
+        out = confirm_api(env, pid, terminal.path)
+        assert terminal.prompts == 0
+    assert not isinstance(out, Failure) and out.exit_code == 13
+    assert len(prechecks(env)) == 1 and writes(env) == [] and status_of(env, pid) == "open"
+
+
+@pytest.mark.parametrize("actor", ["auto:cron", "human:t"])
+def test_confirm_on_rows_5_and_8_makes_no_precheck_and_is_human_only(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    actor: str,
+) -> None:
+    env, pid = record_env(monkeypatch, fakes, tmp_path)
+    env.fakes.fail_error(  # would replace human_only if the gate were run
+        "ticketctl",
+        11,
+        "vetoed",
+        "vetoed (dry run)",
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        details={"hook": "pre-transition", "hook_stderr": "frozen"},
+    )
+    code, out = run(env, capsys, "confirm", pid, actor=actor)  # auto: row 5; no terminal: row 8
+    assert code == 2 and out["error"]["reason"] == "human_only"
+    assert prechecks(env) == [] and writes(env) == [] and status_of(env, pid) == "open"

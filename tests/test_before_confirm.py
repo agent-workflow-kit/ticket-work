@@ -17,7 +17,7 @@ import pytest
 from tests.autofix import ASK, claims, run_auto
 from tests.confirmfix import person
 from tests.fakes import Call, FakeTools
-from tests.pendfix import confirm, make_pending
+from tests.pendfix import confirm, make_pending, run
 from tests.rulesfix import (
     PR,
     attention,
@@ -40,7 +40,13 @@ from tests.startfix import (
 )
 from tests.test_confirm_start import at_terminal
 from tests.test_pending_dialog import confirm_api
-from tests.test_start_apply import ASK_STARTED, error_of, hook, released, script
+from tests.test_start_apply import (
+    ASK_STARTED,
+    error_of,
+    hook,
+    released,
+    script,
+)
 from ticket_work.start import Failure
 
 
@@ -172,7 +178,7 @@ def test_a_veto_reason_is_untrusted_text_cut_and_cleaned(
     shown = error_of(out)["hook_stderr"]
     assert code == 11
     assert "\x1b" not in shown and "\x07" not in shown and "‮" not in shown
-    assert len(shown) <= 4096 and shown.endswith("<truncated>")
+    assert len(shown) == 4096 and shown.endswith("<truncated>")
     assert shown.startswith("<U+001B>[31mred<U+001B>[0m<U+0007><U+202E>")
 
 
@@ -314,7 +320,58 @@ def test_a_ticketctl_without_the_flag_is_tool_too_old(
         "ticketctl",
         2,
         "usage",
-        "unknown flag --run-hooks",
+        "unrecognized arguments: --run-hooks",
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        reason="invalid_argument",
+        validate=False,
+    )
+    code, out = env.start(capsys, f"main:{KEY}")
+    err = error_of(out)
+    assert code == 12 and err["code"] == "tool_too_old" and err["tool"] == "ticketctl"
+    assert err["details"]["minimum"] == "0.39.0"
+    assert real_writes(env) == [] and env.pending() == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("invalid_argument", "invalid actor"),
+        ("invalid_argument", "invalid decision id"),
+        ("invalid_combination", "--run-hooks is not supported for a batch"),
+    ],
+)
+def test_any_other_usage_error_is_lower_failed_without_upgrade_advice(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], reason: str, message: str
+) -> None:
+    env.fakes.fail_error(
+        "ticketctl",
+        2,
+        "usage",
+        message,
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        reason=reason,
+        validate=False,
+    )
+    code, out = env.start(capsys, f"main:{KEY}")
+    err = error_of(out)
+    assert code == 12 and err["code"] == "lower_failed" and err["tool"] == "ticketctl"
+    assert err["lower_code"] == "usage" and err["reason"] == reason
+    assert "minimum" not in err["details"] and "upgrade" not in err["message"]
+    assert real_writes(env) == [] and env.pending() == []
+
+
+def test_an_invalid_config_exit_2_is_lower_failed_without_upgrade_advice(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.fail_error(
+        "ticketctl",
+        2,
+        "invalid_config",
+        "malformed hook config",
         "transition",
         argv_has=("--run-hooks",),
         first=True,
@@ -322,8 +379,49 @@ def test_a_ticketctl_without_the_flag_is_tool_too_old(
     )
     code, out = env.start(capsys, f"main:{KEY}")
     err = error_of(out)
-    assert code == 12 and err["code"] == "tool_too_old" and err["tool"] == "ticketctl"
+    assert code == 12 and err["code"] == "lower_failed" and err["lower_code"] == "invalid_config"
+    assert "minimum" not in err["details"]
+
+
+def test_exit_1_is_an_unrecognized_gate_outcome(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fakes.fail_error(
+        "ticketctl",
+        1,
+        "internal",
+        "injected",
+        "transition",
+        argv_has=("--run-hooks",),
+        first=True,
+        validate=False,
+    )
+    code, out = env.start(capsys, f"main:{KEY}")
+    err = error_of(out)
+    assert code == 12 and err["code"] == "lower_failed"
+    assert err["details"]["cause"] == "unrecognized_gate_outcome"
+    assert err["details"]["lower_exit"] == 1
     assert real_writes(env) == [] and env.pending() == []
+
+
+def test_a_missing_ticketctl_is_a_transient_gate_failure(tmp_path: Path) -> None:
+    from ticket_work import beforeconfirm
+    from ticket_work.gateway import Gateway
+
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    gw = Gateway(env={"PATH": str(empty)})
+
+    class _Plan:
+        sha256 = SHA_T
+
+    class _Write:
+        args = ("transition", KEY)
+        plan = _Plan()
+
+    stop = beforeconfirm.check(gw, [_Write()], actor="human:t", decision_ids=[])
+    assert stop is not None and stop.kind == "fail" and stop.exit_code == 12
+    assert stop.body["code"] == "tool_missing" and stop.transient is True
 
 
 # --- start: when no precheck is made -------------------------------------------------------------
@@ -490,3 +588,143 @@ def test_confirm_with_yes_makes_no_precheck(
     pid = make_pending(env, capsys)
     code, _ = confirm(env, capsys, pid)
     assert code == 0 and len(prechecks(env)) == 1  # the pending start's own, not the confirm's
+
+
+# --- confirm: rows 5 and 8 ask nobody, so the gate is not run -----------------------------------
+
+
+def test_confirm_as_an_auto_actor_makes_no_precheck_and_is_human_only(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = make_pending(env, capsys)
+    veto(env, "frozen")  # would replace human_only if the gate were run
+    code, out = run(env, capsys, "confirm", pid, actor="auto:cron")
+    assert code == 2 and error_of(out)["reason"] == "human_only"
+    assert len(prechecks(env)) == 1 and real_writes(env) == []
+    assert [p["status"] for p in env.pending()] == ["open"]
+
+
+def test_confirm_without_a_terminal_makes_no_precheck_and_is_human_only(
+    env: StartEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pid = make_pending(env, capsys)
+    veto(env, "frozen")
+    code, out = run(env, capsys, "confirm", pid)
+    assert code == 2 and error_of(out)["reason"] == "human_only"
+    assert len(prechecks(env)) == 1 and real_writes(env) == []
+    assert [p["status"] for p in env.pending()] == ["open"]
+
+
+# --- start: a re-plan after stale_ticket is gated again -----------------------------------------
+
+
+def stale_then_new_plan(env: StartEnv) -> None:
+    """The first real write is stale; the re-plan (3rd dry run) and its gate (4th) see a new
+    plan hash."""
+    env.fakes.fail_error(
+        "ticketctl",
+        20,
+        "stale_ticket",
+        "moved",
+        "transition",
+        argv_has=("--yes",),
+        nth=1,
+        first=True,
+        reason="stale_ticket",
+    )
+    env.fakes.respond(
+        "ticketctl",
+        "transition",
+        payload=plan_doc("transition", TRANSITION_STEPS, SHA_T2),
+        argv_has=("--dry-run",),
+        nth=3,
+        first=True,
+    )
+
+
+def test_a_replan_gate_veto_leaves_nothing_landed(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stale_then_new_plan(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        11,
+        "vetoed",
+        "a hook vetoed the plan (dry run)",
+        "transition",
+        argv_has=("--run-hooks",),
+        nth=2,
+        first=True,
+        details={"hook": "pre-transition", "hook_stderr": "frozen meanwhile"},
+    )
+    with person([b"y\n"]) as who:
+        at_terminal(monkeypatch, who)
+        code, out = env.start(capsys, f"main:{KEY}")
+        assert who.prompts == 1  # only the first dialog
+    assert code == 11 and error_of(out)["hook_stderr"] == "frozen meanwhile"
+    assert len(prechecks(env)) == 2 and len(real_writes(env)) == 1  # the stale attempt only
+    row = env.row()
+    assert row is not None and row["phase"] == "failed" and row["restore_state"] == "done"
+    assert row["cleanup_claim"] == "released" and json.loads(row["steps"]) == []
+    assert len(released(env)) == 1 and env.pending() == []
+
+
+def test_a_replan_gate_escalation_is_a_pending_record_of_ticketctl(
+    env: StartEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stale_then_new_plan(env)
+    env.fakes.fail_error(
+        "ticketctl",
+        13,
+        "escalated",
+        "a hook escalated the plan (dry run)",
+        "transition",
+        argv_has=("--run-hooks",),
+        nth=2,
+        first=True,
+        details={"hook": "pre-transition"},
+    )
+    with person([b"y\n"]) as who:
+        at_terminal(monkeypatch, who)
+        code, out = env.start(capsys, f"main:{KEY}")
+        assert who.prompts == 1
+    assert code == 13 and out["pending"]["escalated_by"] == "ticketctl"
+    (record,) = env.pending()
+    assert record["status"] == "open" and record["escalated_by"] == "ticketctl"
+    assert len(real_writes(env)) == 1  # the stale attempt only
+
+
+# --- start: two writes, the second one is vetoed ------------------------------------------------
+
+
+ASK_SPRINT = "{to: In Progress, from: [To Do], assign: me, sprint: 7, confirm: ask}"
+
+
+def test_a_veto_of_the_second_write_stops_the_start_before_any_write(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: FakeTools,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = make_env(monkeypatch, fakes, tmp_path, started=ASK_SPRINT)
+    env.prime(sprint=True)
+    fakes.fail_error(
+        "ticketctl",
+        11,
+        "vetoed",
+        "a hook vetoed the plan (dry run)",
+        "sprint add",
+        argv_has=("--run-hooks",),
+        first=True,
+        details={"hook": "pre-transition", "hook_stderr": "no sprint changes"},
+    )
+    code, out = env.start(capsys, f"main:{KEY}")
+    assert code == 11 and error_of(out)["hook_stderr"] == "no sprint changes"
+    assert len(prechecks(env)) == 1  # the transition's, which passed
+    assert len(env.calls("ticketctl", "sprint", "add")) == 2  # the plan and the gate call
+    assert (
+        real_writes(env) == []
+        and env.calls("ticketctl", "sprint", "add")[-1].argv.count("--yes") == 0
+    )
+    assert env.row() is None and env.pending() == []
+    assert len(released(env)) == 1

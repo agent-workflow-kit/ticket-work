@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 from .exits import HOOK_NAMES, CallContext, Subject, map_lower
-from .gateway import Gateway, LowerFailure
+from .gateway import Gateway, LowerFailure, LowerResult
 from .hooks import DECISION_ID_RE, MAX_DECISION_IDS
 from .sanitize import sanitize_text
 from .startseams import ConfirmRequest, matrix_row
@@ -96,6 +96,26 @@ def _ids(error: Mapping[str, Any] | None) -> list[str]:
     return out[:MAX_DECISION_IDS]
 
 
+def _unknown_flag(result: LowerResult) -> bool:
+    """Whether an exit 2 is ticketctl's argument parser refusing ``--dry-run`` or ``--run-hooks``
+    ("unrecognized arguments: ..."), as opposed to a usage or config error of the call."""
+    error = result.error
+    message = error.get("message") if error is not None else result.stderr
+    if not isinstance(message, str) or "unrecognized arguments" not in message:
+        return False
+    return "--run-hooks" in message or "--dry-run" in message
+
+
+def _raw_hook_stderr(error: Mapping[str, Any] | None) -> Any:
+    """``details.hook_stderr`` of the raw error object, the top level as fallback."""
+    if error is None:
+        return None
+    details = error.get("details")
+    if isinstance(details, dict) and "hook_stderr" in details:
+        return details["hook_stderr"]  # pyright: ignore[reportUnknownVariableType]
+    return error.get("hook_stderr")
+
+
 def check(
     gateway: Gateway,
     writes: Sequence[GateWrite],
@@ -119,7 +139,9 @@ def check(
             result = gateway.call("ticketctl", args, attempt=None, check=False)
         except LowerFailure as exc:  # a timeout, a missing tool: nobody was asked, nothing is known
             body: dict[str, Any] = exc.envelope()["error"]
-            return GateStop("fail", exc.exit_code, body, transient=exc.transient)
+            # a missing tool is transient here (exit 12, retry once it is installed)
+            transient = exc.transient or exc.code == "tool_missing"
+            return GateStop("fail", exc.exit_code, body, transient=transient)
         code = result.exit_code
         if code == 0:
             data = result.data
@@ -136,7 +158,7 @@ def check(
                 )
             continue
         lower = result.failure()
-        if code == 2:  # a ticketctl that does not know the flag
+        if code == 2 and _unknown_flag(result):  # a ticketctl that does not know the flags
             return GateStop(
                 "fail",
                 12,
@@ -148,6 +170,19 @@ def check(
                     lower_code=lower.lower_code,
                 ),
             )
+        if code == 2:  # any other usage or config error: the call itself is wrong, no upgrade
+            return GateStop(
+                "fail",
+                12,
+                _body(
+                    "lower_failed",
+                    "ticketctl rejected the hook check",
+                    reason=lower.reason,
+                    details={"lower_exit": 2},
+                    lower_code=lower.lower_code,
+                    lower_error=lower.lower_error,
+                ),
+            )
         outcome = map_lower(result, CallContext(subject=Subject.NAMED))
         if code == 11 and outcome.error is not None:
             ids = _ids(lower.lower_error)
@@ -157,7 +192,7 @@ def check(
             body = dict(outcome.error)
             hook = body.get("hook")
             body["hook"] = hook if isinstance(hook, str) and hook in HOOK_NAMES else None
-            stderr = body.get("hook_stderr")
+            stderr = _raw_hook_stderr(result.error)  # not the 1024-cut copy of lower_error
             body["hook_stderr"] = (
                 sanitize_text(stderr, limit=STDERR_LIMIT) if isinstance(stderr, str) else None
             )
@@ -172,7 +207,7 @@ def check(
                 13,
                 _body("refused", "a hook of ticketctl escalated the plan"),
             )
-        if code in (1, 12, 20, 21, 22) and outcome.error is not None:
+        if code in (12, 20, 21, 22) and outcome.error is not None:
             lower_error = outcome.error.get("lower_error")
             retryable = isinstance(lower_error, dict) and lower_error.get("retryable") is True  # pyright: ignore[reportUnknownMemberType]
             return GateStop(
