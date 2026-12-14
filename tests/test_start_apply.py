@@ -614,15 +614,16 @@ def test_a_human_at_a_terminal_is_asked_again_after_a_stale_ticket(
         first=True,
         reason="stale_ticket",
     )
-    # the re-plan finds a new plan hash
-    fakes.respond(
-        "ticketctl",
-        "transition",
-        payload=plan_doc("transition", TRANSITION_STEPS, SHA_T2),
-        argv_has=("--dry-run",),
-        nth=2,
-        first=True,
-    )
+    # the re-plan finds a new plan hash (the 2nd dry run is the before-confirm check of the first)
+    for nth in (3, 4):
+        fakes.respond(
+            "ticketctl",
+            "transition",
+            payload=plan_doc("transition", TRANSITION_STEPS, SHA_T2),
+            argv_has=("--dry-run",),
+            nth=nth,
+            first=True,
+        )
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 0, out
     assert len(asked) == 2

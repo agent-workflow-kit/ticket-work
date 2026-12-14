@@ -307,15 +307,22 @@ def stale_first(fakes: FakeTools) -> None:
     )
 
 
-def new_transition_plan(fakes: FakeTools, steps: list[dict[str, Any]] | None = None) -> None:
-    fakes.respond(
-        "ticketctl",
-        "transition",
-        payload=plan_doc("transition", steps or TRANSITION_STEPS, SHA_T2),
-        argv_has=("--dry-run",),
-        nth=2,
-        first=True,
-    )
+def new_transition_plan(
+    fakes: FakeTools, steps: list[dict[str, Any]] | None = None, *, gated: bool = True
+) -> None:
+    """The re-plan after a stale ticket prints another plan. A start that ends in a question makes
+    the dry runs plan, before-confirm check (``--run-hooks``), re-plan, check of the new plan: the
+    third and fourth answer with the new plan. With ``gated=False`` (a rule that is ``auto`` or an
+    enforced gate hook: no check is made) the second one is the re-plan."""
+    for nth in (3, 4) if gated else (2,):
+        fakes.respond(
+            "ticketctl",
+            "transition",
+            payload=plan_doc("transition", steps or TRANSITION_STEPS, SHA_T2),
+            argv_has=("--dry-run",),
+            nth=nth,
+            first=True,
+        )
 
 
 def test_queue_full_is_carried_through_a_replan(
@@ -358,7 +365,7 @@ def test_a_replan_whose_plan_changed_and_whose_hook_vetoes_exits_11(
     )
     hook(env, "pre-transition", script(tmp_path, "h.sh", body))
     stale_first(fakes)
-    new_transition_plan(fakes)
+    new_transition_plan(fakes, gated=False)
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 11 and error_of(out)["hook"] == "pre-transition"
     row = env.row()
@@ -383,7 +390,7 @@ def test_a_replan_whose_plan_changed_and_whose_hook_escalates_records_a_pending_
     )
     hook(env, "pre-transition", script(tmp_path, "h.sh", body))
     stale_first(fakes)
-    new_transition_plan(fakes)
+    new_transition_plan(fakes, gated=False)
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 13 and out["pending"]["escalated_by"] == "pre-transition"
     row = env.row()
@@ -436,7 +443,7 @@ def test_a_gate_hook_that_allows_the_changed_plan_skips_the_second_dialog(
         script(tmp_path, "gate.sh", 'echo \'{"enforced": true, "decision": "allow"}\''),
     )
     stale_first(fakes)
-    new_transition_plan(fakes)
+    new_transition_plan(fakes, gated=False)
     code, _ = env.start(capsys, f"main:{KEY}")
     assert code == 0 and asked == []
     assert len(transition_writes(env)) == 2
@@ -452,7 +459,9 @@ def test_a_replan_replaces_the_stored_steps(
     env.prime()
     env.customize(monkeypatch, tty=True)
     stale_first(fakes)
-    new_transition_plan(fakes, [{"kind": "transition", "transition_id": "31", "to": "In Progress"}])
+    new_transition_plan(
+        fakes, [{"kind": "transition", "transition_id": "31", "to": "In Progress"}], gated=False
+    )
     code, out = env.start(capsys, f"main:{KEY}")
     assert code == 0, out
     assert steps_of(env) == {"transition": "applied"}  # the assign step of the first plan is gone

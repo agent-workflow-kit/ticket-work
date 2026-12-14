@@ -31,7 +31,7 @@ MAX_MESSAGE = 1024
 # The minimum versions that the design pins. The other siblings' minimums are "pinned when
 # implementation starts" (docs/interface.md, Dependencies), so they are null until then.
 MINIMUM_VERSIONS: dict[str, str | None] = {
-    "ticketctl": "0.32.0",  # ``sites resolve --project``
+    "ticketctl": "0.39.0",  # ``--dry-run --run-hooks`` (``sites resolve --project`` needs 0.32.0)
     "ticket-queue": None,
     "forgectl": "0.52.0",
     "agent-spawn": None,

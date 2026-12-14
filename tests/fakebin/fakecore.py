@@ -683,6 +683,8 @@ def _flag_rule_problem(spec: tables.Cmd, present: set[str]) -> str | None:
     for flag, other in spec.needs:
         if flag in present and other not in present:
             return f"{flag} needs {other}"
+    if "--run-hooks" in present and "--dry-run" not in present:
+        return "--run-hooks needs --dry-run"  # ticketctl: exit 2 invalid_combination
     if "--yes" in present and "--dry-run" not in present:
         for other in spec.yes_needs:
             if other not in present:

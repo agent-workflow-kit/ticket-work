@@ -554,6 +554,11 @@ class Confirm(_Command):
             gate_allows=False,
             empty_plan=False,
         )
+        stop = start.gate_stop(prep.writes, req) if not prep.empty else None
+        if stop is not None:
+            if stop.kind == "escalate":  # the record, the item and the claim stay as they are
+                return self._output(row, None, [], None, 13, ["escalated again"])
+            raise start.gate_failure(stop)
         if not prep.empty:  # an empty re-plan with the same launch summary asks nothing
             verdict = svc.confirmation.decide(req)
             if verdict is Verdict.PENDING:
