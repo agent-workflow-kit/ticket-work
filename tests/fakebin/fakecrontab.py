@@ -20,11 +20,15 @@ def main(directory: str) -> None:
     argv = sys.argv[1:]
     data = sys.stdin.buffer.read() if argv == ["-"] else b""
     with (root / "calls.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps({"argv": argv, "env": sorted(os.environ)}) + "\n")
+        entry = {"argv": argv, "env": sorted(os.environ), "lc_all": os.environ.get("LC_ALL")}
+        log.write(json.dumps(entry) + "\n")
     stored = root / "crontab"
     if argv == ["-l"]:
         if (root / "fail-read").exists():
-            sys.stderr.write("fake crontab: read failed\n")
+            message = root / "fail-read-message"
+            sys.stderr.write(
+                message.read_text() if message.exists() else "fake crontab: read failed\n"
+            )
             raise SystemExit(int((root / "fail-read").read_text()))
         if not stored.exists():
             sys.stderr.write("no crontab for tester\n")

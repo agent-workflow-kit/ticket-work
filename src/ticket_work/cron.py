@@ -65,6 +65,10 @@ _OWN_LINE = re.compile(
 )
 _ENV_LINE = re.compile(rf"(?:PATH|XDG_CONFIG_HOME|XDG_STATE_HOME)={SAFE}")
 _NO_CRONTAB = "no crontab for"
+REMINDER = (
+    'reminder: schedule "ticket-queue refresh" in cron too '
+    "(claim states are as fresh as its last refresh)"
+)
 
 
 def schedule(interval: str) -> str:
@@ -92,18 +96,31 @@ def _check_safe(value: str, what: str, *, absolute: bool = True) -> str:
 
 
 def _trusted_directory(path: str, what: str) -> None:
-    """The directory is absolute, safe to write, owned by root or the user and not writable by
-    group or others (a program found through it runs unattended)."""
+    """The directory is absolute, safe to write (no ``:``, it is a PATH entry), owned by root or
+    the user and not writable by others. A directory the group can write is accepted only when the
+    user owns it and its group is the user's primary group (the private-group convention), because
+    a program found through it runs unattended."""
     _check_safe(path, what)
+    if ":" in path:
+        raise _refuse(f"{what} ({path}) holds a colon, which splits a PATH", "unsafe_value")
     try:
         info = os.stat(path)
     except OSError as exc:
-        raise _refuse(f"{what} cannot be inspected", "unsafe_path") from exc
-    if not stat.S_ISDIR(info.st_mode):
-        raise _refuse(f"{what} is not a directory", "unsafe_path")
-    if info.st_uid not in (0, os.geteuid()) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise _refuse(
-            f"{what} is not owned by root or the user, or others can write to it", "unsafe_path"
+            f"{what} ({path}) cannot be inspected", "unsafe_path", directory=path
+        ) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise _refuse(f"{what} ({path}) is not a directory", "unsafe_path", directory=path)
+    private_group = info.st_uid == os.geteuid() and info.st_gid == os.getgid()
+    if (
+        info.st_uid not in (0, os.geteuid())
+        or info.st_mode & stat.S_IWOTH
+        or (info.st_mode & stat.S_IWGRP and not private_group)
+    ):
+        raise _refuse(
+            f"{what} ({path}) is not owned by root or the user, or others can write to it",
+            "unsafe_path",
+            directory=path,
         )
 
 
@@ -224,6 +241,7 @@ def locate_block(lines: list[str]) -> tuple[int, int] | None:
 
 def _own_block(lines: list[str]) -> None:
     for line in lines[1:-1]:
+        line = line.rstrip(" \t\r")
         if not (_ENV_LINE.fullmatch(line) or _OWN_LINE.fullmatch(line)):
             raise _lower(
                 "the ticket-work block holds a line that ticket-work did not write; "
@@ -247,18 +265,6 @@ def merge(text: str, block: Sequence[str] | None) -> str:
     if text and not text.endswith("\n"):
         text += "\n"
     return text + "\n".join(block) + "\n"
-
-
-def block_has_start(text: str) -> bool:
-    """Whether the block in ``text`` has a ``start --auto`` entry."""
-    lines = text.split("\n")
-    try:
-        found = locate_block(lines)
-    except CommandError:
-        return False
-    if found is None:
-        return False
-    return any(" start --auto " in line for line in lines[found[0] : found[1] + 1])
 
 
 # --- crontab(1) -----------------------------------------------------------------------------------
@@ -456,4 +462,6 @@ def _output(args: argparse.Namespace, plan: Plan | None, *, changed: bool, text:
             shown.pop()
         lines.append("resulting crontab:" if shown else "resulting crontab: (empty)")
         lines.extend(sanitize_text(line) for line in shown)
+    if plan is not None and not args.quiet:
+        lines.append(REMINDER)
     return Output(data=data, stdout=lines)

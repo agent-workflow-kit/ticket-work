@@ -511,6 +511,7 @@ def test_dry_run_of_uninstall_shows_the_crontab_without_the_block(
     crontab.set(FOREIGN)
     install(capsys, config)
     before = crontab.text
+    assert before != FOREIGN
     code, payload = run(capsys, config, "cron", "uninstall", "--dry-run")
     assert code == 0 and payload == {"installed": False, "changed": True, "dry_run": True}
     assert crontab.text == before
@@ -659,15 +660,134 @@ def test_an_executable_path_with_a_percent_or_space_is_refused(
     assert code == 2 and reason(payload) == "unsafe_value" and crontab.writes() == 0
 
 
-def test_a_group_writable_directory_on_the_path_line_is_refused(
+def _own_group(directory: Path) -> None:
+    if directory.stat().st_gid != os.getgid():
+        pytest.skip("the temporary directory does not take the primary group of the user")
+
+
+def test_a_private_group_writable_program_directory_is_accepted(
     crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    _own_group(crontab.exe.parent)
     crontab.exe.parent.chmod(0o775)
+    code, payload = install(capsys, config)
+    assert code == 0, payload
+    assert f"PATH={crontab.exe.parent}:" in payload["block"][1]
+
+
+def test_a_private_group_writable_sibling_directory_is_accepted(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    fakes,  # noqa: ANN001
+) -> None:
+    _own_group(fakes.bin)
+    fakes.bin.chmod(0o775)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(crontab.bin), str(crontab.exe.parent), str(fakes.bin)])
+    )
+    code, payload = install(capsys, config)
+    assert code == 0, payload
+    assert str(fakes.bin) in payload["block"][1]
+
+
+def test_a_group_writable_directory_of_another_group_is_refused(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    crontab.exe.parent.chmod(0o775)
+    other_group = os.stat(crontab.exe.parent).st_gid + 1
+    _patch_os(monkeypatch, getgid=lambda: other_group)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_path" and crontab.writes() == 0
+    assert str(crontab.exe.parent) in payload["error"]["message"]
+    assert payload["error"]["details"]["directory"] == str(crontab.exe.parent)
+
+
+def test_an_other_writable_directory_is_refused_whatever_its_group(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.exe.parent.chmod(0o757)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_path" and crontab.writes() == 0
+    crontab.exe.parent.chmod(0o777)
     code, payload = install(capsys, config)
     assert code == 2 and reason(payload) == "unsafe_path" and crontab.writes() == 0
 
 
-def test_a_group_writable_local_bin_is_left_out_not_fatal(
+class _Stat:
+    def __init__(self, mode: int, uid: int, gid: int) -> None:
+        self.st_mode, self.st_uid, self.st_gid = mode, uid, gid
+
+
+class _OsProxy:
+    """``os`` with some functions replaced, installed as ``cron.os`` only."""
+
+    def __init__(self, **overrides: object) -> None:
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os, name)
+
+
+def _patch_os(monkeypatch: pytest.MonkeyPatch, **overrides: object) -> None:
+    monkeypatch.setattr(cron, "os", _OsProxy(**overrides))
+
+
+def test_a_directory_owned_by_someone_else_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_os(
+        monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o755, os.geteuid() + 1, os.getgid())
+    )
+    with pytest.raises(cron.CommandError) as caught:
+        cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+    assert caught.value.details["directory"] == "/some/dir"
+    assert "/some/dir" in str(caught.value)
+
+
+def test_a_root_owned_group_writable_directory_is_refused_unless_root_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = {"geteuid": lambda: 1000, "getgid": lambda: 1000}
+    _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o775, 0, 1000), **ids)
+    with pytest.raises(cron.CommandError):
+        cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+    _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o755, 0, 0), **ids)
+    cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_file_where_a_directory_is_expected_is_refused(
+    tmp_path: Path,
+) -> None:
+    file = tmp_path / "plain"
+    file.write_text("x", encoding="utf-8")
+    with pytest.raises(cron.CommandError) as caught:
+        cron._trusted_directory(str(file), "a directory")  # pyright: ignore[reportPrivateUsage]
+    assert caught.value.reason == "unsafe_path"
+
+
+def test_a_directory_with_a_colon_cannot_be_on_the_path_line(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "a:b"
+    directory.mkdir()
+    directory.chmod(0o755)
+    exe = directory / "ticket-work"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    sys.argv[0] = str(exe)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_value" and crontab.writes() == 0
+
+
+def test_an_unsafe_local_bin_is_left_out_not_fatal(
     crontab: Crontab,
     config: str,
     capsys: pytest.CaptureFixture[str],
@@ -675,9 +795,9 @@ def test_a_group_writable_local_bin_is_left_out_not_fatal(
 ) -> None:
     local = tmp_path / "home" / ".local" / "bin"
     local.mkdir(parents=True)
-    local.chmod(0o775)
-    _, payload = install(capsys, config)
-    assert str(local) not in " ".join(payload["block"])
+    local.chmod(0o757)
+    code, payload = install(capsys, config)
+    assert code == 0 and str(local) not in " ".join(payload["block"])
 
 
 def test_an_unsafe_board_name_cannot_reach_a_line() -> None:
@@ -750,8 +870,11 @@ def test_an_unsafe_state_directory_stops_the_install(
     directory = state_dir(tmp_path)
     directory.mkdir(parents=True)
     directory.chmod(0o777)
-    code, payload = install(capsys, config)
-    assert code == 12 and reason(payload) == "unsafe_state_dir" and crontab.writes() == 0
+    crontab.set(FOREIGN)
+    for action in ("install", "uninstall"):
+        code, payload = run(capsys, config, "cron", action)
+        assert code == 12 and reason(payload) == "unsafe_state_dir" and crontab.writes() == 0
+        assert crontab.text == FOREIGN
 
 
 # --------------------------------------------------------------------------- arguments
@@ -862,3 +985,222 @@ def test_a_corrupt_marker_means_no_notice(tmp_path: Path) -> None:
     (tmp_path / cron.MARKER_FILE).unlink()
     (tmp_path / cron.MARKER_FILE).symlink_to(tmp_path / "elsewhere")
     assert cron.start_installed(tmp_path) is False
+
+
+# --------------------------------------------------------------------------- review round 1
+
+
+def _crlf(lines: list[str]) -> str:
+    return "".join(line + "\r\n" for line in lines)
+
+
+def test_a_crlf_block_is_replaced_and_removed_exactly(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    block = block_lines(crontab)
+    crontab.set("a\r\n" + _crlf(block) + "b\r\n")
+    code, payload = install(capsys, config, "--sync-interval", "1h")
+    assert code == 0 and payload["changed"] is True
+    assert (crontab.text or "").startswith("a\r\n# ticket-work managed\n")
+    assert (crontab.text or "").endswith("# ticket-work managed end\nb\r\n")
+    assert "*/10" not in (crontab.text or "")
+    crontab.set("a\r\n" + _crlf(block) + "b\r\n")
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 0 and crontab.text == "a\r\nb\r\n"
+
+
+def test_trailing_blanks_on_inner_lines_are_ours_too(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    block = block_lines(crontab)
+    padded = [block[0], *(line + " \t" for line in block[1:-1]), block[-1]]
+    crontab.set("a\n" + "\n".join(padded) + "\nb\n")
+    code, _ = run(capsys, config, "cron", "uninstall")
+    assert code == 0 and crontab.text == "a\nb\n"
+
+
+def test_one_start_line_and_two_end_lines_is_unusable(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = (
+        "# ticket-work managed\nPATH=/bin\n# ticket-work managed end\n# ticket-work managed end\n"
+    )
+    for action in ("install", "uninstall"):
+        crontab.set(text)
+        code, payload = run(capsys, config, "cron", action)
+        assert code == 12 and reason(payload) == "crontab_unusable"
+        assert crontab.text == text and crontab.writes() == 0
+
+
+@pytest.mark.parametrize("bad", ["a$b", "a`b", "a;b", "a|b", "a&b", "a>b", "a<b", "a(b", "a*b"])
+def test_shell_characters_in_an_xdg_value_are_unsafe(
+    bad: str,
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / bad))
+        code, payload = install(capsys, config)
+        assert code == 2 and reason(payload) == "unsafe_value", (name, bad)
+        monkeypatch.setenv(name, str(tmp_path / "ok"))
+    assert crontab.writes() == 0 and crontab.text is None
+
+
+@pytest.mark.parametrize("bad", ["a$b", "a`b", "a;b", "a|b", "a&b"])
+def test_shell_characters_in_the_executable_path_are_unsafe(
+    bad: str, crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    directory = tmp_path / bad
+    directory.mkdir()
+    directory.chmod(0o755)
+    exe = directory / "ticket-work"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    sys.argv[0] = str(exe)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_value" and crontab.writes() == 0
+
+
+def test_another_actor_on_a_sync_line_makes_the_block_foreign(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for actor, expected in (("auto:other", 12), ("auto:cron", 0)):
+        text = (
+            f"# ticket-work managed\n*/10 * * * * /bin/x sync --quiet --actor {actor}\n"
+            "# ticket-work managed end\n"
+        )
+        crontab.set(text)
+        code, payload = run(capsys, config, "cron", "uninstall")
+        assert code == expected, actor
+        if expected == 12:
+            assert reason(payload) == "unsafe_block" and crontab.text == text
+        else:
+            assert crontab.text == ""
+
+
+def test_no_crontab_message_with_another_exit_code_is_a_failure(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (crontab.root / "fail-read-message").write_text("no crontab for tester\n")
+    crontab.fail("read", 2)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed" and crontab.writes() == 0
+
+
+def test_a_crontab_program_that_vanishes_before_the_write_changes_nothing(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ticket_work.gateway import Gateway
+
+    crontab.set(FOREIGN)
+    original = Gateway.run
+
+    def run_without_write(self, argv, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        if list(argv) == ["crontab", "-"]:
+            raise FileNotFoundError("crontab")
+        return original(self, argv, **kwargs)
+
+    monkeypatch.setattr(Gateway, "run", run_without_write)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed"
+    assert crontab.text == FOREIGN and crontab.writes() == 0
+
+
+def test_a_marker_over_the_size_cap_is_ignored(tmp_path: Path) -> None:
+    body = json.dumps({"with_start": True, "pad": "x" * cron.MAX_MARKER_BYTES}).encode()
+    assert len(body) > cron.MAX_MARKER_BYTES
+    (tmp_path / cron.MARKER_FILE).write_bytes(body)
+    assert cron.start_installed(tmp_path) is False
+    (tmp_path / cron.MARKER_FILE).write_bytes(b'{"with_start": true}')
+    assert cron.start_installed(tmp_path) is True
+
+
+def test_a_marker_that_is_a_directory_gives_no_notice(tmp_path: Path) -> None:
+    (tmp_path / cron.MARKER_FILE).mkdir()
+    assert cron.start_installed(tmp_path) is False
+
+
+def test_boards_are_written_sorted_whatever_their_order_in_the_config(
+    crontab: Crontab, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "reversed.yaml"
+    path.write_text(
+        "boards:\n"
+        "  beta:\n    site: s3\n    queue_board: qb\n"
+        "    repos:\n      - {match: {}, repo: host/o/r, base: main}\n"
+        "  alpha:\n    site: s1\n    queue_board: qa\n"
+        "    repos:\n      - {match: {}, repo: host/o/r, base: main}\n",
+        encoding="utf-8",
+    )
+    _, payload = install(capsys, str(path), "--with-start")
+    starts = [line for line in payload["block"] if " start " in line]
+    assert [line.rsplit(" ", 1)[1] for line in starts] == ["alpha", "beta"]
+
+
+def test_crontab_runs_with_the_c_locale(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    install(capsys, config)
+    log = (crontab.root / "calls.jsonl").read_text().splitlines()
+    assert log and all(json.loads(line)["lc_all"] == "C" for line in log)
+
+
+def test_dry_run_text_never_prints_control_bytes(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set("0 5 * * * /bin/x \x1b[31mred\x07\n")
+    assert main(["--config", config, "--actor", "human:me", "--dry-run", "cron", "install"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out and "/bin/x" in out
+
+
+def test_dry_run_of_an_empty_result_says_so(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set("")
+    assert main(["--config", config, "--actor", "human:me", "--dry-run", "cron", "uninstall"]) == 0
+    assert "resulting crontab: (empty)" in capsys.readouterr().out
+
+
+def test_a_relative_executable_path_is_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "bin").mkdir()
+    exe = tmp_path / "bin" / "ticket-work"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    assert cron.executable_words("bin/ticket-work", "") == [str(exe)]
+    assert cron.executable_words("/x/__main__.py", "bin") == [str(exe)]
+
+
+REMINDER = "reminder: schedule"
+
+
+def test_a_text_install_reminds_to_schedule_the_queue_refresh(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = ["--config", config, "--actor", "human:me"]
+    assert main([*base, "cron", "install"]) == 0
+    assert REMINDER in capsys.readouterr().out
+    assert main([*base, "--dry-run", "cron", "install"]) == 0
+    assert REMINDER in capsys.readouterr().out
+    assert main([*base, "--quiet", "cron", "install"]) == 0
+    assert REMINDER not in capsys.readouterr().out
+    assert main([*base, "cron", "uninstall"]) == 0
+    assert REMINDER not in capsys.readouterr().out
+    code, payload = install(capsys, config)
+    validate_against("cli/cron-install.json", payload)
+    assert code == 0 and REMINDER not in json.dumps(payload)
