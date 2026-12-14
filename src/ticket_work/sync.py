@@ -286,8 +286,13 @@ class Sync:
         if lease is None:
             return self._output(_Pass(only), already_running=True, rerun=False)
         if self.request.early and self._throttled():
-            lease.release()
-            return self._output(_Pass(only), already_running=False, rerun=False, throttled=True)
+            # the release reads and clears ``sync_rerun``: a request that a ``sync`` made while this
+            # trigger held the lease is a real request and must not be dropped with the throttle
+            if not lease.release_sync():
+                return self._output(_Pass(only), already_running=False, rerun=False, throttled=True)
+            lease = self.svc.leases.acquire_sync()
+            if lease is None:
+                return self._output(_Pass(only), already_running=True, rerun=False)
         total = _Pass(only)
         rerun = False
         try:
@@ -1392,7 +1397,7 @@ class Sync:
         self, ps: _Pass, *, already_running: bool, rerun: bool, throttled: bool = False
     ) -> SyncOutput:
         items: list[dict[str, Any]] = []
-        if not already_running and self.svc.store is not None:
+        if not already_running and not throttled and self.svc.store is not None:
             for row in self._rows(ps):
                 run = ps.items.get(str(row["id"]))
                 if self._in_report(row, run):

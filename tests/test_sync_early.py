@@ -17,7 +17,8 @@ import pytest
 from tests.claimfix import entry, listing
 from tests.fakes import FakeTools
 from tests.helpers import validate_against
-from tests.startfix import NOW, StartEnv, make_env
+from tests.startfix import NOW, WORK_ID, StartEnv, make_env
+from tests.storefix import add_item
 from tests.test_sync import dump, run_sync
 from ticket_work import durations, sync
 from ticket_work.cli import main
@@ -149,6 +150,8 @@ def test_a_burst_of_triggers_after_a_run_costs_one_run(
     results = [run_sync(env, capsys, EARLY)[1] for _ in range(25)]
     assert len(passes) == 1
     assert [r["throttled"] for r in results] == [False] + [True] * 24
+    stamp = last_end(env)
+    assert stamp is not None and float(stamp) == NOW.timestamp()
 
 
 def test_triggers_while_a_run_is_going_cost_one_more_pass(
@@ -160,18 +163,17 @@ def test_triggers_while_a_run_is_going_cost_one_more_pass(
 
     def spy(self: sync.Sync, ps: Any) -> None:
         passes.append(1)
-        for _ in range(
-            30 if len(passes) == 1 else 0
-        ):  # a storm of triggers while the run holds the lease
-            answers.append(main(env.args("sync", EARLY, actor="auto:pr-watch")))
-            capsys.readouterr()
+        if len(passes) <= 5:  # a trigger arrives during every pass, up to a cap
+            for _ in range(30):
+                answers.append(main(env.args("sync", EARLY, actor="auto:pr-watch")))
+                capsys.readouterr()
         original(self, ps)
 
     monkeypatch.setattr(sync.Sync, "_pass", spy)
     code, out, _ = run_sync(env, capsys, EARLY)
     assert code == 0 and out["rerun"] is True
-    assert len(passes) == 2  # the run and one repeat, not thirty
-    assert answers == [0] * 30
+    assert len(passes) == 2  # the run and one repeat: a flag set in the repeat waits
+    assert answers == [0] * 60
 
 
 def test_a_trigger_that_finds_the_lease_held_asks_for_a_rerun_and_exits_zero(
@@ -263,6 +265,77 @@ def test_a_longer_interval_widens_the_window(
     assert run_sync(made, capsys, EARLY)[1]["throttled"] is False
 
 
+def test_a_request_that_arrives_while_the_throttle_ends_a_run_is_not_lost(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_sync(env, capsys)
+    at(monkeypatch, 10)  # the window is closed
+    passes = count_passes(monkeypatch)
+    original = sync.Sync._throttled  # pyright: ignore[reportPrivateUsage]
+
+    def throttled_after_a_request(self: sync.Sync) -> bool:
+        answer = original(self)
+        # another sync asks for a rerun while this trigger holds the lease
+        assert main(env.args("sync", EARLY, actor="auto:pr-watch")) == 0
+        capsys.readouterr()
+        return answer
+
+    monkeypatch.setattr(sync.Sync, "_throttled", throttled_after_a_request)
+    _, out, _ = run_sync(env, capsys, EARLY)
+    assert out["throttled"] is False and out["already_running"] is False
+    assert len(passes) == 1
+    assert env.store.meta("sync_rerun") == "0"
+
+
+def test_a_throttled_run_with_no_request_runs_no_pass_and_leaves_the_flag_clear(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_sync(env, capsys)
+    at(monkeypatch, 10)
+    passes = count_passes(monkeypatch)
+    _, out, _ = run_sync(env, capsys, EARLY)
+    assert out["throttled"] is True and passes == []
+    assert env.store.meta("sync_rerun") == "0"
+
+
+def test_a_throttled_report_lists_no_item(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_item(env.store, WORK_ID, phase="working")
+    env.store.conn.commit()
+    run_sync(env, capsys)
+    at(monkeypatch, 10)
+    _, out, _ = run_sync(env, capsys, EARLY)
+    assert out["throttled"] is True and out["items"] == []
+
+
+def test_sync_for_one_item_does_not_start_the_window(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_item(env.store, WORK_ID, phase="working")
+    env.store.conn.commit()
+    main(env.args("sync", WORK_ID, actor="auto:cron"))
+    capsys.readouterr()
+    assert last_end(env) is None
+    passes = count_passes(monkeypatch)
+    _, out, _ = run_sync(env, capsys, EARLY)
+    assert out["throttled"] is False and len(passes) == 1
+
+
+def test_a_stored_time_a_little_in_the_future_never_throttles(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at(monkeypatch, 0)
+    with env.store.transaction() as conn:
+        conn.execute("UPDATE meta SET value = '0' WHERE key = 'sync_rerun'")
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('last_sync_end', ?)",
+            (str((NOW + timedelta(seconds=30)).timestamp()),),
+        )
+    _, out, _ = run_sync(env, capsys, EARLY)
+    assert out["throttled"] is False
+
+
 # --- refusals ------------------------------------------------------------------------------------
 
 
@@ -283,7 +356,15 @@ def test_early_takes_no_key_and_no_dry_run(
     assert env.fakes.calls() == []
 
 
-def test_early_refuses_a_human_actor(env: StartEnv, capsys: pytest.CaptureFixture[str]) -> None:
+def test_early_refuses_a_human_actor(
+    env: StartEnv, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_work import confirm
+
+    def no_dialog(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a refused trigger opened the dialog")
+
+    monkeypatch.setattr(confirm, "render_sync_dialog", no_dialog)
     code = main(env.args("sync", EARLY, actor="human:t"))
     err = json.loads(capsys.readouterr().err)
     assert code == 2 and err["error"]["reason"] == "invalid_combination"
@@ -354,13 +435,15 @@ REPO = Path(__file__).resolve().parent.parent
 PINNED = REPO / "tests" / "sibling_schemas" / "pr-watch"
 
 
-def documented_hook_config() -> dict[str, Any]:
+def documented_hook_config(
+    path: str = "docs/interface.md", heading: str = "### Early trigger"
+) -> dict[str, Any]:
     import re
 
     import yaml
 
-    text = (REPO / "docs" / "interface.md").read_text(encoding="utf-8")
-    section = text.split("### Early trigger", 1)[1].split("\n### ", 1)[0]
+    text = (REPO / path).read_text(encoding="utf-8")
+    section = text.split(heading, 1)[1].split("\n### ", 1)[0]
     block = re.search(r"```yaml\n(.*?)```", section, re.S)
     assert block is not None
     return yaml.safe_load(block.group(1))
@@ -386,6 +469,11 @@ def test_the_documented_hook_wiring_is_a_valid_pr_watch_config() -> None:
         for hook in hooks:
             assert hook["cmd"].split()[:3] == ["ticket-work", "sync", "--early"]
             assert hook["timeout"] <= 600
+
+
+def test_the_readme_wiring_is_the_tested_wiring() -> None:
+    readme = documented_hook_config("README.md", "### Early trigger from pr-watch")
+    assert readme == documented_hook_config()
 
 
 def test_the_pinned_schema_rejects_a_misspelled_wiring() -> None:

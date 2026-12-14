@@ -39,7 +39,7 @@ uv tool install git+https://github.com/agent-workflow-kit/ticket-work
 
 ### Early trigger from pr-watch
 
-Cron stays the guaranteed path. If you also run pr-watch, a merged or closed pull request can start `sync` early, with `sync --early` in pr-watch's own hook configuration (ticket-work never reads that file and never calls pr-watch):
+Cron stays the guaranteed path. If you also run pr-watch, a merged or closed pull request can start `sync` early (the example wires only those two events; `on-opened` and `on-ready` can be wired the same way), with `sync --early` in pr-watch's own hook configuration (ticket-work never reads that file and never calls pr-watch):
 
 ```yaml
 hooks:
@@ -49,7 +49,8 @@ hooks:
 
 - It is the same `sync`, run unattended: pending confirmations are recorded, never asked, and `--early` refuses a human actor, a KEY and `--dry-run`. The hook payload is never read.
 - A trigger that finds a `sync` running asks it for one more pass and exits 0; any number of triggers cost one extra pass. A trigger that arrives less than `sync.early_min_interval` (default `60s`; `0s` turns it off) after a full `sync` ended exits 0 with `throttled: true` and does nothing; the next cron run covers it.
-- The tools must be on the `PATH` of the pr-watch process (hooks see only absolute `PATH` entries), or named in `tools.*`.
+- The tools must be on the `PATH` of the pr-watch process (hooks see only absolute `PATH` entries, and `HOME` and `XDG_*` only when absolute), or named in `tools.*`.
+- A hook occupies one of pr-watch's `hooks.concurrency` pool slots and keeps the pr-watch poll process alive until the pool drains, so keep `timeout` close to the expected `sync` duration.
 
 Install the six tools above the same way, then set up each of them (credentials, sites, repositories) as its own README says. ticket-work holds no credentials.
 
