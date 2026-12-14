@@ -58,8 +58,6 @@ def tool_path(name: str) -> str:
     return found
 
 
-ALLOWED_EXACT = frozenset({"HOME", "LANG", "TERM"})
-ALLOWED_PREFIXES = ("XDG_", "ANTHROPIC_", "CLAUDE_")
 PROXY_NAMES = (
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -68,6 +66,10 @@ PROXY_NAMES = (
     "http_proxy",
     "no_proxy",
 )
+ALLOWED_EXACT = frozenset(
+    {"HOME", "LANG", "TERM", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "TMPDIR", *PROXY_NAMES}
+)
+ALLOWED_PREFIXES = ("XDG_", "ANTHROPIC_", "CLAUDE_")
 
 
 def allowlisted_env() -> dict[str, str]:

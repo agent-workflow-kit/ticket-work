@@ -79,8 +79,9 @@ def run_tracked(
     except subprocess.TimeoutExpired:
         _signal_group(pgid, signal.SIGTERM)
         out, err = _drain(proc, 10)
+        # Always: the leader may have exited while a TERM-ignoring grandchild still holds the group.
+        _signal_group(pgid, signal.SIGKILL)
         if proc.poll() is None:
-            _signal_group(pgid, signal.SIGKILL)
             out, err = _drain(proc, 10)
         return Ran(tuple(argv), proc.pid, None, out, err)
     except BaseException:

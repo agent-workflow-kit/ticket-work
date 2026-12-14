@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import time
 
 import pytest
@@ -43,6 +44,50 @@ def test_a_base_exception_stops_the_child_group(monkeypatch: pytest.MonkeyPatch)
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.killpg(started[0], 0)
+
+
+def test_a_timeout_kills_a_term_ignoring_grandchild_after_the_leader_exited() -> None:
+    sh = shutil.which("sh", path="/usr/bin:/bin")
+    if sh is None or shutil.which("sleep", path="/usr/bin:/bin") is None:
+        pytest.skip("no sh or sleep binary")
+    ran = run_tracked(
+        [sh, "-c", 'trap "" TERM; sleep 30 & exit 0'],
+        env={"PATH": "/usr/bin:/bin"},
+        timeout=0.5,
+    )
+    assert ran.code is None
+    gone = False
+    for _ in range(50):
+        try:
+            os.killpg(ran.pid, 0)
+        except ProcessLookupError:
+            gone = True
+            break
+        time.sleep(0.1)
+    if not gone:
+        os.killpg(ran.pid, signal.SIGKILL)  # the captured group only, so the test leaves nothing
+    assert gone
+
+
+def test_haiku_env_has_cert_tmp_and_proxy_names_but_no_forge_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.live import conftest
+
+    fake = {
+        "SSL_CERT_FILE": "a",
+        "NODE_EXTRA_CA_CERTS": "b",
+        "TMPDIR": "c",
+        "https_proxy": "d",
+        "NO_PROXY": "e",
+        "GH_TOKEN": "x",
+        "GITHUB_TOKEN": "x",
+        "GITLAB_TOKEN": "x",
+    }
+    monkeypatch.setattr(conftest, "REAL_ENV", fake)
+    env = conftest.allowlisted_env()
+    assert {"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "TMPDIR", "https_proxy", "NO_PROXY"} <= set(env)
+    assert not {"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"} & set(env)
 
 
 @pytest.mark.parametrize("name", ["ABC-1x-abc-1", "foo-1/o-1", "ABC-1/abc-1"])

@@ -6,9 +6,9 @@ The `live` tests run the real sibling tools against real hosts. They are deselec
 
 - Real hosts are only read: `forgectl prs`, `show`, `snapshot --no-bodies` and `whoami` against one public repository, plus the host-wide `prs --author me` and `whoami` calls that read the user's own listing and login through forgectl's credentials (only counts and key names are recorded, never a login, repository name or title), and `git ls-remote --heads` of public repositories. No ticket, claim, pull request, label, comment or push is ever written.
 - A check that needs a write runs only against a throwaway project the owner names (`TICKET_WORK_LIVE_THROWAWAY_CONFIG` and `TICKET_WORK_LIVE_THROWAWAY_KEY`), and confirms with `TICKET_WORK_LIVE_THROWAWAY=yes` (`start --yes` writes to the tracker and launches a billed agent); without all three it is skipped as "needs a throwaway project, not run". The test asserts that `start` exits 0 and prints a result object with `work`, `claim` and `job`.
-- The agent run is one tiny headless `implement` run on `claude-haiku-5-5`, capped at 3 turns and 180 seconds, in a throwaway git repository under the system temp directory (no remote). It is billed (a few cents at most) and runs at most once per suite run. It runs with an allowlisted environment (PATH, HOME, LANG, TERM, `XDG_*`, `ANTHROPIC_*`, `CLAUDE_*`; no `GH_TOKEN`, `GITHUB_TOKEN` or `GITLAB_TOKEN`) and the real HOME, because claude-session authenticates through the user's own claude login there; only the git commands of the stub use a private HOME.
+- The agent run is one tiny headless `implement` run on `claude-haiku-5-5`, capped at 3 turns and 180 seconds, in a throwaway git repository under the system temp directory (no remote). It is billed (a few cents at most) and runs at most once per suite run. It runs with an allowlisted environment (PATH, HOME, LANG, TERM, TMPDIR, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, the proxy variables in upper and lower case, `XDG_*`, `ANTHROPIC_*`, `CLAUDE_*`; no `GH_TOKEN`, `GITHUB_TOKEN` or `GITLAB_TOKEN`) and the real HOME, because claude-session authenticates through the user's own claude login there; only the git commands of the stub use a private HOME.
 - A tool that is not installed skips its tests with the reason; the suite never installs or authenticates anything. A test never prints or records a login, token, credential URL or ticket text.
-- Every program a test starts through the suite's runner (all sibling and git calls, and the gateway's calls) runs in its own process group and is stopped by that group id only, also on an interrupt; the runner never signals by name or pattern. Failure messages and `live-results.json` carry only exit codes, error codes and schema paths, never raw tool output (`make live` also passes `--tb=no`).
+- Every program a test starts through the suite's runner (all sibling and git calls, and the gateway's calls) runs in its own process group and is stopped by that group id only, also on an interrupt; the runner never signals by name or pattern. Failure messages and `live-results.json` carry the first line of an assertion text (which may include public values such as branch names), exit codes, error codes and schema paths, never tool output, stderr or ticket text (`make live` also passes `--tb=no`).
 
 ## Running
 
@@ -53,6 +53,8 @@ First run, 2026-12-14, Linux (WSL), Python 3.13: forgectl 0.56.0, ticketctl 0.42
 | agent-spawn, jobsctl, ticket-queue, wtctl `--version` | SKIP | not installed |
 | Headless haiku stub through claude-session | SKIP | claude-session not installed |
 | Job command end to end | SKIP | needs a throwaway project, not run |
+
+The 2026-12-14 run (13 passed, 7 skipped, 20 tests) predates the review-round-1 fixes (new assertions, offline runner tests, the allowlisted environment), so rows marked asserted were observed in that run but are only asserted from the next run on.
 
 The `snapshot --no-bodies` activity-time row and its schema check are one pytest test, so the `13 passed` count above counts tests, not rows. A forgectl prerelease of the pin parses as the pin itself, so it fails the schema check rather than skipping.
 
