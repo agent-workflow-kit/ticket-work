@@ -17,6 +17,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -661,14 +662,38 @@ def test_an_executable_path_with_a_percent_or_space_is_refused(
 
 
 def _own_group(directory: Path) -> None:
-    if directory.stat().st_gid != os.getgid():
+    if directory.stat().st_gid != os.getegid():
         pytest.skip("the temporary directory does not take the primary group of the user")
 
 
+def _groups(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    user: str = "me",
+    group: str = "me",
+    members: list[str] | None = None,
+) -> None:
+    """Replace the user and group databases seen by ``cron`` (never the real ones)."""
+
+    def getgrgid(gid: int) -> SimpleNamespace:
+        if group == "missing":
+            raise KeyError(gid)
+        return SimpleNamespace(gr_name=group, gr_mem=members or [])
+
+    monkeypatch.setattr(
+        cron, "pwd", SimpleNamespace(getpwuid=lambda _u: SimpleNamespace(pw_name=user))
+    )
+    monkeypatch.setattr(cron, "grp", SimpleNamespace(getgrgid=getgrgid))
+
+
 def test_a_private_group_writable_program_directory_is_accepted(
-    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _own_group(crontab.exe.parent)
+    _groups(monkeypatch)
     crontab.exe.parent.chmod(0o775)
     code, payload = install(capsys, config)
     assert code == 0, payload
@@ -683,6 +708,7 @@ def test_a_private_group_writable_sibling_directory_is_accepted(
     fakes,  # noqa: ANN001
 ) -> None:
     _own_group(fakes.bin)
+    _groups(monkeypatch)
     fakes.bin.chmod(0o775)
     monkeypatch.setenv(
         "PATH", os.pathsep.join([str(crontab.bin), str(crontab.exe.parent), str(fakes.bin)])
@@ -700,7 +726,7 @@ def test_a_group_writable_directory_of_another_group_is_refused(
 ) -> None:
     crontab.exe.parent.chmod(0o775)
     other_group = os.stat(crontab.exe.parent).st_gid + 1
-    _patch_os(monkeypatch, getgid=lambda: other_group)
+    _patch_os(monkeypatch, getegid=lambda: other_group)
     code, payload = install(capsys, config)
     assert code == 2 and reason(payload) == "unsafe_path" and crontab.writes() == 0
     assert str(crontab.exe.parent) in payload["error"]["message"]
@@ -741,7 +767,7 @@ def test_a_directory_owned_by_someone_else_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _patch_os(
-        monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o755, os.geteuid() + 1, os.getgid())
+        monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o755, os.geteuid() + 1, os.getegid())
     )
     with pytest.raises(cron.CommandError) as caught:
         cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
@@ -752,11 +778,67 @@ def test_a_directory_owned_by_someone_else_is_refused(
 def test_a_root_owned_group_writable_directory_is_refused_unless_root_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ids = {"geteuid": lambda: 1000, "getgid": lambda: 1000}
+    ids = {"geteuid": lambda: 1000, "getegid": lambda: 1000}
     _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o775, 0, 1000), **ids)
     with pytest.raises(cron.CommandError):
         cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
     _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o755, 0, 0), **ids)
+    cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+
+
+def _group_writable(
+    monkeypatch: pytest.MonkeyPatch, group: str = "me", members: list[str] | None = None
+) -> None:
+    ids = {"geteuid": lambda: 1000, "getegid": lambda: 1000}
+    _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o775, 1000, 1000), **ids)
+    _groups(monkeypatch, group=group, members=members)
+
+
+def test_a_group_writable_directory_of_a_private_group_is_trusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _group_writable(monkeypatch, members=["me"])
+    cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_group_writable_directory_of_a_shared_group_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _group_writable(monkeypatch, members=["me", "other"])
+    with pytest.raises(cron.CommandError) as caught:
+        cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+    assert caught.value.reason == "unsafe_path"
+
+
+def test_a_group_writable_directory_of_a_group_with_another_name_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _group_writable(monkeypatch, group="staff")
+    with pytest.raises(cron.CommandError) as caught:
+        cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+    assert caught.value.reason == "unsafe_path"
+
+
+def test_a_group_writable_directory_is_refused_when_the_group_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _group_writable(monkeypatch, group="missing")
+    with pytest.raises(cron.CommandError) as caught:
+        cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
+    assert caught.value.reason == "unsafe_path"
+
+
+def test_the_effective_ids_decide_the_owner_and_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ids = {
+        "geteuid": lambda: 1000,
+        "getegid": lambda: 1000,
+        "getuid": lambda: 0,
+        "getgid": lambda: 0,
+    }
+    _patch_os(monkeypatch, stat=lambda _p: _Stat(stat.S_IFDIR | 0o775, 1000, 1000), **ids)
+    _groups(monkeypatch)
     cron._trusted_directory("/some/dir", "a directory")  # pyright: ignore[reportPrivateUsage]
 
 

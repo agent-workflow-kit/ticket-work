@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import grp
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -95,6 +97,18 @@ def _check_safe(value: str, what: str, *, absolute: bool = True) -> str:
     return value
 
 
+def _private_group(gid: int) -> bool:
+    """The group is the effective group, is named like the user and has no other member."""
+    if gid != os.getegid():
+        return False
+    try:
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return group.gr_name == user and all(member == user for member in group.gr_mem)
+
+
 def _trusted_directory(path: str, what: str) -> None:
     """The directory is absolute, safe to write (no ``:``, it is a PATH entry), owned by root or
     the user and not writable by others. A directory the group can write is accepted only when the
@@ -111,7 +125,7 @@ def _trusted_directory(path: str, what: str) -> None:
         ) from exc
     if not stat.S_ISDIR(info.st_mode):
         raise _refuse(f"{what} ({path}) is not a directory", "unsafe_path", directory=path)
-    private_group = info.st_uid == os.geteuid() and info.st_gid == os.getgid()
+    private_group = info.st_uid == os.geteuid() and _private_group(info.st_gid)
     if (
         info.st_uid not in (0, os.geteuid())
         or info.st_mode & stat.S_IWOTH
