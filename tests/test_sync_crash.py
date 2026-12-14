@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -131,13 +131,26 @@ def test_a_later_sync_finishes_a_sync_that_was_killed_anywhere(
     assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
 
 
-# the listing time of the claims: fixed, so a repeated run reads the same facts
-CLAIM_NOW = datetime.now(UTC).replace(microsecond=0)
+# the listing time of the claims: taken when a test starts (the children read the real clock, so
+# an import-time value goes stale in a long run) and fixed within the test, so a repeated run
+# reads the same facts
+_CLAIM_CLOCK: list[datetime] = []
+
+
+@pytest.fixture(autouse=True)
+def claim_clock() -> Iterator[None]:
+    _CLAIM_CLOCK[:] = [datetime.now(UTC).replace(microsecond=0)]
+    yield
+    _CLAIM_CLOCK.clear()
+
+
+def claim_now() -> datetime:
+    return _CLAIM_CLOCK[0]
 
 
 def fresh_claims(env: StartEnv) -> dict[str, Any]:
     """The claim as a child process (the real clock) sees it: held and far from lapsing."""
-    return listing(entry(KEY, holder=env.holder, now=CLAIM_NOW))
+    return listing(entry(KEY, holder=env.holder, now=claim_now()))
 
 
 def test_two_syncs_at_once_one_does_the_work_and_the_other_asks_for_a_rerun(
@@ -374,7 +387,7 @@ def prime_claim(mode: str) -> Callable[[StartEnv, bool], None]:
         env.fakes.respond("jobsctl", "show", payload=job_object("running"))
         no_agent(env)
         if mode == "renew" and not after:
-            lapsing = entry(KEY, holder=env.holder, remaining=100, now=CLAIM_NOW)
+            lapsing = entry(KEY, holder=env.holder, remaining=100, now=claim_now())
             env.fakes.respond("ticket-queue", "claims", payload=listing(lapsing))
         elif mode == "retake" and not after:
             env.fakes.respond("ticket-queue", "claims", payload=listing())
