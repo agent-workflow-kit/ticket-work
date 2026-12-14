@@ -72,7 +72,9 @@ def hold_launch(
             action="launch",
             actor="human:t",
             summary="Launch for DEMO-2 needs a decision",
-            expires_in=timedelta(days=7),
+            # the clock here is frozen (tests.startfix.NOW) but a child process reads the real one:
+            # a short window made the record expire in the child once the real date passed it
+            expires_in=timedelta(days=3650),
             plan_sha256={},
             launch_sha256="a" * 64,
             details={"job_id": job_id, "reason": "launch_escalated"},

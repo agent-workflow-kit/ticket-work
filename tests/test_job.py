@@ -684,15 +684,25 @@ def test_a_live_item_refuses_to_run_in_ci(monkeypatch: pytest.MonkeyPatch) -> No
 
     live = SimpleNamespace(get_closest_marker=lambda name: object() if name == "live" else None)
     other = SimpleNamespace(get_closest_marker=lambda name: None)
-    monkeypatch.setenv("CI", "true")
-    with pytest.raises(pytest.fail.Exception, match="never runs in CI"):
-        conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]
-    conftest.pytest_runtest_setup(other)  # type: ignore[arg-type]  # an ordinary test runs
-    monkeypatch.delenv("CI")
+    names = ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL")
+
+    def clear() -> None:
+        for name in names:
+            monkeypatch.delenv(name, raising=False)
+
+    for name in names:  # each CI variable alone marks a CI run
+        clear()
+        monkeypatch.setenv(name, "true")
+        with pytest.raises(pytest.fail.Exception, match="never runs in CI"):
+            conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]
+        conftest.pytest_runtest_setup(other)  # type: ignore[arg-type]  # an ordinary test runs
+    clear()
     conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]  # outside CI it may run
-    for unset in ("", "0", "false", "False"):  # a CI variable that says "no" is not CI
-        monkeypatch.setenv("CI", unset)
-        conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]
+    for name in names:
+        for unset in ("", "0", "false", "False"):  # a CI variable that says "no" is not CI
+            clear()
+            monkeypatch.setenv(name, unset)
+            conftest.pytest_runtest_setup(live)  # type: ignore[arg-type]
 
 
 def test_the_default_run_deselects_live_items() -> None:
