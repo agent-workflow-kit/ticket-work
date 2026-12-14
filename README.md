@@ -41,7 +41,7 @@ Install the six tools above the same way, then set up each of them (credentials,
 
 ## Quick start
 
-1. Copy [`config.example.yaml`](config.example.yaml) to `~/.config/ticket-work/config.yaml` (or `$XDG_CONFIG_HOME/ticket-work/config.yaml`) and replace the placeholder site, repository ids and status names with your own.
+1. Copy [`config.example.yaml`](https://github.com/agent-workflow-kit/ticket-work/blob/main/config.example.yaml) (it is in the repository; the installed package does not include it) to `~/.config/ticket-work/config.yaml` (or `$XDG_CONFIG_HOME/ticket-work/config.yaml`) and replace the placeholder site, repository ids and status names with your own.
 2. Check the configuration. Offline `validate` starts no process; `--probe` also calls each sibling tool (versions, `whoami` per site, `wtctl locate` per repository).
 3. Start a ticket and watch it.
 
@@ -98,8 +98,8 @@ ticket-work prune --older-than 30d
 
 Notes on behavior that matter day to day:
 
-- **Starting and restarting.** `start KEY` on a `stopped` or `failed` item is a restart; a `merged` item is not restarted (`prune --item KEY` first, once its cleanup is complete).
-- **`resume` and `stop`.** `resume KEY` continues a parked agent of an unfinished item, optionally with a human's answer from `--prompt-file` (a file, or `-` for stdin). `stop KEY` ends ticket-work's activity: it refuses while the agent is live or the job is running (stop the agent with `agent-spawn stop` first), releases the claim and leaves the agent and worktree parked.
+- **Starting and restarting.** `start KEY` on a `stopped` or `failed` item is a restart; a `merged` item is not restarted (while its cleanup is outstanding, `stop KEY` first, then `prune --item KEY` once the cleanup is complete).
+- **`resume` and `stop`.** `resume KEY` continues a parked agent of an unfinished item, optionally with a human's answer from `--prompt-file` (a file, or `-` for stdin). `stop KEY` ends ticket-work's activity: it refuses while the agent is live or the job is running (stop the agent with `agent-spawn stop` first), releases the claim and leaves the agent and worktree parked. A `stop` of a `merged` or `failed` item (a dismissal) needs a human actor (exit 2 `human_only`); for a `merged` item it releases the outstanding cleanup claim, and a `merged` item with no cleanup outstanding is exit 20 `not_active`.
 - **Confirmation.** At a terminal, `start`, `confirm` and a human `sync` show the planned ticket changes and ask once on `/dev/tty`; only `y` or `yes` is a yes, and the dialog times out after 10 minutes (a no). Without a terminal, or with an `auto:` actor, the plan becomes a pending confirmation (exit 13) that `confirm ID` or `reject ID` resolves later. `--yes` means your own dialog already confirmed; it needs a human actor and never bypasses a precondition.
 - **`link` and `unlink`** need a human actor. `link KEY PR` records a manual link after checking that the pull request is yours, lies in a mapped repository and is not linked to another item; `unlink` also makes discovery ignore that pull request for the item.
 - **`sync` order.** One run holds the sync lease, then goes through: expiry of pending records, repair of interrupted starts, claims (renew or re-take), agents, jobs, discovery of pull requests, reading their state, stale flags, status-map rules, cleanup after a merge, and finally attention and hooks. A second `sync` while one runs exits 0 with `already_running`. Exit 12 means a lower tool failed (`partial_results` when only some items failed; the report is still printed).
@@ -116,7 +116,7 @@ Notes on behavior that matter day to day:
 | 11 | a pre-hook vetoed |
 | 12 | a lower tool failed or is missing |
 | 13 | needs a human: a pending confirmation was recorded, a hook escalated, or the job was held |
-| 14 to 18 | the job command only: the agent's outcome passed through |
+| 14 to 18 | the job command and a foreground `start` only: the agent's outcome passed through (a foreground run also exits 130 on interrupt and 143 on SIGTERM or SIGHUP, and 1 `internal` with reason `foreground_exit` or `foreground_failed`) |
 | 20 | refused, with a `reason` |
 | 21 | ambiguous key |
 | 22 | `start`: nothing to start (reasons `empty`, `no_capacity`, `pending_exists`, `scan_exhausted`) |
@@ -170,7 +170,7 @@ Starting a ticket is manual. Ticket status changes are shown and confirmed (a no
 
 `--config PATH` loads only that file. ticket-work holds no credentials: each sibling tool reads its own, and a job receives the variable names listed in `jobs.pass_env` from jobsctl's env file for ticket-work's own tool calls. The agent gets a fixed environment base plus the names in `agent.env_allowlist` only; `jobs.pass_env` names never reach the agent, so a variable the agent needs is listed in both.
 
-Only a closed list of non-safety scalars can be set as `TICKET_WORK_<KEY>` (`me.name`, `instance`, `jobs.kill_grace`, `sync.overlap`, `sync.reread_open_after`, `sync.pr_idle_after`, `claim.ttl`, `claim.renew_below`, `pending.start_expiry`, `pending.expiry`, `retention.work`, `retention.pending`); everything else is config-file only.
+Only a closed list of non-safety scalars can be set as `TICKET_WORK_<KEY>` (`me.name`, `instance`, `jobs.kill_grace`, `sync.overlap`, `sync.reread_open_after`, `sync.pr_idle_after`, `claim.ttl`, `claim.renew_below`, `pending.start_expiry`, `pending.expiry`, `retention.work`, `retention.pending`); everything else is config-file only. A nested key is joined with `__`, so `sync.overlap` is `TICKET_WORK_SYNC__OVERLAP`.
 
 ## Scheduling with cron
 
@@ -186,14 +186,15 @@ ticket-work cron uninstall
 
 ### Cron
 
-- **The block.** The lines from `# ticket-work managed` to `# ticket-work managed end` belong to ticket-work; nothing outside them is ever changed. Inside are a `PATH=` line, the `XDG_CONFIG_HOME` and `XDG_STATE_HOME` lines when those variables are set to absolute paths, and the schedule lines. The `PATH=` and `XDG_*` lines apply to every later line of your crontab, so keep your own entries above the block or expect them to see that environment.
+- **The block.** The lines from `# ticket-work managed` to `# ticket-work managed end` belong to ticket-work; nothing outside them is ever changed. Inside are a `PATH=` line, the `XDG_CONFIG_HOME` and `XDG_STATE_HOME` lines when those variables are set to absolute paths, and the schedule lines. The `PATH=` and `XDG_*` lines apply to every later line of your crontab, so keep your own entries above the block or expect them to see that environment. The `PATH=` line lists the directory of the `ticket-work` executable, the directory of each sibling tool found on the `PATH` of the installing process (or named in `tools.*`), `~/.local/bin` when it exists and is safe, then `/usr/local/bin:/usr/bin:/bin`; a tool that is not found is left out, so cron runs would fail with `tool_missing`. Run `cron install` where all six tools resolve, or set `tools.*`.
 - **Schedule.** `ticket-work sync --quiet --actor auto:cron` runs every `--sync-interval` (default `10m`). `--sync-interval` and `--start-interval` accept only 1m 2m 3m 4m 5m 6m 10m 12m 15m 20m 30m 1h 2h 3h 4h 6h 8h 12h 24h.
 - **`--with-start`** is opt-in. It adds one `ticket-work start --auto --quiet --actor auto:cron --board <name>` line per board that has a `queue_board` (a single line without `--board` when no board has one), every `--start-interval` (default `30m`). `--start-interval` without `--with-start`, and any interval or `--with-start` with `uninstall`, exit 2.
+- **Actor.** `cron install` and `cron uninstall` need no terminal. An explicit `--actor auto:...` is refused (exit 2 `human_only`); without `--actor`, a run without a terminal is allowed (the default actor is `auto:unknown`). `--yes` is accepted with a human actor and changes nothing.
 - **`--dry-run`** reads the crontab and prints the crontab that would result; it takes no lock and writes nothing.
-- **Safety.** Every value written must be made of `[A-Za-z0-9_@+=:,./-]`, or install exits 2 `unsafe_value`; `%`, newlines and whitespace are rejected because cron treats `%` as a newline. Every directory put on the `PATH=` line must be owned by root or you and not writable by others; a group-writable directory is accepted only when it is yours and its group is your private group (a `~/.local/bin` with mode 775 is fine; a shared group such as `staff` is refused with `unsafe_path`). A crontab that cannot be read or has a malformed, duplicated or hand-edited block is exit 12 and is never rewritten. The previous crontab text is kept in `crontab.previous` in the state directory, and writes run under a lock (a second run exits 20 `busy`).
+- **Safety.** Every value written must be made of `[A-Za-z0-9_@+=:,./-]`, or install exits 2 `unsafe_value`; `%`, newlines and whitespace are rejected because cron treats `%` as a newline; a `PATH` directory whose name contains `:` is refused the same way. Every directory put on the `PATH=` line must be owned by root or you and not writable by others; a group-writable directory is accepted only when it is yours and its group is your private group (a `~/.local/bin` with mode 775 is fine; a shared group such as `staff` is refused with `unsafe_path`). A crontab that cannot be read or has a malformed, duplicated or hand-edited block is exit 12 and is never rewritten. The previous crontab text is kept in `crontab.previous` in the state directory, and writes run under a lock (a second run exits 20 `busy`).
 - **Uninstall.** `install` followed by `uninstall` restores the previous crontab (apart from one added final newline); a user who had no crontab is left with an empty one, and `crontab -r` is never used. A repeated `install` with the same result and an `uninstall` with no block change nothing (`changed: false`). Exit codes: 0, 2, 12, 20.
 - **`cron.json`.** `install` records in `cron.json` in the state directory whether the block starts tickets, so that offline `validate` can warn with `global_setting_sources_unattended` when a global `agent.setting_sources` is set and `start --auto` is scheduled.
-- **Also schedule `ticket-queue refresh`.** Claim states are as fresh as ticket-queue's last refresh, so `done`, `gone` and `reassigned` are noticed late without it. A successful text-mode `install` prints this reminder.
+- **Also schedule `ticket-queue refresh`.** Claim states are as fresh as ticket-queue's last refresh, so `done`, `gone` and `reassigned` are noticed late without it. A successful text-mode `install` (also with `--dry-run`) prints this reminder; `--quiet` suppresses it and `--json` output does not contain it.
 - **Notifications.** The installed lines write no log: with `--quiet` a run prints nothing on success, so cron mails only errors. An unattended `sync` records pending confirmations and attention reasons, and the only notification for them is the `post-pending` and `post-attention` hooks, so configure them.
 - The installed lines pass no `--config`; cron runs with the default configuration and the `XDG_*` lines of the block.
 

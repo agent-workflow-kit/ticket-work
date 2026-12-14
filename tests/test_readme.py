@@ -7,6 +7,7 @@ document stays the normative text; these tests only pin that the README names wh
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shlex
@@ -61,6 +62,33 @@ def test_a_bad_example_would_fail() -> None:
         )
 
 
+def _parser_option_strings(parser: argparse.ArgumentParser) -> set[str]:
+    options: set[str] = set()
+    for action in parser._actions:  # pyright: ignore[reportPrivateUsage]
+        options.update(action.option_strings)
+        if isinstance(action, argparse._SubParsersAction):  # pyright: ignore[reportPrivateUsage]
+            for sub in action.choices.values():
+                options |= _parser_option_strings(sub)
+    return options
+
+
+def _synopsis_flags() -> set[str]:
+    block = re.search(r"^```text\n(.*?)^```$", README, flags=re.DOTALL | re.MULTILINE)
+    assert block is not None
+    return set(re.findall(r"--[a-z][a-z-]*", block.group(1)))
+
+
+def test_every_flag_of_the_readme_synopsis_is_a_real_option() -> None:
+    flags = _synopsis_flags()
+    assert len(flags) >= 20
+    assert sorted(flags - _parser_option_strings(build_parser())) == []
+
+
+def test_a_wrong_synopsis_flag_would_fail() -> None:
+    assert "--prompt-flie" not in _parser_option_strings(build_parser())
+    assert "--prompt-file" in _parser_option_strings(build_parser())
+
+
 def test_readme_documents_every_public_command() -> None:
     for command in cli.PUBLIC_COMMANDS:
         assert f"ticket-work {command}" in README, command
@@ -80,13 +108,16 @@ def test_readme_lists_every_attention_reason_of_the_interface() -> None:
     section = INTERFACE.split("### Attention reasons", 1)[1].split("\n### ", 1)[0]
     reasons = re.findall(r"^\| `([a-z_]+)` \|", section, flags=re.MULTILINE)
     assert len(reasons) >= 15
-    missing = [reason for reason in reasons if f"`{reason}`" not in README]
+    readme_section = README.split("### Attention reasons", 1)[1].split("\n## ", 1)[0]
+    missing = [reason for reason in reasons if f"`{reason}`" not in readme_section]
     assert missing == []
 
 
 def test_readme_names_the_closed_interval_set() -> None:
+    section = README.split("### Cron", 1)[1].split("\n## ", 1)[0]
     for interval in cli.INTERVALS:
-        assert interval in README.split("### Cron", 1)[1].split("\n## ", 1)[0]
+        token = rf"(?<![0-9A-Za-z]){re.escape(interval)}(?![0-9A-Za-z])"
+        assert re.search(token, section), interval
 
 
 def test_example_config_sets_every_top_level_key_of_the_schema() -> None:
