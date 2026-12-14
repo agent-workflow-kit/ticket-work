@@ -69,6 +69,11 @@ def idle_after(config: Mapping[str, Any]) -> timedelta:
     return _duration(config, "pr_idle_after", DEFAULT_IDLE)
 
 
+def early_min_interval(config: Mapping[str, Any]) -> timedelta:
+    """``sync.early_min_interval`` (default 60 seconds): the throttle of ``sync --early``."""
+    return _duration(config, "early_min_interval", timedelta(seconds=60))
+
+
 def _duration(config: Mapping[str, Any], key: str, default: timedelta) -> timedelta:
     sync = config.get("sync")
     raw = sync.get(key) if isinstance(sync, dict) else None  # pyright: ignore[reportUnknownMemberType]

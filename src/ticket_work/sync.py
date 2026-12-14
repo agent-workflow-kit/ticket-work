@@ -26,6 +26,7 @@ Rules (#36) is ``rulestep.py``; this module gives it what the earlier steps of t
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -67,6 +68,9 @@ from .scope import ACTIVE, TRANSIENT, covers
 from .start import Failure, Services
 from .startseams import RestoreRequest
 from .statedir import StateError
+
+# The meta key that holds the Unix time the last full run ended (the throttle of ``--early``).
+LAST_END_KEY: Final = "last_sync_end"
 
 # schemas/defs.json `error_code`
 ERROR_CODES: Final = frozenset(
@@ -128,6 +132,7 @@ class SyncRequest:
     key: str | None = None
     dry_run: bool = False
     yes: bool = False
+    early: bool = False  # started by an event: throttled after a full run (Early trigger)
 
 
 @dataclass
@@ -280,6 +285,9 @@ class Sync:
         lease = self.svc.leases.acquire_sync()
         if lease is None:
             return self._output(_Pass(only), already_running=True, rerun=False)
+        if self.request.early and self._throttled():
+            lease.release()
+            return self._output(_Pass(only), already_running=False, rerun=False, throttled=True)
         total = _Pass(only)
         rerun = False
         try:
@@ -288,6 +296,8 @@ class Sync:
                 ps = _Pass(only)
                 self._pass(ps)
                 total.absorb(ps)
+                if only is None:
+                    self._mark_ended(lease)
                 # one transaction reads and clears the flag and gives the lease up: a request
                 # cannot fall between the check and the release
                 again = lease.release_sync()
@@ -305,6 +315,30 @@ class Sync:
         finally:
             self._sync_lease = None
         return self._output(total, already_running=False, rerun=rerun)
+
+    # --- the early trigger ----------------------------------------------------------------------
+
+    def _throttled(self) -> bool:
+        """Whether a full run ended less than ``sync.early_min_interval`` ago. A missing,
+        unreadable or future time never throttles (a clock set back must not silence triggers)."""
+        raw = self.store.meta(LAST_END_KEY)
+        try:
+            ended = float(raw) if raw is not None else None
+        except ValueError:
+            return False
+        if ended is None or not math.isfinite(ended):
+            return False
+        interval = discovery.early_min_interval(self.svc.config.data).total_seconds()
+        elapsed = durations.now().timestamp() - ended
+        return 0 <= elapsed < interval
+
+    def _mark_ended(self, lease: Lease) -> None:
+        with self.store.transaction(lease) as conn:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (LAST_END_KEY, str(durations.now().timestamp())),
+            )
 
     # --- one pass over the steps ----------------------------------------------------------------
 
@@ -1354,7 +1388,9 @@ class Sync:
             entry["lease_age_s"] = run.lease_age_s
         return entry
 
-    def _output(self, ps: _Pass, *, already_running: bool, rerun: bool) -> SyncOutput:
+    def _output(
+        self, ps: _Pass, *, already_running: bool, rerun: bool, throttled: bool = False
+    ) -> SyncOutput:
         items: list[dict[str, Any]] = []
         if not already_running and self.svc.store is not None:
             for row in self._rows(ps):
@@ -1370,6 +1406,8 @@ class Sync:
             "dry_run": False,
             "errors": ps.errors,
         }
+        if self.request.early:
+            data["throttled"] = throttled
         return self._finish(data, ps)
 
     def _dry_run(self, only: str | None) -> SyncOutput:
@@ -1395,6 +1433,7 @@ class Sync:
             sanitize_text(
                 f"sync: {len(data['items'])} item(s), {len(data['errors'])} error(s)"
                 + (" (already running)" if data["already_running"] else "")
+                + (" (throttled)" if data.get("throttled") else "")
                 + (" (dry run)" if data["dry_run"] else "")
             )
         ]

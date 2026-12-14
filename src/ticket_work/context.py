@@ -97,6 +97,9 @@ def _check_human_only(args: argparse.Namespace, context: Context) -> None:
     command = args.command
     if args.yes and not context.human:
         raise _human_only("--yes")
+    if command == "sync" and args.early and context.human:
+        # a person at a terminal runs plain `sync`; an event never opens the dialog
+        raise ContextError("sync --early needs an auto: actor", "invalid_combination")
     if command in ("link", "unlink") and not context.human:
         raise _human_only(command)
     if command == "prune" and args.item is not None and not context.human:

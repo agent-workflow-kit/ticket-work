@@ -19,6 +19,9 @@
     "rerun": {
       "type": "boolean"
     },
+    "throttled": {
+      "type": "boolean"
+    },
     "partial": {
       "type": "boolean"
     },
@@ -42,6 +45,6 @@
     "dry_run",
     "errors"
   ],
-  "description": "Sync report. rerun is true when sync_rerun made the run repeat its steps; dry_run is true for sync --dry-run, where each item entry also lists would_events.",
+  "description": "Sync report. rerun is true when sync_rerun made the run repeat its steps; throttled is present only for sync --early and is true when the throttle ended the run without a pass; dry_run is true for sync --dry-run, where each item entry also lists would_events.",
   "title": "sync --json"
 }

@@ -78,6 +78,7 @@ sync:
   reread_open_after: 1h           # re-read open pull requests at least this often
   pr_idle_after: 14d              # pr_idle threshold
   call_timeout: 120s              # timeout of every lower call (5s to 30m); on expiry the child process is stopped and the call fails transient
+  early_min_interval: 60s         # sync --early (a hook event) does nothing when a full sync ended less than this ago (0s to 1d; 0s: no throttle)
 
 agent:
   skill: ticket-work:implement-ticket   # the implement-ticket slot skill
