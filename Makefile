@@ -8,7 +8,7 @@ test:
 # The live suite (docs/live-suite.md): real tools and hosts, read-only; never in CI. Memory is
 # capped (a runaway child fails with MemoryError instead of taking the machine down).
 live:
-	systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 timeout 900 uv run pytest tests/live -m live -p no:cacheprovider -o addopts="--strict-markers"
+	systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 timeout 900 uv run pytest tests/live -m live -p no:cacheprovider -o addopts="--strict-markers --tb=no"
 
 lint:
 	uv run ruff check .

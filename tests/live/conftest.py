@@ -58,6 +58,33 @@ def tool_path(name: str) -> str:
     return found
 
 
+ALLOWED_EXACT = frozenset({"HOME", "LANG", "TERM"})
+ALLOWED_PREFIXES = ("XDG_", "ANTHROPIC_", "CLAUDE_")
+PROXY_NAMES = (
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+)
+
+
+def allowlisted_env() -> dict[str, str]:
+    """An environment for a billed agent run: the real PATH, HOME and the model-provider and
+    claude settings, but no forge or tracker token (GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN, ...)."""
+    env = {"PATH": REAL_PATH}
+    for name, value in REAL_ENV.items():
+        if name in ALLOWED_EXACT or name.startswith(ALLOWED_PREFIXES):
+            env[name] = value
+    return env
+
+
+def proxy_env() -> dict[str, str]:
+    """The proxy variables of the real environment (never their values in any output)."""
+    return {n: REAL_ENV[n] for n in PROXY_NAMES if n in REAL_ENV}
+
+
 @pytest.fixture
 def real_env() -> dict[str, str]:
     """A copy of the real environment, for a child that needs the user's credentials."""
@@ -98,11 +125,40 @@ def run_tracked() -> Callable[..., Any]:
     return impl
 
 
+def _scrubbed(excinfo: pytest.ExceptionInfo[BaseException] | None) -> str:
+    """A short failure reason. The tests' own assertion messages carry only exit codes, error
+    codes and schema paths, so the first line of those is kept; any other exception (which could
+    echo tool output) is recorded by type only."""
+    if excinfo is None:
+        return ""
+    if excinfo.errisinstance((AssertionError, pytest.fail.Exception)):
+        lines = str(excinfo.value).splitlines()
+        return f"{excinfo.typename}: {lines[0][:200]}" if lines else excinfo.typename
+    return excinfo.typename
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Iterator[None]:
     outcome = yield
     report = outcome.get_result()
     if item.get_closest_marker("live") is None:
+        return
+    if report.when == "teardown" and report.failed:
+        for record in _records:
+            if record["test"] == item.nodeid:
+                record["outcome"] = "FAIL"
+                record["reason"] = "teardown error"
+                break
+        else:
+            _records.append(
+                {
+                    "test": item.nodeid,
+                    "outcome": "FAIL",
+                    "reason": "teardown error",
+                    "seconds": round(report.duration, 2),
+                    "evidence": {},
+                }
+            )
         return
     if report.when == "call" or (report.when == "setup" and report.outcome != "passed"):
         if report.skipped:
@@ -112,7 +168,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) ->
             )
             reason = reason.removeprefix("Skipped: ")
         elif report.failed:
-            status, reason = "FAIL", (call.excinfo.exconly()[:500] if call.excinfo else "")
+            status, reason = "FAIL", _scrubbed(call.excinfo)
         else:
             status, reason = "PASS", ""
         facts = getattr(item, "live_evidence", None)

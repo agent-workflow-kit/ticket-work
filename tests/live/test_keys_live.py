@@ -11,7 +11,7 @@ import shutil
 
 import pytest
 
-from tests.live.conftest import Evidence, tool_path
+from tests.live.conftest import REAL_PATH, Evidence, proxy_env, tool_path
 from tests.live.runner import run_tracked
 from ticket_work import keys, prlist
 from ticket_work.gateway import Gateway
@@ -29,14 +29,26 @@ PUBLIC_REPOS = [
 NAIVE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]*-[0-9]+)(?![A-Za-z0-9_])")
 
 
+def splice(name: str, found: list[tuple[int, int]], *, start: str = "", end: str = "") -> str:
+    """``name`` with ``start`` inserted before and ``end`` after each matched span (by position,
+    right to left, so earlier spans stay valid)."""
+    for lo, hi in sorted(found, reverse=True):
+        name = name[:lo] + start + name[lo:hi] + end + name[hi:]
+    return name
+
+
 def real_branch_names(real_env: dict[str, str], evidence: Evidence) -> list[str]:
     git = tool_path("git")
+    home = real_env.get("HOME")
+    if not home:
+        pytest.skip("HOME is not set in the real environment")
     env = {
-        "PATH": real_env["PATH"],
-        "HOME": real_env["HOME"],
+        "PATH": REAL_PATH,
+        "HOME": home,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
+        **proxy_env(),
     }
     names: list[str] = []
     reached: list[str] = []
@@ -58,7 +70,7 @@ def real_branch_names(real_env: dict[str, str], evidence: Evidence) -> list[str]
 @pytest.fixture
 def corpus(real_env: dict[str, str], gateway: Gateway, evidence: Evidence) -> list[str]:
     names = real_branch_names(real_env, evidence)
-    if shutil.which("forgectl", path=real_env["PATH"]) is not None:
+    if shutil.which("forgectl", path=REAL_PATH) is not None:
         result = gateway.call(
             "forgectl",
             ["--json", "prs", "--repo", "github.com/cli/cli", "--state", "all", "--limit", "100"],
@@ -91,23 +103,28 @@ def test_every_key_shaped_token_of_a_real_name_is_matched_as_a_whole_token(
 ) -> None:
     tokens = 0
     for name in corpus:
-        for token in NAIVE.findall(name):
-            canonical = keys.normalize_key(token)
-            if canonical is None:
-                continue
-            tokens += 1
+        spans: dict[str, list[tuple[int, int]]] = {}
+        for m in NAIVE.finditer(name):
+            canonical = keys.normalize_key(m.group(1))
+            if canonical is not None:
+                spans.setdefault(canonical, []).append((m.start(1), m.end(1)))
+        for canonical, found in spans.items():
+            tokens += len(found)
             assert keys.contains_key(name, canonical), (name, canonical)
             # A longer token never matches the shorter key: neither a digit, a letter nor an
-            # underscore after it, nor a letter, digit or underscore before it.
-            for glued in (f"{canonical}7", f"{canonical}x", f"{canonical}_"):
-                assert not keys.contains_key(name.replace(token, glued, 1), canonical)
-            assert not keys.contains_key(name.replace(token, f"x{token}", 1), canonical)
+            # underscore after it, nor a letter, digit or underscore before it. Every occurrence
+            # of the key is edited (right to left), so none is left to match.
+            for after in ("7", "x", "_"):
+                assert not keys.contains_key(splice(name, found, end=after), canonical)
+            assert not keys.contains_key(splice(name, found, start="x"), canonical)
     evidence.add("key_shaped_tokens", tokens)
     assert tokens > 0, "the corpus held no key-shaped token at all"
 
 
 def test_improbable_keys_never_match_a_real_name(corpus: list[str], evidence: Evidence) -> None:
     probes = ["ZZQXV-1", "NOPEQ_X-99"]
+    for probe in probes:  # positive control: the matcher does find a probe where it is present
+        assert keys.contains_key(f"feature/{probe}-x", probe), probe
     assert [(n, k) for n in corpus for k in probes if keys.contains_key(n, k)] == []
     items = {f"w{i}": [k] for i, k in enumerate(probes)}
     assert [n for n in corpus if keys.match_work_items(n, items).candidates] == []

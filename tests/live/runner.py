@@ -1,7 +1,7 @@
 """Run one external program for a live test, in its own process group.
 
-The child's PID (and so its group id) is known to the caller; on a timeout exactly that group is
-signalled, never a pattern or a name.
+The child's PID (and so its group id) is known to the caller; on a timeout, an interrupt or any
+other exception exactly that group is signalled, never a pattern or a name.
 """
 
 from __future__ import annotations
@@ -21,6 +21,37 @@ class Ran:
     code: int | None  # None: the run timed out and its group was stopped
     stdout: str
     stderr: str
+
+    def __repr__(self) -> str:
+        # Output may hold ticket text or a private repository listing: never shown by a repr.
+        sizes = f"stdout=<{len(self.stdout)} chars>, stderr=<{len(self.stderr)} chars>"
+        return f"Ran(pid={self.pid}, code={self.code}, {sizes})"
+
+
+def _signal_group(pgid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _drain(proc: subprocess.Popen[str], timeout: float) -> tuple[str, str]:
+    """Collect what is left after a signal, bounded; on expiry close the pipes and give up."""
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return out or "", err or ""
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return "", ""
 
 
 def run_tracked(
@@ -46,16 +77,15 @@ def run_tracked(
         out, err = proc.communicate(stdin, timeout=timeout)
         return Ran(tuple(argv), proc.pid, proc.returncode, out, err)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            out, err = proc.communicate()
-        return Ran(tuple(argv), proc.pid, None, out or "", err or "")
+        _signal_group(pgid, signal.SIGTERM)
+        out, err = _drain(proc, 10)
+        if proc.poll() is None:
+            _signal_group(pgid, signal.SIGKILL)
+            out, err = _drain(proc, 10)
+        return Ran(tuple(argv), proc.pid, None, out, err)
+    except BaseException:
+        _signal_group(pgid, signal.SIGTERM)
+        _drain(proc, 5)
+        _signal_group(pgid, signal.SIGKILL)
+        _drain(proc, 5)
+        raise

@@ -1,9 +1,10 @@
 """forgectl read-only discovery against a public repository (docs/design.md, live verification A1
 to A9; the issue-4 checklist items for #34 and #35).
 
-Only read commands run: ``prs``, ``show``, ``snapshot --no-bodies``, ``whoami``. The one public
-repository is named below; the user's own credentials are used by forgectl itself and no login,
-token or private pull request is ever recorded.
+Only read commands run: ``prs``, ``show``, ``snapshot --no-bodies``, ``whoami``. One public
+repository is named below; the host-wide ``--author me`` and ``whoami`` calls read the user's own
+listing and login through forgectl's own credentials, and only counts and key names are recorded
+(never a login, token, repository name or private pull request).
 """
 
 from __future__ import annotations
@@ -43,15 +44,18 @@ def conforms(gateway: Gateway, stem: str, data: Any, evidence: Evidence) -> None
     installed = parse_version(gateway.call("forgectl", ["--version"]).stdout)
     pin = (fakecore.SCHEMAS / "forgectl" / "PIN").read_text(encoding="utf-8").split()[0]
     pinned = parse_version(pin.removeprefix("v"))
-    evidence.add(f"schema_{stem}_violation", problem[:300])
+    # Only the tool, schema and path of the violation: its message may quote output values.
+    where = problem.split(": ", 1)[0][:200]
+    evidence.add(f"schema_{stem}_violation", where)
     if installed is not None and pinned is not None and installed < pinned:
-        pytest.skip(f"installed forgectl {installed} is older than the pin {pin}: {problem[:200]}")
-    pytest.fail(problem[:400])
+        pytest.skip(f"installed forgectl {installed} is older than the pin {pin}: {where}")
+    pytest.fail(where)
 
 
 def raw(gateway: Gateway, *args: str, ok: tuple[int, ...] = (0,)) -> Any:
     result = gateway.call("forgectl", ["--json", *args], check=False)
-    assert result.exit_code in ok, f"exit {result.exit_code} for {args[0]}: {result.stderr[:200]}"
+    code = (result.error or {}).get("code")
+    assert result.exit_code in ok, f"exit {result.exit_code} for {args[0]} (error code {code})"
     return result.data
 
 
@@ -65,7 +69,6 @@ def test_prs_listing_fits_the_pinned_schema_and_the_parser(
     gateway: Gateway, evidence: Evidence
 ) -> None:
     data = raw(gateway, "prs", "--repo", REPO, "--state", "all", "--limit", "30")
-    conforms(gateway, "prs", data, evidence)
     listing = Forge(gateway).prs(["--repo", REPO, "--state", "all", "--limit", "30"])
     assert 0 < len(listing.items) <= 30
     spellings = {bool(STRICT_TS.fullmatch(i.updated_at or "")) for i in listing.items}
@@ -77,13 +80,16 @@ def test_prs_listing_fits_the_pinned_schema_and_the_parser(
         "is_fork_values", sorted({repr(i.get("head", {}).get("is_fork")) for i in data["items"]})
     )
     assert spellings == {True}  # the parser's store form is strict
+    assert all(STRICT_TS.fullmatch(t) for t in raw_ts), "a created_at or updated_at is not strict"
+    conforms(gateway, "prs", data, evidence)
 
 
 def test_a_missing_repository_is_an_empty_complete_list(
     gateway: Gateway, evidence: Evidence
 ) -> None:
+    data = raw(gateway, "prs", "--repo", MISSING_REPO, "--state", "all")  # asserts exit 0
     listing = Forge(gateway).prs(["--repo", MISSING_REPO, "--state", "all"])
-    assert listing.items == () and listing.complete is True
+    assert data["items"] == [] and listing.items == () and listing.complete is True
     evidence.add("missing_repo", "exit 0, items [], complete true")
 
 
@@ -93,7 +99,6 @@ def test_show_echoes_the_requested_ref_and_fits_the_schema(
     listing = Forge(gateway).prs(["--repo", REPO, "--state", "all", "--limit", "5"])
     ref = listing.items[0].pr
     data = raw(gateway, "show", ref)
-    conforms(gateway, "show", data, evidence)
     assert data["pr"] == ref
     assert data["pr_id"] == listing.items[0].pr_id
     item = Forge(gateway).show(ref)
@@ -101,6 +106,7 @@ def test_show_echoes_the_requested_ref_and_fits_the_schema(
     evidence.add(
         "show_fields_missing_from_list_items", sorted(set(data) - set(listing_keys(gateway)))
     )
+    conforms(gateway, "show", data, evidence)
 
 
 def listing_keys(gateway: Gateway) -> list[str]:
@@ -139,20 +145,26 @@ def test_updated_since_bound_is_inclusive_and_filters_on_updated_at(
 def test_host_wide_author_me_listing_and_the_equals_host_form(
     gateway: Gateway, evidence: Evidence
 ) -> None:
+    who = gateway.call("forgectl", ["--json", "whoami", "--host=github.com"], check=False)
+    login = None
+    if who.exit_code == 0 and isinstance(who.data, dict) and who.data.get("hosts"):
+        login = who.data["hosts"][0].get("login")
+    if who.exit_code != 0 or login is None:
+        pytest.skip("forgectl is not logged in to github.com (--author me needs a login)")
     data = raw(
         gateway, "prs", "--host", "github.com", "--author", "me", "--state", "all", "--limit", "5"
     )
-    conforms(gateway, "prs", data, evidence)
     equal = raw(
         gateway, "prs", "--host=github.com", "--author=me", "--state", "all", "--limit", "5"
     )
-    conforms(gateway, "prs", equal, evidence)
     evidence.add("host_wide_items", len(data["items"]))
     evidence.add("equals_form_accepted", True)
+    conforms(gateway, "prs", data, evidence)
+    conforms(gateway, "prs", equal, evidence)
 
 
 def test_whoami_shape_without_recording_the_login(gateway: Gateway, evidence: Evidence) -> None:
-    data = raw(gateway, "whoami", "--host=github.com")
+    data = raw(gateway, "whoami", "--host=github.com")  # asserts exit 0
     (host,) = data["hosts"]
     evidence.add("whoami_logged_in", host["login"] is not None)
     evidence.add("whoami_keys", sorted(host))

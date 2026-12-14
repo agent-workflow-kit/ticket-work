@@ -62,6 +62,9 @@ def no_real_terminal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """A ``live`` test needs real models, hosts and credentials: it never runs in CI."""
-    ci = os.environ.get("CI", "").strip().lower()
-    if item.get_closest_marker("live") is not None and ci not in ("", "0", "false"):
+    in_ci = any(
+        os.environ.get(name, "").strip().lower() not in ("", "0", "false")
+        for name in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL")
+    )
+    if item.get_closest_marker("live") is not None and in_ci:
         pytest.fail("a live test never runs in CI (it needs real models and hosts)", pytrace=False)
