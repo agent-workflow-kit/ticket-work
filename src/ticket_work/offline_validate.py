@@ -251,13 +251,24 @@ def validate_offline(
     boards: list[dict[str, Any]] = []
     tools: list[dict[str, Any]] = []
     resolved: dict[str, int] = {}
+    discovered: dict[str, str] = {}
     if config is None:
         assert config_error is not None
         problems.extend(config_problems(config_error))
     else:
         for name in sorted(config.data["boards"]):
             board = config.data["boards"][name]
-            boards.append({"name": name, "site": board["site"], "repos_resolved": 0})
+            configured = board.get("sprint_board")
+            boards.append(
+                {
+                    "name": name,
+                    "site": board["site"],
+                    "repos_resolved": 0,
+                    "sprint_board": (
+                        {"source": "configured", "board": configured} if configured else None
+                    ),
+                }
+            )
             problems.extend(_board_problems(name, board, config.data["defaults"]["confirm"]))
         found = check_jobs_dir(state_dir if state_dir is not None else state_dir_path())
         if found is not None:
@@ -270,10 +281,13 @@ def validate_offline(
             outcome = run_probe(config, gateway or Gateway.from_config(config.data))
             tools = outcome.tools
             resolved = outcome.repos_resolved
+            discovered = outcome.sprint_boards
             problems.extend(outcome.problems)
             warnings.extend(outcome.warnings)
         for entry in boards:
             entry["repos_resolved"] = resolved.get(entry["name"], 0)
+            if entry["name"] in discovered:  # only boards without a configured value are asked
+                entry["sprint_board"] = {"source": "discovered", "board": discovered[entry["name"]]}
     payload: dict[str, Any] = {
         "ok": not problems,
         "probe": probe and config is not None,

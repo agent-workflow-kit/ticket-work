@@ -57,11 +57,13 @@ _UNRESOLVED_EXITS = frozenset({10, 12, 20, 21})
 
 @dataclass
 class ProbeOutcome:
-    """What the probe found: the ``tools`` list, the repositories resolved per board, and the
-    problems and warnings (already in the shape of schemas/defs.json)."""
+    """What the probe found: the ``tools`` list, the repositories resolved per board, the sprint
+    board ticketctl derived for each board that has none configured, and the problems and
+    warnings (already in the shape of schemas/defs.json)."""
 
     tools: list[dict[str, Any]] = field(default_factory=lambda: [])
     repos_resolved: dict[str, int] = field(default_factory=lambda: {})
+    sprint_boards: dict[str, str] = field(default_factory=lambda: {})  # board name -> board id
     problems: list[dict[str, Any]] = field(default_factory=lambda: [])
     warnings: list[dict[str, Any]] = field(default_factory=lambda: [])
 
@@ -519,8 +521,10 @@ class _Probe:
     # --- sprint board ---------------------------------------------------------------------------
 
     def sprint_boards(self) -> None:
-        """A board whose ``started`` rule picks a sprint by ``open`` or ``next`` needs
-        ``sprint_board`` when ticketctl finds several boards for the site."""
+        """A board whose ``started`` rule picks a sprint by ``open`` or ``next`` and has no
+        ``sprint_board`` is asked once: the board ticketctl derives is reported, and a board it
+        cannot derive is a warning that names ``sprint_board`` (a configured value always wins and
+        is never asked)."""
         if self._skipped("ticketctl") or "ticketctl" in self.too_old:
             return
         boards: dict[str, Any] = self.config.data["boards"]
@@ -538,17 +542,54 @@ class _Probe:
             if answer is None or isinstance(answer, LowerFailure):
                 continue
             result, outcome = answer
-            lower = (result.error or {}).get("code")
-            if not outcome.ok and result.exit_code == 21 and lower == "ambiguous_board":
-                self.out.warnings.append(
-                    note(
-                        "sprint_board_missing",
-                        f"ticketctl finds several boards for site {site}: set "
-                        f"boards.{name}.sprint_board",
-                        board=name,
-                        tool="ticketctl",
-                    )
-                )
+            if outcome.ok:
+                self._discovered(name, result.data)
+                continue
+            self._board_failure(name, site, result)
+
+    def _discovered(self, name: str, data: Any) -> None:
+        """The board of the sprint ``sprints resolve`` printed (``sprint.board``, an integer)."""
+        sprint = data.get("sprint") if isinstance(data, dict) else None  # pyright: ignore[reportUnknownMemberType]
+        found = sprint.get("board") if isinstance(sprint, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if isinstance(found, int) and not isinstance(found, bool) and found >= 0:
+            self.out.sprint_boards[name] = str(found)
+            return
+        self.out.warnings.append(
+            note(
+                "sprint_board_check_failed",
+                "ticketctl sprints resolve printed no board: set "
+                f"boards.{name}.sprint_board to the board id to report it",
+                board=name,
+                tool="ticketctl",
+            )
+        )
+
+    def _board_failure(self, name: str, site: str, result: LowerResult) -> None:
+        """The failures of the board derivation, each by ticketctl's own code (exit 21
+        ``ambiguous_board``, exit 2 ``missing_option``, exit 10 ``not_found`` with
+        ``details.option: board`` and exit 12 ``lookup_incomplete``); any other failure (a
+        sprint that is not found or ambiguous, a provider error) says nothing about the board."""
+        error = result.error or {}
+        lower = error.get("code")
+        details = error.get("details")
+        option = details.get("option") if isinstance(details, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        key = f"boards.{name}.sprint_board"
+        if result.exit_code == 21 and lower == "ambiguous_board":
+            code, text = "sprint_board_missing", f"ticketctl finds several boards for site {site}"
+        elif result.exit_code == 2 and lower == "missing_option":
+            code, text = "sprint_board_missing", "ticketctl has nothing to derive a board from"
+        elif result.exit_code == 10 and lower == "not_found" and option == "board":
+            code, text = "sprint_board_not_found", f"ticketctl finds no board for site {site}"
+        elif result.exit_code == 12 and lower == "lookup_incomplete":
+            code, text = (
+                "sprint_board_lookup_incomplete",
+                "ticketctl could not finish its board or sprint lookup (it is not retried)",
+            )
+        else:
+            return
+        self.out.warnings.append(
+            note(code, f"{text}: set {key} to the board id", board=name, tool="ticketctl")
+        )
 
 
 def _has_login(data: Any) -> bool:
