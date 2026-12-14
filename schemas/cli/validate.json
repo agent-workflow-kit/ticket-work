@@ -66,13 +66,43 @@
           "repos_resolved": {
             "type": "integer",
             "minimum": 0
+          },
+          "sprint_board": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "enum": [
+                      "configured",
+                      "discovered"
+                    ]
+                  },
+                  "board": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "source",
+                  "board"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sprint board of the board: the configured sprint_board, or with --probe the origin board of the sprint ticketctl picked (its id, not necessarily the board queried); null when neither is known."
           }
         },
         "additionalProperties": false,
         "required": [
           "name",
           "site",
-          "repos_resolved"
+          "repos_resolved",
+          "sprint_board"
         ]
       }
     },

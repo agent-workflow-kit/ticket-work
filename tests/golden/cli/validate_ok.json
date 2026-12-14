@@ -6,7 +6,8 @@
     {
       "name": "main",
       "site": "example",
-      "repos_resolved": 0
+      "repos_resolved": 0,
+      "sprint_board": null
     }
   ],
   "problems": [],

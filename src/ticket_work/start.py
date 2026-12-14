@@ -1077,7 +1077,7 @@ class Start:
             queue_full = free is not None and free <= 0
         # step 6: the plan
         assert live is not None
-        writes = self._plan(site, canonical, board, started, live, only=only)
+        writes = self._plan(site, canonical, board_name, board, started, live, only=only)
         plans: dict[str, Plan | None] = {"transition": None, "sprint": None}
         for write in writes:
             plans[write.name] = write.plan
@@ -1301,10 +1301,57 @@ class Start:
     def _decision_args(self) -> list[str]:
         return [f"--decision-id={d}" for d in self.decision_ids]
 
+    @staticmethod
+    def _sprint_board_failure(
+        outcome: LowerOutcome, board_name: str, board: Mapping[str, Any]
+    ) -> Failure | None:
+        """The refusal of a sprint-board failure of ``sprint add`` (docs/interface.md, Boards):
+        ticketctl derives the board when ``sprint_board`` is not set, and a board it cannot pick
+        is a configuration problem, never a missing ticket (exit 12, permanent). ``None`` for any
+        other failure."""
+        error = outcome.error
+        if error is None:
+            return None
+        lower = error.get("lower_error")
+        lower = lower if isinstance(lower, dict) else {}
+        lower_code = lower.get("code")
+        details = lower.get("details")
+        option = details.get("option") if isinstance(details, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        key = f"boards.{board_name}.sprint_board"
+        configured = bool(board.get("sprint_board"))
+        if lower_code == "ambiguous_board":
+            message = (
+                f"{key} matches several boards: set it to the board id"
+                if configured
+                else f"ticketctl finds several boards for the site: set {key} to the board id"
+            )
+        elif lower_code == "not_found" and option == "board":
+            message = (
+                f"{key} matches no board: fix it"
+                if configured
+                else f"ticketctl finds no board for the ticket's project: set {key} to the board id"
+            )
+        elif lower_code == "lookup_incomplete":
+            message = (
+                "ticketctl's board or sprint lookup was cut off, so it picks nothing "
+                f"(it is not retried): set {key} to the board id or use a numeric started.sprint"
+            )
+        elif lower.get("reason") == "invalid_value" and option == "board":
+            message = (
+                f"the board has no sprints (a kanban board): set {key} to the id of a scrum board"
+            )
+        else:
+            return None
+        body = {**error, "message": message}
+        if outcome.exit_code == 10:  # not the ticket: the board
+            body["code"] = "lower_failed"
+        return Failure(12, body, transient=False, retryable=False)
+
     def _plan(
         self,
         site: str,
         key: str,
+        board_name: str,
         board: Mapping[str, Any],
         started: statusmap.Rule,
         live: str,
@@ -1327,6 +1374,10 @@ class Start:
             full = [*args, "--actor", self.svc.actor, "--dry-run", "--json"]
             result, outcome = self._call("ticketctl", full, subject=Subject.NAMED)
             if not outcome.ok:
+                if name == "sprint":
+                    refusal = self._sprint_board_failure(outcome, board_name, board)
+                    if refusal is not None:
+                        raise refusal
                 raise Failure.from_outcome(outcome)
             try:
                 plan = parse_plan(result.data, live_status=live)

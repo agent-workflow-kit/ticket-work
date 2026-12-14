@@ -441,7 +441,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "The board passed to ticketctl sprint add --board; needed when a site has several boards."
+          "description": "Optional. The board passed to ticketctl sprint add --board; it always wins. When unset, ticketctl derives the board (validate --probe reports it); set it when ticketctl finds several boards or none."
         },
         "trusted_authors": {
           "type": "array",

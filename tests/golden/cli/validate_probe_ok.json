@@ -43,7 +43,8 @@
     {
       "name": "main",
       "site": "alpha",
-      "repos_resolved": 1
+      "repos_resolved": 1,
+      "sprint_board": null
     }
   ],
   "problems": [],

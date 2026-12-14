@@ -40,8 +40,7 @@ boards:
   main:
     site: main
     queue_board: zeta
-    sprint_board: sb
-    trusted_authors: []
+{sprint_board_line}    trusted_authors: []
     repos:
       - {{match: {{}}, repo: host.example/org/repo, base: main}}
     status_map:
@@ -293,12 +292,19 @@ def make_env(
     started: str = STARTED,
     extra: str = "",
     board_extra: str = "",
+    sprint_board: str | None = "sb",
 ) -> StartEnv:
     monkeypatch.setenv("TICKET_WORK_INSTANCE", INSTANCE)
     monkeypatch.setattr(durations, "now", lambda: NOW)
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
-        CONFIG.format(started=started, extra=extra, board_extra=board_extra), encoding="utf-8"
+        CONFIG.format(
+            started=started,
+            extra=extra,
+            board_extra=board_extra,
+            sprint_board_line="" if sprint_board is None else f"    sprint_board: {sprint_board}\n",
+        ),
+        encoding="utf-8",
     )
     store = Store.open(INSTANCE)
     env = StartEnv(fakes, tmp_path, str(cfg), store, store.holder, state_dir_path())

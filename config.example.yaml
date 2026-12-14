@@ -18,7 +18,7 @@ boards:
   main:
     site: example                 # required: the ticketctl site (one board per site)
     queue_board: main             # optional: the ticket-queue board whose tickets this board takes
-    # sprint_board: "12"          # optional: the board passed to ticketctl sprint add --board; needed when the site has several boards
+    # sprint_board: "12"          # optional: the board passed to ticketctl sprint add --board; it wins; unset, ticketctl derives the board (set it when the site has several boards)
     trusted_authors: []           # account ids whose unedited comments reach the prompt and whose tickets may start unattended; ["*"] allows any reporter (never any comment) and cannot be combined with other elements
     repos:                        # required: ordered rules, the first match wins; an empty match is the board default
       - match:                    # keys: label, project, epic, issue_type (all optional, ANDed)
