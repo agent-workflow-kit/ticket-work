@@ -101,6 +101,10 @@ def _check_human_only(args: argparse.Namespace, context: Context) -> None:
         raise _human_only(command)
     if command == "prune" and args.item is not None and not context.human:
         raise _human_only("prune --item")
+    if command == "cron" and getattr(args, "actor", None) is not None and not context.human:
+        # An explicit automation actor never edits the crontab. Without --actor the default
+        # `auto:unknown` of a run without a terminal is allowed: a harness runs the installer so.
+        raise _human_only("cron " + args.action + " with an auto: actor")
     if command in ("confirm", "reject") and not (context.human and (args.yes or context.tty)):
         raise ContextError(
             f"{command} needs a human actor at a terminal, or --yes with a human actor",

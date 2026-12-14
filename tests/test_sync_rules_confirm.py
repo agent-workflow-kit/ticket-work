@@ -329,6 +329,16 @@ def test_an_automated_actor_never_sees_a_dialog(
     assert output.exit_code == 0
 
 
+def test_an_unattended_cron_sync_holds_no_lease_after_the_run(
+    monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
+) -> None:
+    # #39: the run that `cron install` schedules (auto:cron, no terminal) leaves no lease behind.
+    env = two_items(monkeypatch, fakes, tmp_path)
+    output = sync_api(env, None, actor="auto:cron")
+    assert output.exit_code == 0 and len(records(env)) == 2
+    assert env.store.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
 def test_the_ticket_leases_of_the_items_in_the_dialog_are_released_afterwards(
     monkeypatch: pytest.MonkeyPatch, fakes: FakeTools, tmp_path: Path
 ) -> None:

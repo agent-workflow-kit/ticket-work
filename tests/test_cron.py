@@ -1,0 +1,864 @@
+"""``cron install`` and ``cron uninstall`` (#39): the managed crontab block.
+
+Every test runs against ``tests/fakebin/fakecrontab.py``: the ``crontab`` fixture puts the fake
+alone on the PATH and fails the test when the program the PATH finds is not the fake, so the
+real crontab of the developer is never read or written.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import random
+import shutil
+import stat
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from tests.helpers import validate_against
+from ticket_work import cron
+from ticket_work.cli import main
+
+FAKECRONTAB = Path(__file__).resolve().parent / "fakebin"
+
+CONFIG = """\
+boards:
+  alpha:
+    site: s1
+    queue_board: qa
+    repos:
+      - {match: {}, repo: host/o/r, base: main}
+  beta:
+    site: s3
+    queue_board: qb
+    repos:
+      - {match: {}, repo: host/o/r, base: main}
+  plain:
+    site: s2
+    repos:
+      - {match: {}, repo: host/o/r, base: main}
+"""
+
+ONE_BOARD = """\
+boards:
+  plain:
+    site: s2
+    repos:
+      - {match: {}, repo: host/o/r, base: main}
+    status_map:
+      started: {to: Doing, from: [Todo]}
+"""
+
+FOREIGN = (
+    "# my own entries\n"
+    "MAILTO=me@example.invalid\n"
+    "SHELL=/bin/bash\n"
+    "0 5 * * * /home/me/bin/backup --all   # nightly\n"
+    "\n"
+    "@reboot /home/me/bin/start-something\n"
+)
+
+
+@dataclass
+class Crontab:
+    """The fake crontab: its directory, and helpers to set and read what it stores."""
+
+    root: Path
+    bin: Path
+    exe: Path
+
+    @property
+    def file(self) -> Path:
+        return self.root / "crontab"
+
+    def set(self, text: str | bytes) -> None:
+        self.file.write_bytes(text.encode() if isinstance(text, str) else text)
+
+    @property
+    def text(self) -> str | None:
+        return self.file.read_bytes().decode() if self.file.exists() else None
+
+    def calls(self) -> list[list[str]]:
+        log = self.root / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line)["argv"] for line in log.read_text().splitlines()]
+
+    def writes(self) -> int:
+        return sum(1 for argv in self.calls() if argv == ["-"])
+
+    def fail(self, form: str, code: int = 3) -> None:
+        (self.root / f"fail-{form}").write_text(str(code))
+
+
+@pytest.fixture
+def crontab(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Crontab]:
+    root = tmp_path / "fakecron"
+    binary = tmp_path / "cronbin"
+    exe_dir = tmp_path / "exebin"
+    for directory in (root, binary, exe_dir):
+        directory.mkdir()
+        directory.chmod(0o755)
+    wrapper = binary / "crontab"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(FAKECRONTAB)!r})\n"
+        "import fakecrontab\n"
+        f"fakecrontab.main({str(root)!r})\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    exe = exe_dir / "ticket-work"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary}{os.pathsep}{exe_dir}")
+    monkeypatch.setattr(sys, "argv", [str(exe)])
+    # The guard: the only crontab on the PATH is the fake, and it is ours.
+    found = shutil.which("crontab")
+    assert found is not None and found == str(wrapper)
+    assert "fakecrontab" in Path(found).read_text(encoding="utf-8")
+    yield Crontab(root, binary, exe)
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> str:
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG, encoding="utf-8")
+    return str(path)
+
+
+def run(
+    capsys: pytest.CaptureFixture[str], config: str, *argv: str, actor: str | None = "human:me"
+) -> tuple[int, dict]:
+    flags = ["--actor", actor] if actor is not None else []
+    code = main(["--json", "--config", config, *flags, *argv])
+    out = capsys.readouterr().out
+    return code, json.loads(out)
+
+
+def install(capsys: pytest.CaptureFixture[str], config: str, *argv: str) -> tuple[int, dict]:
+    return run(capsys, config, "cron", "install", *argv)
+
+
+def reason(envelope: dict) -> str | None:
+    validate_against("cli/error.json", envelope)
+    return envelope["error"]["reason"]
+
+
+def block_lines(crontab: Crontab) -> list[str]:
+    text = crontab.text
+    assert text is not None
+    lines = text.split("\n")
+    return lines[lines.index(cron.START_LINE) : lines.index(cron.END_LINE) + 1]
+
+
+def state_dir(tmp_path: Path) -> Path:
+    return tmp_path / "xdg-state" / "ticket-work"
+
+
+# --------------------------------------------------------------------------- the block
+
+
+def test_install_into_an_empty_crontab_writes_exactly_the_block(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    code, payload = install(capsys, config)
+    assert code == 0, payload
+    validate_against("cli/cron-install.json", payload)
+    exe = str(crontab.exe)
+    expected = [
+        "# ticket-work managed",
+        f"PATH={crontab.exe.parent}:/usr/local/bin:/usr/bin:/bin",
+        f"XDG_CONFIG_HOME={tmp_path / 'xdg-config'}",
+        f"XDG_STATE_HOME={tmp_path / 'xdg-state'}",
+        f"*/10 * * * * {exe} sync --quiet --actor auto:cron",
+        "# ticket-work managed end",
+    ]
+    assert crontab.text == "\n".join(expected) + "\n"
+    assert payload == {
+        "installed": True,
+        "changed": True,
+        "sync_interval": "10m",
+        "start_interval": None,
+        "block": expected,
+        "dry_run": False,
+    }
+    # Only the two documented forms of crontab(1) were used, with no shell and no file name.
+    assert crontab.calls() == [["-l"], ["-"]]
+
+
+def test_the_cron_environment_is_minimal_and_lists_no_values(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SECRET_TOKEN_FOR_TEST", "x")
+    install(capsys, config)
+    log = (crontab.root / "calls.jsonl").read_text().splitlines()
+    for line in log:
+        names = set(json.loads(line)["env"])
+        assert "SECRET_TOKEN_FOR_TEST" not in names
+        assert {"PATH", "HOME", "LC_ALL"} <= names
+
+
+@pytest.mark.parametrize(
+    ("interval", "fields"),
+    [
+        ("1m", "*/1 * * * *"),
+        ("2m", "*/2 * * * *"),
+        ("30m", "*/30 * * * *"),
+        ("1h", "0 */1 * * *"),
+        ("6h", "0 */6 * * *"),
+        ("12h", "0 */12 * * *"),
+        ("24h", "0 0 * * *"),
+    ],
+)
+def test_every_interval_has_its_schedule(
+    interval: str,
+    fields: str,
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, payload = install(capsys, config, "--sync-interval", interval)
+    assert code == 0 and payload["sync_interval"] == interval
+    assert any(line.startswith(f"{fields} ") for line in block_lines(crontab))
+
+
+def test_the_whole_closed_set_of_intervals_makes_a_valid_line() -> None:
+    from ticket_work.cli import INTERVALS
+
+    for interval in INTERVALS:
+        assert cron._OWN_LINE.fullmatch(
+            f"{cron.schedule(interval)} /bin/x sync --quiet --actor auto:cron"
+        )  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("value", ["7m", "0m", "10", "10s", "1d", "", "*/5", "10m;id", "$(id)"])
+def test_an_interval_outside_the_closed_set_exits_two_and_writes_nothing(
+    value: str,
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for flag in ("--sync-interval", "--start-interval"):
+        extra = ["--with-start"] if flag == "--start-interval" else []
+        code, payload = install(capsys, config, *extra, flag, value)
+        assert code == 2
+        assert payload["error"]["code"] == "invalid_argument"
+    assert crontab.calls() == []
+
+
+def test_with_start_writes_one_entry_per_board_with_a_queue_board(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = install(capsys, config, "--with-start", "--start-interval", "2h")
+    assert code == 0
+    validate_against("cli/cron-install.json", payload)
+    exe = str(crontab.exe)
+    assert payload["start_interval"] == "2h"
+    start_lines = [line for line in payload["block"] if " start " in line]
+    assert start_lines == [
+        f"0 */2 * * * {exe} start --auto --quiet --actor auto:cron --board alpha",
+        f"0 */2 * * * {exe} start --auto --quiet --actor auto:cron --board beta",
+    ]
+
+
+def test_with_start_defaults_to_thirty_minutes(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, payload = install(capsys, config, "--with-start")
+    assert payload["start_interval"] == "30m"
+    assert any(line.startswith("*/30 * * * * ") for line in payload["block"])
+
+
+def test_with_start_and_no_queue_board_writes_one_entry_without_board(
+    crontab: Crontab, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "one.yaml"
+    path.write_text(ONE_BOARD, encoding="utf-8")
+    _, payload = install(capsys, str(path), "--with-start")
+    starts = [line for line in payload["block"] if " start " in line]
+    assert len(starts) == 1 and "--board" not in starts[0]
+
+
+def test_starting_automatically_is_opt_in(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    assert " start --auto" not in " ".join(block_lines(crontab))
+
+
+def test_no_entry_ever_passes_yes_or_a_human_actor(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config, "--with-start")
+    entries = [line for line in block_lines(crontab) if line[0] in "*0"]
+    assert entries
+    for line in entries:
+        assert "--yes" not in line and "--actor auto:cron" in line and "human:" not in line
+
+
+def test_the_xdg_lines_are_written_only_when_set(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/dir")  # ignored by the tool itself
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    code, payload = install(capsys, config)
+    assert code == 0
+    assert not any(line.startswith("XDG_") for line in payload["block"])
+
+
+def test_the_path_line_holds_the_sibling_directories_found_and_local_bin(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fakes,  # noqa: ANN001
+) -> None:
+    local = tmp_path / "home" / ".local" / "bin"
+    local.mkdir(parents=True)
+    local.chmod(0o755)
+    fakes.bin.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(crontab.bin), str(crontab.exe.parent), str(fakes.bin)])
+    )
+    code, payload = install(capsys, config)
+    assert code == 0, payload
+    path_line = next(line for line in payload["block"] if line.startswith("PATH="))
+    assert path_line == (
+        f"PATH={crontab.exe.parent}:{fakes.bin}:{local}:/usr/local/bin:/usr/bin:/bin"
+    )
+
+
+# --------------------------------------------------------------------------- idempotence
+
+
+def test_a_second_install_changes_nothing_and_writes_nothing(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config, "--with-start")
+    first = crontab.text
+    writes = crontab.writes()
+    code, payload = install(capsys, config, "--with-start")
+    assert code == 0 and payload["changed"] is False
+    assert crontab.text == first and crontab.writes() == writes
+
+
+def test_install_preserves_the_rest_of_the_crontab_byte_for_byte(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    install(capsys, config)
+    text = crontab.text
+    assert text is not None and text.startswith(FOREIGN)
+    assert text[len(FOREIGN) :] == "\n".join(block_lines(crontab)) + "\n"
+
+
+def test_uninstall_restores_the_crontab_exactly(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    install(capsys, config, "--with-start")
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 0
+    validate_against("cli/cron-uninstall.json", payload)
+    assert payload == {"installed": False, "changed": True, "dry_run": False}
+    assert crontab.text == FOREIGN
+
+
+def test_a_crontab_without_a_final_newline_gets_one_before_the_block(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set("0 1 * * * /bin/job")
+    install(capsys, config)
+    text = crontab.text
+    assert text is not None and text.startswith("0 1 * * * /bin/job\n# ticket-work managed\n")
+
+
+def test_reinstall_replaces_the_block_in_place(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    block = crontab.text or ""
+    crontab.set("# top\n" + block + "# bottom\nMAILTO=x\n")
+    code, payload = install(capsys, config, "--sync-interval", "1h", "--with-start")
+    assert code == 0 and payload["changed"] is True
+    text = crontab.text or ""
+    assert text.startswith("# top\n# ticket-work managed\n")
+    assert text.endswith("# ticket-work managed end\n# bottom\nMAILTO=x\n")
+    assert text.count(cron.START_LINE + "\n") == 1
+
+
+def test_markers_with_trailing_blanks_and_carriage_returns_are_recognized(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    own = (crontab.text or "").replace("# ticket-work managed\n", "# ticket-work managed \t\r\n")
+    crontab.set("a\r\n" + own)
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 0 and payload["changed"] is True
+    assert crontab.text == "a\r\n"
+
+
+def test_uninstall_of_a_crontab_without_the_block_writes_nothing(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 0 and payload["changed"] is False
+    assert crontab.writes() == 0 and crontab.text == FOREIGN
+
+
+def test_uninstall_without_any_crontab_writes_nothing(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 0 and payload["changed"] is False
+    assert crontab.writes() == 0 and crontab.text is None
+
+
+_PIECES = [
+    "# comment\n",
+    "\n",
+    "MAILTO=a@b.invalid\n",
+    "*/5 * * * * /bin/x % y\n",
+    "  indented  \n",
+    "PATH=/a:/b\n",
+    "# ticket-work managed but with more words\n",
+    "unicode \u00e9\u4e2d\n",
+    "\r\n",
+    "\t\n",
+    "no newline at the end",
+]
+_BLOCK = ["# ticket-work managed", "PATH=/bin", "# ticket-work managed end"]
+
+
+def test_merge_then_removal_restores_random_crontabs_exactly() -> None:
+    rng = random.Random(39)
+    for _ in range(500):
+        parts = [rng.choice(_PIECES) for _ in range(rng.randint(0, 8))]
+        text = "".join(parts)
+        if text and not text.endswith("\n"):
+            text += "\n"  # the one documented change: a final newline before an appended block
+        installed = cron.merge(text, _BLOCK)
+        assert installed.startswith(text) and installed == text + "\n".join(_BLOCK) + "\n"
+        assert cron.merge(installed, _BLOCK) == installed  # idempotent
+        assert cron.merge(installed, None) == text
+
+
+def test_install_then_uninstall_round_trips_through_the_cli(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for text in ("", "# c\n\n  x  \r\n", "no newline\n", "\n\n"):
+        crontab.file.unlink(missing_ok=True)
+        if text:
+            crontab.set(text)
+        assert install(capsys, config)[0] == 0
+        assert run(capsys, config, "cron", "uninstall")[0] == 0
+        assert (crontab.text or "") == text
+
+
+# --------------------------------------------------------------------------- dry run
+
+
+def test_dry_run_writes_nothing_and_creates_no_file(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    crontab.set(FOREIGN)
+    code, payload = install(capsys, config, "--dry-run", "--with-start")
+    assert code == 0 and payload["dry_run"] is True and payload["changed"] is True
+    validate_against("cli/cron-install.json", payload)
+    assert crontab.text == FOREIGN and crontab.writes() == 0
+    assert not state_dir(tmp_path).exists()
+
+
+def test_dry_run_of_a_current_block_reports_no_change(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install(capsys, config)
+    code, payload = install(capsys, config, "--dry-run")
+    assert code == 0 and payload["changed"] is False
+
+
+def test_dry_run_prints_the_resulting_crontab_in_text_mode(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    assert main(["--config", config, "--actor", "human:me", "--dry-run", "cron", "install"]) == 0
+    out = capsys.readouterr().out
+    assert "(dry run, nothing written)" in out
+    assert "MAILTO=me@example.invalid" in out and "# ticket-work managed end" in out
+    assert crontab.text == FOREIGN
+
+
+def test_dry_run_of_uninstall_shows_the_crontab_without_the_block(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    install(capsys, config)
+    before = crontab.text
+    code, payload = run(capsys, config, "cron", "uninstall", "--dry-run")
+    assert code == 0 and payload == {"installed": False, "changed": True, "dry_run": True}
+    assert crontab.text == before
+
+
+def test_dry_run_still_refuses_what_a_real_run_refuses(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set("# ticket-work managed\n")
+    code, payload = install(capsys, config, "--dry-run")
+    assert code == 12 and reason(payload) == "crontab_unusable"
+
+
+# --------------------------------------------------------------------------- refusals
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# ticket-work managed\nPATH=/bin\n",  # no end line
+        "PATH=/bin\n# ticket-work managed end\n",  # no start line
+        "# ticket-work managed end\n# ticket-work managed\n",  # end before start
+        ("# ticket-work managed\n# ticket-work managed end\n") * 2,
+        "# ticket-work managed\n# ticket-work managed\n# ticket-work managed end\n",
+    ],
+    ids=["end-less", "start-less", "reversed", "two-blocks", "two-starts"],
+)
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+def test_a_malformed_block_is_never_replaced_or_removed(
+    text: str,
+    action: str,
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    crontab.set(text)
+    code, payload = run(capsys, config, "cron", action)
+    assert code == 12 and reason(payload) == "crontab_unusable"
+    assert crontab.text == text and crontab.writes() == 0
+
+
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+def test_a_foreign_line_inside_the_block_is_never_overwritten(
+    action: str, crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = (
+        "# ticket-work managed\nPATH=/bin\n"
+        "0 0 * * * /home/me/important --keep\n"
+        "# ticket-work managed end\n"
+    )
+    crontab.set(text)
+    code, payload = run(capsys, config, "cron", action)
+    assert code == 12 and reason(payload) == "unsafe_block"
+    assert crontab.text == text and crontab.writes() == 0
+
+
+def test_a_line_that_only_looks_like_ours_is_foreign(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = (
+        "# ticket-work managed\n"
+        "*/10 * * * * /bin/x sync --quiet --actor auto:cron; rm -rf /tmp/nope\n"
+        "# ticket-work managed end\n"
+    )
+    crontab.set(text)
+    code, payload = run(capsys, config, "cron", "uninstall")
+    assert code == 12 and reason(payload) == "unsafe_block"
+    assert crontab.text == text
+
+
+@pytest.mark.parametrize(
+    "data", [b"0 0 * * * /bin/\xff\xfe\n", b"a\x00b\n", "caf\u00e9 \ufffd\n".encode()]
+)
+def test_a_crontab_that_is_not_clean_utf8_text_is_refused(
+    data: bytes, crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(data)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_unusable"
+    assert crontab.file.read_bytes() == data and crontab.writes() == 0
+
+
+def test_a_failing_crontab_l_is_refused_as_unreadable(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    crontab.fail("read", 3)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed"
+    assert crontab.text == FOREIGN and crontab.writes() == 0
+
+
+def test_exit_one_without_the_no_crontab_message_is_a_failure_not_an_empty_crontab(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    crontab.fail("read", 1)  # exit 1, other message
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed" and crontab.writes() == 0
+
+
+def test_a_failing_write_leaves_the_crontab_as_it_was(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.set(FOREIGN)
+    crontab.fail("write", 1)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed"
+    assert crontab.text == FOREIGN
+
+
+def test_without_a_crontab_program_nothing_is_reached(
+    config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The autouse PATH of the suite names one nonexistent directory: no crontab can be found.
+    assert shutil.which("crontab") is None
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "crontab_failed"
+
+
+def test_an_unsafe_value_is_refused_before_anything_is_read_or_written(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for bad in ("100%", "has space", "quote'd", "semi;colon", "new\nline", "$(id)", "back`tick"):
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / bad))
+        code, payload = install(capsys, config)
+        assert code == 2 and reason(payload) == "unsafe_value", bad
+    assert crontab.writes() == 0 and crontab.text is None
+
+
+def test_an_executable_path_with_a_percent_or_space_is_refused(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    directory = tmp_path / "odd dir%"
+    directory.mkdir()
+    directory.chmod(0o755)
+    exe = directory / "ticket-work"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    sys.argv[0] = str(exe)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_value" and crontab.writes() == 0
+
+
+def test_a_group_writable_directory_on_the_path_line_is_refused(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crontab.exe.parent.chmod(0o775)
+    code, payload = install(capsys, config)
+    assert code == 2 and reason(payload) == "unsafe_path" and crontab.writes() == 0
+
+
+def test_a_group_writable_local_bin_is_left_out_not_fatal(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    local = tmp_path / "home" / ".local" / "bin"
+    local.mkdir(parents=True)
+    local.chmod(0o775)
+    _, payload = install(capsys, config)
+    assert str(local) not in " ".join(payload["block"])
+
+
+def test_an_unsafe_board_name_cannot_reach_a_line() -> None:
+    with pytest.raises(Exception, match="board name"):
+        cron.build_block(
+            words=["/bin/ticket-work"],
+            directories=["/bin"],
+            environment={},
+            sync_interval="10m",
+            start_interval="30m",
+            boards=["a b; rm -rf /"],
+        )
+
+
+# --------------------------------------------------------------------------- actor, lock, state
+
+
+def test_an_explicit_auto_actor_never_edits_the_crontab(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for action in ("install", "uninstall"):
+        code, payload = run(capsys, config, "cron", action, actor="auto:cron")
+        assert code == 2 and reason(payload) == "human_only"
+    assert crontab.calls() == []
+
+
+def test_without_an_actor_and_without_a_terminal_a_harness_may_install(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = run(capsys, config, "cron", "install", actor=None)
+    assert code == 0 and payload["changed"] is True
+
+
+def test_a_concurrent_install_is_refused_by_the_lock(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    install(capsys, config, "--dry-run")  # a dry run creates nothing
+    directory = state_dir(tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    fd = os.open(directory / cron.LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for action in ("install", "uninstall"):
+            code, payload = run(capsys, config, "cron", action)
+            assert code == 20 and reason(payload) == "busy"
+        assert crontab.writes() == 0
+        code, _ = install(capsys, config, "--dry-run")  # takes no lock
+        assert code == 0
+    finally:
+        os.close(fd)
+    assert install(capsys, config)[0] == 0  # the lock was released with the descriptor
+
+
+def test_the_previous_crontab_is_kept_privately(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    crontab.set(FOREIGN)
+    install(capsys, config)
+    directory = state_dir(tmp_path)
+    previous = directory / cron.PREVIOUS_FILE
+    assert previous.read_text(encoding="utf-8") == FOREIGN
+    assert stat.S_IMODE(previous.stat().st_mode) == 0o600
+    assert stat.S_IMODE((directory / cron.LOCK_FILE).stat().st_mode) == 0o600
+    assert not [p for p in directory.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_an_unsafe_state_directory_stops_the_install(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    directory = state_dir(tmp_path)
+    directory.mkdir(parents=True)
+    directory.chmod(0o777)
+    code, payload = install(capsys, config)
+    assert code == 12 and reason(payload) == "unsafe_state_dir" and crontab.writes() == 0
+
+
+# --------------------------------------------------------------------------- arguments
+
+
+def test_start_interval_needs_with_start(
+    crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = install(capsys, config, "--start-interval", "1h")
+    assert code == 2 and reason(payload) == "invalid_combination"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--sync-interval", "1h"], ["--with-start"], ["--with-start", "--start-interval", "1h"]],
+)
+def test_uninstall_takes_no_interval_or_start_flag(
+    flags: list[str], crontab: Crontab, config: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = run(capsys, config, "cron", "uninstall", *flags)
+    assert code == 2 and reason(payload) == "invalid_combination"
+
+
+# --------------------------------------------------------------------------- the executable
+
+
+def test_executable_words_for_each_way_of_running(tmp_path: Path) -> None:
+    exe = tmp_path / "bin" / "ticket-work"
+    exe.parent.mkdir()
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    other = tmp_path / "other"
+    other.mkdir()
+    link = other / "ticket-work"
+    link.symlink_to(exe)
+    on_path = str(exe.parent)
+    assert cron.executable_words(str(exe), "") == [str(exe)]
+    assert cron.executable_words("ticket-work", on_path) == [str(exe)]
+    # a link is not resolved
+    assert cron.executable_words(str(link), "") == [str(link)]
+    # `python -m ticket_work`: the executable on the PATH, else the interpreter and the module
+    assert cron.executable_words("/x/__main__.py", on_path) == [str(exe)]
+    assert cron.executable_words("/x/__main__.py", "") == [sys.executable, "-m", "ticket_work"]
+
+
+def test_the_module_form_is_a_valid_own_line(
+    crontab: Crontab,
+    config: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shutil_which = shutil.which
+    monkeypatch.setattr(
+        cron.shutil,
+        "which",
+        lambda name, path=None: None if name == "ticket-work" else shutil_which(name, path=path),
+    )
+    sys.argv[0] = "/x/__main__.py"
+    code, payload = install(capsys, config)
+    assert code == 0
+    assert any(f"{sys.executable} -m ticket_work sync" in line for line in payload["block"])
+    assert run(capsys, config, "cron", "uninstall")[0] == 0 and crontab.text == ""
+
+
+# --------------------------------------------------------------------------- unattended notice
+
+
+SOURCES = "agent: {mode: interactive, setting_sources: [user]}\n"
+
+
+def _validate(capsys: pytest.CaptureFixture[str], path: Path) -> list[str]:
+    code, payload = run(capsys, str(path), "validate")
+    assert code == 0
+    return [w["code"] for w in payload["warnings"]]
+
+
+def test_the_unattended_notice_follows_the_installed_start_entry(
+    crontab: Crontab, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "n.yaml"
+    path.write_text(ONE_BOARD + SOURCES + "jobs: {pass_env: [TMUX]}\n", encoding="utf-8")
+    code = "global_setting_sources_unattended"
+    assert code not in _validate(capsys, path)
+    run(capsys, str(path), "cron", "install")  # sync only: starts nothing unattended
+    assert code not in _validate(capsys, path)
+    run(capsys, str(path), "cron", "install", "--with-start")
+    assert code in _validate(capsys, path)
+    run(capsys, str(path), "cron", "install")
+    assert code not in _validate(capsys, path)
+    run(capsys, str(path), "cron", "install", "--with-start")
+    run(capsys, str(path), "cron", "uninstall")
+    assert code not in _validate(capsys, path)
+
+
+def test_validate_never_starts_a_process_for_the_notice(
+    crontab: Crontab, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "n.yaml"
+    path.write_text(ONE_BOARD + SOURCES, encoding="utf-8")
+    _validate(capsys, path)
+    assert crontab.calls() == []
+
+
+def test_a_corrupt_marker_means_no_notice(tmp_path: Path) -> None:
+    for content in (b"", b"[", b'{"with_start": "yes"}', b"x" * 10_000, b"[true]"):
+        (tmp_path / cron.MARKER_FILE).write_bytes(content)
+        assert cron.start_installed(tmp_path) is False
+    (tmp_path / cron.MARKER_FILE).unlink()
+    (tmp_path / cron.MARKER_FILE).symlink_to(tmp_path / "elsewhere")
+    assert cron.start_installed(tmp_path) is False

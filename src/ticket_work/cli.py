@@ -20,6 +20,7 @@ from typing import Any, NoReturn, TextIO
 from . import (
     __version__,
     autoscan,
+    cron,
     job,
     jobspec,
     linkcmd,
@@ -280,6 +281,15 @@ def _check_combinations(args: argparse.Namespace) -> None:
             raise UsageError("start --auto takes no KEY", "invalid_combination")
         if args.yes:
             raise UsageError("start --auto takes no --yes", "invalid_combination")
+    if args.command == "cron":
+        if args.action == "uninstall" and (
+            args.sync_interval or args.with_start or args.start_interval
+        ):
+            raise UsageError(
+                "cron uninstall takes no interval or --with-start", "invalid_combination"
+            )
+        if args.start_interval and not args.with_start:
+            raise UsageError("--start-interval needs --with-start", "invalid_combination")
     if args.command == "prune" and args.item is not None and args.older_than is not None:
         raise UsageError("--item and --older-than cannot be combined", "invalid_combination")
     # The checks that need the config or the actor (--board, human_only) run in `context`.
@@ -748,6 +758,7 @@ HANDLERS["list"] = _command(readside.list_items)
 HANDLERS["show"] = _command(readside.show_item)
 HANDLERS["export"] = _command(readside.export_audit)
 HANDLERS["prune"] = _command(prune.prune_items)
+HANDLERS["cron"] = _command(cron.cron_command)
 
 
 # StateError reason -> (exit code, error code, error reason or None); docs/interface.md, Exit codes.
