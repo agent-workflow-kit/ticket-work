@@ -120,8 +120,11 @@ def test_validate_is_not_blocked_by_an_invalid_config(
 
 
 def test_valid_config_reaches_the_handler(good: str, capsys: pytest.CaptureFixture[str]) -> None:
-    code, envelope = run(capsys, "--config", good, "--actor", "human:sam", "cron", "install")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    # `cron install` is the handler: the PATH of the suite has no crontab, so it fails there.
+    code, envelope = run(
+        capsys, "--config", good, "--actor", "human:sam", "cron", "install", "--dry-run"
+    )
+    assert code == 12 and reason(envelope) == "crontab_failed"
 
 
 def test_version_and_help_need_no_config(capsys: pytest.CaptureFixture[str]) -> None:
@@ -185,9 +188,9 @@ def test_yes_with_a_human_actor_passes_without_a_terminal(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, envelope = run(
-        capsys, "--config", good, "--actor", "human:sam", "--yes", "cron", "install"
+        capsys, "--config", good, "--actor", "human:sam", "--yes", "cron", "install", "--dry-run"
     )
-    assert code == 1 and reason(envelope) == "not_implemented"
+    assert code == 12 and reason(envelope) == "crontab_failed"
 
 
 @pytest.mark.parametrize(
@@ -244,8 +247,8 @@ def test_confirm_and_reject_pass_for_a_human_at_a_terminal(
 def test_other_commands_run_without_a_terminal_and_without_yes(
     good: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, envelope = run(capsys, "--config", good, "cron", "install")
-    assert code == 1 and reason(envelope) == "not_implemented"
+    code, envelope = run(capsys, "--config", good, "cron", "install", "--dry-run")
+    assert code == 12 and reason(envelope) == "crontab_failed"
     code, envelope = run(capsys, "--config", good, "start", "--auto")  # runs (#28): no jobsctl
     assert code == 12 and envelope is not None and envelope["error"]["code"] == "tool_missing"
     code, envelope = run(capsys, "--config", good, "pending")  # implemented (#26)
@@ -333,7 +336,16 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
     # subprocess.run kills exactly the child it started (by its own handle) when the timeout hits.
     try:
         child = subprocess.run(
-            [sys.executable, "-m", "ticket_work", "--json", "cron", "install", "--yes"],
+            [
+                sys.executable,
+                "-m",
+                "ticket_work",
+                "--json",
+                "cron",
+                "install",
+                "--yes",
+                "--dry-run",
+            ],
             stdin=slave,
             stderr=slave,
             stdout=subprocess.PIPE,
@@ -352,5 +364,5 @@ def test_a_real_terminal_gives_a_human_actor(tmp_path: Path) -> None:
     finally:
         os.close(master)
         os.close(slave)
-    assert child.returncode == 1, child.stdout
-    assert json.loads(child.stdout)["error"]["reason"] == "not_implemented"
+    assert child.returncode == 12, child.stdout
+    assert json.loads(child.stdout)["error"]["reason"] == "crontab_failed"

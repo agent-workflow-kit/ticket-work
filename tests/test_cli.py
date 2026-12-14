@@ -162,6 +162,9 @@ def test_every_documented_form_parses(
     if argv[0] == "sync":  # implemented (#33): see test_sync*
         assert parse_arguments(argv).command == "sync"
         return
+    if argv[0] == "cron":  # implemented (#39): see test_cron
+        assert parse_arguments(argv).command == "cron"
+        return
     if argv[0] == "_job":  # implemented (#30): see test_job*
         assert parse_arguments(argv).command == "_job"
         return
@@ -302,8 +305,9 @@ def test_process_exit_codes_with_empty_path() -> None:
     bad = run_cli("--json", "bogus")
     assert bad.returncode == 2
     assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
-    todo = run_cli("--json", "cron", "install")
-    assert todo.returncode == 1
+    # No crontab on the empty PATH (nothing real is reachable): a lower failure, exit 12.
+    no_crontab = run_cli("--json", "cron", "install", "--dry-run")
+    assert no_crontab.returncode == 12
 
 
 def test_live_marker_is_registered_and_deselected_by_default() -> None:
@@ -448,7 +452,11 @@ def test_internal_command_still_parses() -> None:
 def test_unwritable_stdout_keeps_the_intended_exit_code(tmp_path: Path) -> None:
     if not os.path.exists("/dev/full"):
         pytest.skip("needs /dev/full")
-    cases = [(["--json", "cron", "install"], 1), (["--json", "bogus"], 2), (["--version"], None)]
+    cases = [
+        (["--json", "cron", "install", "--dry-run"], 12),
+        (["--json", "bogus"], 2),
+        (["--version"], None),
+    ]
     for argv, expected in cases:
         with open("/dev/full", "w", encoding="utf-8") as full:
             done = subprocess.run(
@@ -463,7 +471,7 @@ def test_unwritable_stdout_keeps_the_intended_exit_code(tmp_path: Path) -> None:
             )
         if expected is not None:
             assert done.returncode == expected, done.stderr
-            assert json.loads(done.stderr)["error"]["code"] in ("internal", "invalid_argument")
+            assert json.loads(done.stderr)["error"]["code"] in ("lower_failed", "invalid_argument")
 
 
 def test_unbuffered_unwritable_stdout_keeps_the_computed_usage_exit_code(tmp_path: Path) -> None:
@@ -489,7 +497,7 @@ def test_unwritable_stderr_keeps_the_intended_exit_code(tmp_path: Path) -> None:
         pytest.skip("needs /dev/full")
     with open("/dev/full", "w", encoding="utf-8") as full:
         done = subprocess.run(
-            [sys.executable, "-m", "ticket_work", "cron", "install"],
+            [sys.executable, "-m", "ticket_work", "cron", "install", "--dry-run"],
             stdout=subprocess.PIPE,
             stderr=full,
             text=True,
@@ -498,7 +506,7 @@ def test_unwritable_stderr_keeps_the_intended_exit_code(tmp_path: Path) -> None:
             timeout=60,
             check=False,
         )
-    assert done.returncode == 1
+    assert done.returncode == 12
 
 
 def test_usage_error_does_not_edit_echoed_user_input() -> None:

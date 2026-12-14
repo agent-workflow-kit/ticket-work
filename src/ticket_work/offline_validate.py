@@ -17,6 +17,7 @@ from typing import Any
 
 from . import bundle
 from .config import Config, ConfigError
+from .cron import start_installed
 from .gateway import Gateway
 from .preconditions import preconditions_from_config, validate_trusted_authors
 from .probe_checks import run_probe
@@ -198,7 +199,7 @@ def _bundle_problems(config: Config) -> tuple[list[dict[str, Any]], list[dict[st
     return problems, warnings
 
 
-def _warnings(config: Config) -> list[dict[str, Any]]:
+def _warnings(config: Config, state_dir: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     pass_env: list[str] = config.get("jobs.pass_env", [])
     allowlist: list[str] = config.get("agent.env_allowlist", [])
@@ -212,8 +213,9 @@ def _warnings(config: Config) -> list[dict[str, Any]]:
                 )
             )
     mode = config.get("agent.mode")
-    if mode == "headless" and config.get("agent.setting_sources"):
-        # TODO(#39): a board is also used unattended when `start --auto` is installed by cron.
+    # A board is used unattended in headless mode and when `cron install --with-start` is on.
+    unattended = mode == "headless" or start_installed(state_dir)
+    if unattended and config.get("agent.setting_sources"):
         out.append(
             _note(
                 "global_setting_sources_unattended",
@@ -263,7 +265,7 @@ def validate_offline(
         bundle_problems, bundle_warnings = _bundle_problems(config)
         problems.extend(bundle_problems)
         warnings.extend(bundle_warnings)
-        warnings.extend(_warnings(config))
+        warnings.extend(_warnings(config, state_dir if state_dir is not None else state_dir_path()))
         if probe:
             outcome = run_probe(config, gateway or Gateway.from_config(config.data))
             tools = outcome.tools
