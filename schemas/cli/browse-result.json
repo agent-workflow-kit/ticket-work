@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ticket-work/cli/browse-result.json",
+  "title": "browse --result-file",
+  "description": "The file `browse --result-file PATH` writes on exit 0 (never on another exit, never without the flag). `back`: the user quit with `q`, nothing selected. `open`: the caller should open the selected items in its own view (a later stage of browse).",
+  "type": "object",
+  "properties": {
+    "intent": {
+      "enum": [
+        "back",
+        "open"
+      ]
+    },
+    "selected": {
+      "type": "array",
+      "items": {
+        "$ref": "../defs.json#/$defs/work_id"
+      },
+      "uniqueItems": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "intent",
+    "selected"
+  ]
+}

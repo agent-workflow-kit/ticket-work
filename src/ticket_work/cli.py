@@ -34,6 +34,8 @@ from . import (
     stop,
     sync,
 )
+from .browse import preflight as browse_preflight
+from .browse import screen as browse_screen
 from .config import ConfigError
 from .context import Context, ContextError, build_context
 from .hooks import Hooks
@@ -51,6 +53,7 @@ DESCRIPTION = (
 EXIT_OK = 0
 EXIT_INTERNAL = 1
 EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
 
 ACTOR_RE = re.compile(r"^(human|auto):[A-Za-z0-9._@-]{1,64}$")
 DECISION_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
@@ -77,6 +80,7 @@ PUBLIC_COMMANDS = (
     "sync",
     "list",
     "show",
+    "browse",
     "stop",
     "link",
     "unlink",
@@ -233,6 +237,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = command("show", "show one work item")
     p.add_argument("key", metavar="KEY")
+
+    p = command("browse", "browse work items in a terminal interface (needs the tui extra)")
+    p.add_argument("--focus", action="append", metavar="KEY", help="select this work item")
+    p.add_argument("--query", action="append", metavar="Q", help="the initial query")
+    p.add_argument("--result-file", action="append", metavar="PATH", help="write the result here")
 
     p = command("stop", "end ticket-work's activity on a ticket")
     p.add_argument("key", metavar="KEY")
@@ -776,6 +785,31 @@ HANDLERS["reject"] = _pending_command(pendingcmd.Reject)
 HANDLERS["list"] = _command(readside.list_items)
 HANDLERS["show"] = _command(readside.show_item)
 HANDLERS["export"] = _command(readside.export_audit)
+
+
+def _browse_command(args: argparse.Namespace) -> int:
+    """``browse``: the preflight (which builds its own context, in its own order), then the
+    screen. A refusal is exit 2; the store's own failures reach `_run` as ``StateError``."""
+    try:
+        plan = browse_preflight.prepare(args)
+    except browse_preflight.PreflightError as exc:
+        return _fail(
+            EXIT_USAGE,
+            "invalid_argument",
+            str(exc),
+            reason=exc.reason,
+            details=exc.details,
+            as_json=args.json,
+        )
+    except KeyboardInterrupt:  # before the screen: the terminal is still in normal mode
+        return EXIT_INTERRUPTED
+    try:
+        return browse_screen.run(plan)
+    except KeyboardInterrupt:  # before the screen's own handlers are installed
+        return EXIT_INTERRUPTED
+
+
+HANDLERS["browse"] = _browse_command
 HANDLERS["prune"] = _command(prune.prune_items)
 HANDLERS["cron"] = _command(cron.cron_command)
 
@@ -873,7 +907,8 @@ def _run(arguments: list[str]) -> int:
             as_json=wants_json(arguments),
         )
     try:
-        args.context = build_context(args)
+        # browse resolves its configuration and actor itself, inside its own preflight order
+        args.context = None if args.command == "browse" else build_context(args)
     except ContextError as exc:
         return _fail(
             EXIT_USAGE,

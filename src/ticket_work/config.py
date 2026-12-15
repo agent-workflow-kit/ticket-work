@@ -168,6 +168,7 @@ def static_defaults() -> dict[str, Any]:
         },
         "jobs": {"enabled": True, "queue": "tickets", "pass_env": [], "kill_grace": "120s"},
         "cleanup": {"teardown": True},
+        "browse": {"query": None, "refresh_interval": "5s"},
         "restore_on_failure": True,
         "retention": {"work": "90d", "pending": "30d"},
         "hooks": {},

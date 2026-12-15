@@ -93,3 +93,14 @@ def run_cli(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
             timeout=60,
             check=False,
         )
+
+
+def require_textual() -> None:
+    """Skip when the ``tui`` extra is missing, except in CI (the ``CI`` variable is set), where a
+    missing Textual fails the import: dropping it from the dev group must not skip silently."""
+    import pytest
+
+    if os.environ.get("CI"):
+        import textual  # noqa: F401
+    else:
+        pytest.importorskip("textual")

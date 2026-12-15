@@ -345,7 +345,7 @@
     "error_reason": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$",
-      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, adoption_unknown, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option, bad_query, unknown_field, order_by_not_allowed, too_expensive, query_file; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
+      "description": "snake_case. ticket-work reasons: live, precondition_failed, unmapped, already_started, not_active, not_current_job, claimed, claim_lost, declined, expired, not_pending, stale_plan, not_linkable, untrusted_reporter, job_key_taken, adoption_unknown, busy, lease_lost, lease_timeout, state_io, state_corrupt, state_invalid, migration_invalid, foreground_exit, foreground_failed, unsafe_state_dir, human_only, invalid_combination, stdin_conflict, invalid_config, missing_option, bad_query, unknown_field, order_by_not_allowed, too_expensive, query_file, tui_missing, no_terminal, result_file, bad_focus; a lower tool reason passes through unchanged (the lower error is in details.lower_error)."
     },
     "nothing_reason": {
       "enum": [

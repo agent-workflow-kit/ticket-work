@@ -10,6 +10,10 @@ dependencies = [
     "jsonschema>=4.18",
 ]
 
+[project.optional-dependencies]
+# The `browse` terminal interface (docs/design/browse-tui.md, Dependency); imported only inside it.
+tui = ["textual>=8.2,<9"]
+
 [project.scripts]
 ticket-work = "ticket_work.cli:main"
 
@@ -31,6 +35,7 @@ dev = [
     "pyright>=1.1.380",
     "pymarkdownlnt>=0.9.41",
     "types-pyyaml",
+    "textual>=8.2,<9",
 ]
 
 [tool.ruff]
