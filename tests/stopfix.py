@@ -42,6 +42,9 @@ STOPPED_ASK = "      stopped: {to: To Do, confirm: ask}\n"
 STOPPED_COMMENT = "      stopped: {to: To Do, confirm: auto, comment: true}\n"
 STOPPED_FROM = "      stopped: {to: To Do, from: [Blocked], confirm: auto}\n"
 SHA_C = "e" * 64
+# The test clock is frozen in the past while a child process uses the real clock: a record must
+# not expire for the real clock (tests/test_frozen_clock_guard.py).
+FAR_EXPIRY = timedelta(days=3650)
 
 
 def stop_env(
@@ -141,7 +144,7 @@ def open_record(env: StartEnv, action: str, *, event: str | None = None, **detai
             action=action,
             actor="human:t",
             summary="a record",
-            expires_in=timedelta(days=7),
+            expires_in=FAR_EXPIRY,  # a child process reads it with the real clock
             plan_sha256={},
             launch_sha256=None,
             details=details,
