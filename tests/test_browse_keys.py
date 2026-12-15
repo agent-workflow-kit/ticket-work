@@ -45,8 +45,10 @@ def test_the_keys_of_this_stage_are_the_ones_that_act() -> None:
     assert all(b.stage <= keys.LAST_STAGE_IMPLEMENTED for b in keys.BINDINGS if b.available)
     assert all(b.stage > keys.LAST_STAGE_IMPLEMENTED for b in keys.BINDINGS if not b.available)
     assert available and later and not available & later
-    # the keys this stage promises (docs/interface.md, clarification 16) are the available ones
+    # the keys the stages up to this one promise (docs/interface.md, clarification 16 of stage 3
+    # and the stage 4 clarifications) are the available ones
     assert available == {
         *("up", "down", "k", "j", "pgup", "pgdn", "home", "end", "g", "G"),
         *("space", "o", "?", "escape", "q", "ctrl+q", "ctrl+c"),
+        *("enter", "r"),
     }

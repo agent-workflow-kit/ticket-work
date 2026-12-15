@@ -10,7 +10,8 @@ anywhere.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,7 +23,10 @@ from textual.css.query import NoMatches
 from textual.widgets import Static
 
 from .interrupt import Interrupt
-from .model import Quit, State
+from .model import Effect, Quit, ReadDetail, ReadRows, State
+from .reads import Reads, Result
+from .refresh import Refresher, Signature
+from .source import Snapshot
 
 POLL_SECONDS = 0.1
 KEY_NAMES = {"pageup": "pgup", "pagedown": "pgdn"}
@@ -55,31 +59,65 @@ class BrowseApp(App[None]):
         now: datetime | None = None,
         query_text: str | None = None,
         has_result_file: bool = False,
+        snapshot: Snapshot | None = None,
+        focus: str | None = None,
+        reader: Callable[[], Snapshot] | None = None,
+        detail_reader: Callable[[str], dict[str, Any] | None] | None = None,
+        refresh_seconds: float | None = None,
+        stat: Callable[[], Signature] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         super().__init__()
         self.theme = "ansi-dark"  # no fixed background: the terminal's own colors show
         self._interrupt = interrupt
+        self._clock = clock
+        self._wall = wall
+        started = now or wall()
         self.model = State(
-            list(rows),
-            now=now or datetime.now(UTC),
+            list(snapshot.rows if snapshot is not None else rows),
+            now=started,
             query_text=query_text,
             warning=warning,
             has_result_file=has_result_file,
+            focus=focus,
         )
+        self._start_effects: list[Effect] = []
+        if snapshot is not None:
+            self._start_effects = self.model.apply_snapshot(snapshot, started)
+        self._reader = reader
+        self._detail_reader = detail_reader
+        self.reads = Reads()
+        self.refresher = Refresher(refresh_seconds, stat or (lambda: (None, None)))
         self.outcome: Quit | None = None  # how the user ended the screen, for the result file
         self._poll: Any = None
         self._seen_size: tuple[int, int] | None = None
+        self._drawn: tuple[Any, ...] | None = None
+        self._ending = False
+        self._joined: bool | None = None  # whether the read threads had all ended at the stop
 
     def compose(self) -> ComposeResult:
         yield Static("", id="body", markup=False)
 
     def on_mount(self) -> None:
-        self._poll = self.set_interval(POLL_SECONDS, self.check_interrupt)
+        self.refresher.begin_read(self._clock())  # the rows came from a read just before
+        self._poll = self.set_interval(POLL_SECONDS, self.tick)
         self.check_interrupt()  # a signal that came before the first draw
+        self.dispatch(self._start_effects)
+        self._start_effects = []
         self.draw()
 
     def on_unmount(self) -> None:
         self.stop_timer()
+        self.shutdown_reads()
+
+    def shutdown_reads(self) -> bool:
+        """Stop the read worker and join its threads (every exit path ends here; safe to repeat:
+        the first answer is kept, so a thread that does not end is waited for once). True when
+        none is left running."""
+        if self._joined is None:
+            self._joined = self.reads.stop()
+        return self._joined
 
     def stop_timer(self) -> None:
         if self._poll is not None:
@@ -108,22 +146,86 @@ class BrowseApp(App[None]):
         self.press(key)
 
     def press(self, key: str) -> None:
-        size = self.terminal_size
-        for effect in self.model.handle(key, size):
-            self.outcome = effect
+        self.dispatch(self.model.handle(key, self.terminal_size))
+        self.draw()
+
+    def dispatch(self, effects: list[Effect]) -> None:
+        """Run the reads first, then end the screen when a ``Quit`` is among the effects."""
+        ending: Quit | None = None
+        for effect in effects:
+            if isinstance(effect, Quit):
+                ending = effect
+            elif isinstance(effect, ReadRows):
+                self.start_rows_read()
+            elif isinstance(effect, ReadDetail):
+                self.start_detail_read(effect.work_id)
+        if ending is not None:
+            self.outcome = ending
+            self._ending = True
             self.exit(return_code=0)
+
+    # --- reads ----------------------------------------------------------------------------------
+
+    def start_rows_read(self) -> None:
+        if self._reader is None or self.reads.busy("rows"):
             return
+        self.refresher.begin_read(self._clock())
+        self.reads.submit("rows", self._reader)
+
+    def start_detail_read(self, work_id: str) -> None:
+        reader = self._detail_reader
+        if reader is None:
+            self.model.apply_detail(work_id, None, "unavailable")
+            return
+        if self.reads.busy("detail", work_id, any_key=False):
+            return  # one is already out for this item: its answer shows
+        self.reads.submit("detail", lambda: reader(work_id), key=work_id)
+
+    def collect(self) -> None:
+        """Apply the answers the worker has produced (called by the timer, never by a thread)."""
+        for result in self.reads.poll():
+            self.apply(result)
+
+    def apply(self, result: Result) -> None:
+        if result.kind == "rows":
+            if result.error is not None:
+                self.model.read_failed(result.error, self._wall())
+                self.refresher.read_failed()
+            else:
+                self.refresher.read_succeeded()
+                self.dispatch(self.model.apply_snapshot(result.value, self._wall()))
+        elif result.key is not None:
+            gone = result.error is None and result.value is None
+            self.model.apply_detail(result.key, result.value, result.error, gone=gone)
+
+    def tick(self) -> None:
+        """The timer: signals, finished reads, the refresh decision, the age of the data."""
+        self.check_interrupt()
+        if self._ending:
+            return
+        self.collect()
+        self.model.tick(self._wall())
+        if self.refresher.due(self._clock()):
+            self.start_rows_read()
         self.draw()
 
     def draw(self) -> None:
         screen = self.model.view_state(self.terminal_size)
+        shown = (tuple(screen.lines), screen.cursor, screen.cursor_chars)
+        if shown == self._drawn:
+            return
         text = Text(no_wrap=True, overflow="crop", end="")
         for position, line in enumerate(screen.lines):
             if position:
                 text.append("\n")
-            text.append(line, style="reverse" if position == screen.cursor else "")
+            if position == screen.cursor and screen.cursor_chars is not None:
+                text.append(line[: screen.cursor_chars], style="reverse")
+                text.append(line[screen.cursor_chars :])
+            else:
+                text.append(line, style="reverse" if position == screen.cursor else "")
         try:
             self.query_one("#body", Static).update(text)
+            self._drawn = shown
         except NoMatches:  # a size event before the widget is mounted: the mount draws
             pass
 
@@ -131,6 +233,7 @@ class BrowseApp(App[None]):
         """End through the normal exit (which restores the terminal) once a signal was recorded."""
         code = self._interrupt.exit_code
         if code is not None:
+            self._ending = True
             self.exit(return_code=code)
 
     def _print_error_renderables(self) -> None:

@@ -650,11 +650,22 @@ def show_item(args: argparse.Namespace) -> Output:
     with store:
         conn = store.conn
         work_id = resolve_one(conn, args.key)
-        row = _rows(conn, f"SELECT {_ITEM_COLUMNS} FROM work_items WHERE id = ?", work_id)[0]
-        now_ts = durations.format_ts(durations.now())
-        item = work_item(store, conn, row, now_ts)
-        item["lease_age_s"] = _lease_age(store, work_id)
+        item = work_detail(store, work_id)
+    if item is None:  # deleted between the lookup and the read
+        raise not_found("work item")
     return Output(item, [] if args.json else render_show(item))
+
+
+def work_detail(store: Store, work_id: str) -> dict[str, Any] | None:
+    """The ``show`` object of the work item with this exact id (with its lease age), or ``None``
+    when there is none; the one function ``show`` and ``browse`` read the detail with."""
+    conn = store.conn
+    rows = _rows(conn, f"SELECT {_ITEM_COLUMNS} FROM work_items WHERE id = ?", work_id)
+    if not rows:
+        return None
+    item = work_item(store, conn, rows[0], durations.format_ts(durations.now()))
+    item["lease_age_s"] = _lease_age(store, work_id)
+    return item
 
 
 def _detail(detail: object) -> str:

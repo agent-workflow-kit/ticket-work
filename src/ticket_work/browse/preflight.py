@@ -17,7 +17,7 @@ from typing import Any
 from .. import query, readside
 from ..context import Context, ContextError, build_context
 from ..sanitize import sanitize_text
-from . import result
+from . import refresh, result
 
 TTY_PATH = "/dev/tty"
 INSTALL_COMMAND = (
@@ -50,6 +50,7 @@ class Plan:
     query_text: str | None
     warning: str | None
     result_file: str | None
+    refresh_seconds: float | None = None  # browse.refresh_interval; None: no periodic read
 
 
 @dataclass(frozen=True)
@@ -212,4 +213,5 @@ def prepare(args: argparse.Namespace) -> Plan:
         query_text=resolved.text,
         warning=resolved.warning,
         result_file=result_file,
+        refresh_seconds=refresh.interval_seconds(context.config.data["browse"]["refresh_interval"]),
     )
