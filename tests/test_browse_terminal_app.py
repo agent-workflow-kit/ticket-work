@@ -316,3 +316,14 @@ def test_a_hostile_title_is_not_in_the_vector_the_notice_or_the_status(title: st
     drive(make(source, clock, terminal), scenario)
     call = terminal.calls[0]
     assert title not in "".join(call["args"]) and title not in call["notice"]
+
+
+def test_browse_acts_on_no_mouse_input() -> None:
+    """docs/interface.md browse (50): mouse events need no cutoff because the screen ignores them
+    (``screen.py`` runs the app with ``mouse=False``, pinned in test_browse_screen). No handler
+    for a mouse event, a click action or a mouse binding exists on the app."""
+    handlers = [
+        name for name in dir(browse_app.BrowseApp) if name.startswith(("on_mouse", "on_click"))
+    ]
+    assert handlers == []
+    assert not any("mouse" in str(binding.key) for binding in browse_app.BrowseApp.BINDINGS)  # type: ignore[union-attr]
