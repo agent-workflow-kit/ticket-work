@@ -125,13 +125,10 @@ def no_writes_through_python() -> Iterator[list[str]]:
             raise PermissionError("browse must not write")
         return real_open(file, mode, *args, **kwargs)
 
-    builtins.open = guarded  # type: ignore[assignment]
-    io.open = guarded  # type: ignore[assignment]
-    try:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(builtins, "open", guarded)
+        patch.setattr(io, "open", guarded)
         yield attempts
-    finally:
-        builtins.open = real_open
-        io.open = real_open
 
 
 def session(timeout: float = 120) -> browse_app.BrowseApp:
