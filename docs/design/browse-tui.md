@@ -219,7 +219,7 @@ Columns: selection marker (`>`) and mark (`*` for a marked item), `id` (cut from
 
 ### Detail pane
 
-The output of `show` as sections, `1` to `5` toggling while the pane has focus: Facts (id, board, repo, branch, base, phase, job, agent, claim, cleanup, lease age), Pull requests (the links with tier, state, counts, and `merge_wait`), Attention (reasons with their detail, sanitized), Pending (the records, with their ids and summaries) and Events (the last 20) with Last report (status and summary, untrusted). It paints from the list row at once, then fills from one `show` read in a worker thread; an answer for an item the user has left is dropped.
+The output of `show` as sections, `1` to `5` toggling while the pane has focus: Facts (id, title, phase, board, repo, branch, base, requested keys, job, agent, claim, cleanup, merge wait, lease age, created, updated), Pull requests (the links with tier, state and counts), Attention (reasons with their detail, sanitized), Pending (the records, with their ids and summaries) and Events (the last report first, status and summary, untrusted and cut to 20 lines, then the last 20 events; the last report is the first lines of this section, not a section of its own). It paints from the list row at once, then fills from one `show` read in a worker thread; an answer for an item the user has left is dropped.
 
 ### Dialog, query panel, help
 
@@ -229,10 +229,10 @@ The output of `show` as sections, `1` to `5` toggling while the pane has focus: 
 
 | State | What the user sees | Keys |
 |---|---|---|
-| Loading | `reading store...` (the first read is local and short) | `q` |
+| Loading | not shown: the first read is made before the screen opens, so there is no frame to put it in (a failure there is the start-up exit, a costly query is the warning line and an empty list) | |
 | Empty store (no `state.db`, or no items) | "No work items. Start one with `ticket-work start`." | `q`, `?`, `r` |
 | Empty result (query or retention hides everything) | "N items hidden by the query and M by the age rule (`a` shows finished items)"; the query is shown | all list keys |
-| Stale (last read failed) | rows stay; the header says `read failed <time>: <code>, data from <time>`; the code is the command error code (`state_io`, `unsafe_state_dir`, ...) | `r` retries |
+| Stale (last read failed) | rows stay; the header starts `ticket-work browse  [stale: CODE]` and ends `read failed HH:MM:SSZ, data from HH:MM:SSZ` (UTC), and the status line says the same with `r retries`; the code is the command error code (`state_io`, `unsafe_state_dir`, ...) | `r` retries |
 | Fatal store (newer schema, unsafe directory) at start | not entered: exit 12 before the screen | |
 | Newer schema or unsafe directory during a session | the rows stay, marked stale as above, with the code | `q` |
 | Action running | the status bar names it; during a terminal child the screen is suspended (A-4) | |
@@ -335,7 +335,7 @@ Both are supported; CI runs Linux only (design guide §14), so macOS is covered 
 
 ## Read path and refresh
 
-The list is built by the function `list` uses (the work summary objects of `schemas/cli/list.json`, in process, store only), and the detail by `show`'s. The store is opened the way those commands open it: `Store.open(create=False)`, the store's ordinary connection (not a `mode=ro` URI, which could not run the migration), nothing created. When the schema is older, the first read migrates it, which is those commands' existing write: a first `browse` after an upgrade behaves as a first `list`, and B-2's invariant and its test name that case; a newer schema is exit 12 `schema_newer`. No lease is taken and nothing is held between reads: each read opens, reads in one transaction and closes, so a long-running `sync` is never blocked by the TUI and the TUI is never blocked (a busy database is retried within the store's busy timeout and then shows as stale).
+The list is built by the function `list` uses (the work summary objects of `schemas/cli/list.json`, in process, store only), and the detail by `show`'s. The store is opened the way those commands open it: `Store.open(create=False)`, the store's ordinary connection (not a `mode=ro` URI, which could not run the migration), nothing created. When the schema is older, the first read migrates it, which is those commands' existing write: a first `browse` after an upgrade behaves as a first `list`, and B-2's invariant and its test name that case; a newer schema is exit 12 `schema_newer`. No lease is taken and nothing is held between reads: each read opens, reads in one transaction and closes, so the TUI holds nothing between reads. A read is not free of the write lock, though: `Store.open` runs `BEGIN IMMEDIATE` even with `create=False`, as it does for `list`, so a read can wait behind a writer such as a long `sync` for up to the store's busy timeout (10 seconds) and then fails and shows as stale. The screen itself never waits, since reads run in a worker thread; this is the existing behavior of `list`, which the TUI shares, and it is not changed here.
 
 Refresh is `browse.refresh_interval` (planned config key, default `5s`; `0` turns it off; otherwise 1 second to 1 day, anything else exits 2 `invalid_config`), and `r` forces it. A tick first checks the modification time and size of `state.db` and its `-wal` file (a cheap stat) and reads only when one changed or at least 30 seconds passed, so an idle store costs a stat per tick. Reads run in a worker thread; a read that answers after a newer one is dropped; a failed read leaves the old rows, marks them stale and shows the code; the next successful read clears it. Selection, scroll offset and the open pane survive a refresh, and rows whose data changed are marked `[changed]` until the next key (a text marker, bold as an extra, never color only). Every exit path stops the timer and joins the worker (forgectl #127).
 

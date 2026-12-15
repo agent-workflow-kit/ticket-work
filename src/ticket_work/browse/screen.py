@@ -15,8 +15,8 @@ from datetime import UTC, datetime
 
 from .. import query
 from ..sanitize import sanitize_text
-from ..statedir import state_dir_path
-from . import refresh, result, source
+from ..statedir import StateError, state_dir_path
+from . import reads, refresh, result, source
 from .interrupt import SIGNALS, Interrupt
 from .preflight import Plan
 
@@ -78,23 +78,46 @@ def _without_terminal_size_variables() -> Iterator[None]:
         os.environ.update(saved)
 
 
-def _read(plan: Plan) -> tuple[source.Snapshot, str | None]:
+def _read(plan: Plan) -> tuple[source.Snapshot, str | None, str | None]:
     """The first read (the read path of ``list``, with the preflight's query, and the lookup of
-    ``--focus``) and the status warning. A query that costs too much on the stored rows is shown,
-    not fatal: the screen opens empty."""
+    ``--focus``), the status warning and the focus the screen is left to apply. A query that costs
+    too much on the stored rows is shown, not fatal: the screen opens empty, and ``--focus``,
+    which that read never looked up, is dropped with a word about it."""
     try:
         snapshot = source.read_snapshot(plan.context, plan.query, focus=plan.focus)
-        return snapshot, plan.warning
+        return snapshot, plan.warning, plan.focus
     except query.QueryError as exc:
-        return source.Snapshot([]), sanitize_text(f"the query was not applied: {exc}")
+        message = f"the query was not applied: {exc}"
+        if plan.focus is not None:
+            message += "; --focus not applied: query failed"
+        return source.Snapshot([]), sanitize_text(message), None
+
+
+def _report_stuck_reads() -> None:
+    """One line, after the terminal is restored: a read thread that did not end in time."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write(
+            f"ticket-work: warning: a read did not end within {reads.JOIN_SECONDS:g} seconds "
+            "and was left running\n"
+        )
+        sys.stderr.flush()
 
 
 def run(plan: Plan) -> int:
+    """Run the screen; a read thread that does not end is reported after it is closed."""
+    stuck: list[bool] = []
+    code = _run(plan, stuck)
+    if stuck:
+        _report_stuck_reads()
+    return code
+
+
+def _run(plan: Plan, stuck: list[bool]) -> int:
     from .app import BrowseApp  # the one place Textual is imported
 
     interrupt = Interrupt()
     try:
-        snapshot, warning = _read(plan)
+        snapshot, warning, focus = _read(plan)
         directory = state_dir_path()
         with _stderr_on_the_terminal(), _without_terminal_size_variables():
             app = BrowseApp(  # Textual reads the size variables here
@@ -104,7 +127,7 @@ def run(plan: Plan) -> int:
                 now=datetime.now(UTC),
                 query_text=plan.query_text,
                 has_result_file=plan.result_file is not None,
-                focus=plan.focus,
+                focus=focus,
                 reader=lambda: source.read_snapshot(plan.context, plan.query),
                 detail_reader=lambda work_id: source.read_detail(plan.context, work_id),
                 refresh_seconds=plan.refresh_seconds,
@@ -114,7 +137,10 @@ def run(plan: Plan) -> int:
                 with interrupt.installed():
                     app.run(mouse=False)
             finally:
-                app.shutdown_reads()  # every exit path joins the worker
+                if not app.shutdown_reads():  # every exit path joins the worker
+                    stuck.append(True)
+    except StateError:
+        raise  # the start-up exits of the table (12 schema_newer, ...), as for ``list``
     except Exception as exc:
         return _fail(f"the screen failed ({type(exc).__name__})")
     if interrupt.exit_code is not None:

@@ -206,3 +206,40 @@ def test_a_malformed_object_never_raises(broken: Any) -> None:
 def test_no_line_holds_a_raw_newline_or_markup_parse() -> None:
     lines = [line for s in detail.sections(row(1), item()) for line in s.lines]
     assert all(not re.search(r"[\r\n]", line) for line in lines)
+
+
+def test_a_field_of_an_unexpected_type_is_skipped_not_printed() -> None:
+    odd = [{"x": 1}, ["a"], True, None]
+    for value in odd:
+        lines = detail.sections(
+            row(1),
+            item(
+                title=value,
+                phase=value,
+                merge_wait=value,
+                requested_keys=[value],
+                attention=[{"reason": value, "since": value, "detail": None}],
+            ),
+        )
+        text = "\n".join(line for section in lines for line in section.lines)
+        assert "title:" not in text and "merge wait:" not in text, value
+        assert "{" not in text and "[" not in text and "True" not in text, value
+
+
+def test_a_huge_nested_value_is_bounded_before_it_is_cut() -> None:
+    import time
+
+    deep: Any = "end"
+    for _ in range(5000):
+        deep = {"k": deep}
+    wide = {f"key{n}": n for n in range(200_000)}
+    big = {"wide": wide, "deep": deep, "text": "y" * 5_000_000, "list": list(range(500_000))}
+    started = time.monotonic()
+    sections = detail.sections(
+        row(1),
+        item(attention=[{"reason": "r", "since": "s", "detail": big}], title={"a": wide}),
+    )
+    assert time.monotonic() - started < 2.0
+    lines = sections[2].lines
+    assert len(lines) == 1 and len(lines[0]) <= detail.LINE_LIMIT
+    assert lines[0].startswith("r since s {")

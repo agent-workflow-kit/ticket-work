@@ -43,13 +43,14 @@ class Reads:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._results: list[Result] = []
-        self._threads: list[tuple[str, threading.Thread]] = []
+        self._threads: list[tuple[str, str | None, threading.Thread]] = []
         self._submitted: dict[str, int] = {}
         self._delivered: dict[str, int] = {}
         self._stopped = False
 
     def submit(self, kind: str, read: Callable[[], Any], key: str | None = None) -> int:
-        """Start ``read`` in a thread; 0 (and nothing started) once stopped."""
+        """Start ``read`` in a thread; 0 (and nothing started) once stopped. A thread that cannot
+        be started answers at once with the code ``internal``."""
         with self._lock:
             if self._stopped:
                 return 0
@@ -61,9 +62,13 @@ class Reads:
                 name=f"browse-read-{kind}",
                 daemon=True,
             )
-            self._threads = [(k, t) for k, t in self._threads if t.is_alive()]
-            self._threads.append((kind, thread))
-        thread.start()
+            self._threads = [(k, c, t) for k, c, t in self._threads if t.is_alive()]
+            try:
+                thread.start()
+            except Exception:  # no thread to start: the read answers with a code, never raises
+                self._results.append(Result(kind, seq, key, None, "internal"))
+                return seq
+            self._threads.append((kind, key, thread))
         return seq
 
     def _run(self, kind: str, seq: int, key: str | None, read: Callable[[], Any]) -> None:
@@ -88,16 +93,21 @@ class Reads:
                 out.append(result)
             return out
 
-    def busy(self, kind: str) -> bool:
-        """Whether a read of this kind has not answered yet."""
+    def busy(self, kind: str, key: str | None = None, *, any_key: bool = True) -> bool:
+        """Whether a read of this kind (and, with ``any_key=False``, of this key) has not been
+        collected yet."""
+
+        def wanted(read_kind: str, read_key: str | None) -> bool:
+            return read_kind == kind and (any_key or read_key == key)
+
         with self._lock:
-            delivered_or_pending = [t for k, t in self._threads if k == kind and t.is_alive()]
-            return bool(delivered_or_pending) or any(r.kind == kind for r in self._results)
+            running = any(wanted(k, c) and t.is_alive() for k, c, t in self._threads)
+            return running or any(wanted(r.kind, r.key) for r in self._results)
 
     @property
     def alive(self) -> int:
         with self._lock:
-            return sum(1 for _, t in self._threads if t.is_alive())
+            return sum(1 for _, _, t in self._threads if t.is_alive())
 
     def stop(self, timeout: float = JOIN_SECONDS) -> bool:
         """Start nothing more, drop what has not been collected and join the threads (``timeout``
@@ -106,7 +116,7 @@ class Reads:
         with self._lock:
             self._stopped = True
             self._results = []
-            threads = [t for _, t in self._threads]
+            threads = [t for _, _, t in self._threads]
         end = time.monotonic() + timeout
         for thread in threads:
             thread.join(max(0.0, end - time.monotonic()))

@@ -169,33 +169,48 @@ def _pr(item: Mapping[str, Any]) -> str:
 
 
 def _wrap(text: str, width: int) -> list[str]:
-    """Greedy word wrap by cell width; a word longer than the width is cut into pieces."""
+    """Greedy word wrap by cell width; a word longer than the width is cut into pieces. Leading
+    spaces are kept (every line of the text is indented by them) and a blank text is one empty
+    line, so the layout of a report survives. Widths add up per character, so nothing is measured
+    twice."""
     if width <= 0:
         return []
+    body = text.lstrip(" ")
+    if not body:
+        return [""]
+    lead = " " * min(len(text) - len(body), max(0, width - 1))
+    room = width - len(lead)
     out: list[str] = []
     current = ""
-    for word in text.split(" "):
-        while cells.cell_len(word) > width:
+    used = 0
+    for word in body.split(" "):
+        size = cells.cell_len(word)
+        while size > room:
             if current:
-                out.append(current)
-                current = ""
-            piece = ""
+                out.append(lead + current)
+                current, used = "", 0
+            cut = 0
+            taken = 0
             for ch in word:
-                if cells.cell_len(piece + ch) > width:
+                step = cells.char_width(ch)
+                if taken + step > room:
                     break
-                piece += ch
-            if not piece:  # a character wider than the width: nothing fits
+                taken += step
+                cut += 1
+            if not cut:  # a character wider than the width: nothing fits
                 return out
-            out.append(piece)
-            word = word[len(piece) :]
-        joined = f"{current} {word}" if current else word
-        if cells.cell_len(joined) <= width:
-            current = joined
+            out.append(lead + word[:cut])
+            word = word[cut:]
+            size -= taken
+        if not current:
+            current, used = word, size
+        elif used + 1 + size <= room:
+            current, used = f"{current} {word}", used + 1 + size
         else:
-            out.append(current)
-            current = word
+            out.append(lead + current)
+            current, used = word, size
     if current:
-        out.append(current)
+        out.append(lead + current)
     return out
 
 
@@ -229,6 +244,9 @@ class State:
 
     def __post_init__(self) -> None:
         self.rows = list(self.rows)
+        # the pane's wrapped lines, kept while nothing they depend on changes (the screen asks on
+        # every tick); the entry holds the objects its key names by identity
+        self._pane_cache: tuple[tuple[Any, ...], tuple[Any, ...], list[str]] | None = None
 
     # --- state ----------------------------------------------------------------------------------
 
@@ -243,16 +261,20 @@ class State:
         listed, else moves to the nearest row and says so; marks of vanished items are dropped."""
         before = self.selected_id
         old_index = self.index
-        previous = {_row_id(r): r for r in self.rows if _row_id(r) is not None}
+        previous: dict[str, Any] = {}
+        for old in self.rows:
+            old_id = _row_id(old)
+            if old_id is not None:
+                previous[old_id] = old
         self.rows = list(rows)
         self.now = now
-        self.changed = {
-            i
-            for i in (_row_id(r) for r in self.rows)
-            if i is not None and (i not in previous or previous[i] != self._by_id(i))
-        }
-        ids = {_row_id(r) for r in self.rows} - {None}
-        self.marks &= ids
+        current: dict[str, Any] = {}  # the first row of an id, built once
+        for new in self.rows:
+            new_id = _row_id(new)
+            if new_id is not None:
+                current.setdefault(new_id, new)
+        self.changed = {i for i, r in current.items() if i not in previous or previous[i] != r}
+        self.marks &= current.keys()
         if before is not None:
             for position, item in enumerate(self.rows):
                 if _row_id(item) == before:
@@ -262,18 +284,11 @@ class State:
                 self.status = "the selected item is no longer listed; moved to the nearest row"
         self.index = max(0, min(old_index, len(self.rows) - 1))
 
-    def _by_id(self, work_id: str) -> object:
-        return next((r for r in self.rows if _row_id(r) == work_id), None)
-
-    def apply_snapshot(
-        self, snapshot: Snapshot, now: datetime, *, first: bool = False
-    ) -> list[Effect]:
+    def apply_snapshot(self, snapshot: Snapshot, now: datetime) -> list[Effect]:
         """A successful read: new rows, the stale mark cleared, the counts of an empty result and,
         once, the answer to ``--focus``. Returns the detail read the open pane needs (none while
         the selected item is unchanged)."""
         self.set_rows(snapshot.rows, now)
-        if first:
-            self.changed.clear()
         self.stale = None
         self.read_at = now
         self.clock = now
@@ -568,6 +583,9 @@ class State:
         columns.append(("age", AGE_WIDTH))
         if self.changed and width >= PR_MIN_WIDTH:
             columns.append(("note", NOTE_WIDTH))
+            needed = 2 + sum(w + 1 for _, w in columns) - 1
+            if needed > width:  # the note must show whole: the pr column makes room
+                columns = [c for c in columns if c[0] != "pr"]
         if width >= TITLE_MIN_WIDTH:
             used = 2 + sum(w + 1 for _, w in columns)
             columns.append(("title", width - used))
@@ -601,7 +619,7 @@ class State:
         if total == 0:
             return EMPTY_STORE
         message = (
-            f"{_count(by_query)} hidden by the query and {by_age} by the age rule "
+            f"{by_query} items hidden by the query and {by_age} by the age rule "
             "(`a` shows finished items)"
         )
         if self.query_text:
@@ -611,13 +629,14 @@ class State:
     def _status_text(self) -> str:
         if self.status:
             return _clean(self.status, 300)
-        if self.warning:
-            return _clean(self.warning, 300)
-        if self.stale is not None:
-            return f"[stale: {self.stale[0]}] {self._stale_text()}; r retries"
+        parts: list[str] = []
+        if self.stale is not None:  # a standing warning never hides the stale or changed notes
+            parts.append(f"[stale: {self.stale[0]}] {self._stale_text()}; r retries")
         if self.changed:
-            return f"{_count(len(self.changed))} changed"
-        return ""
+            parts.append(f"{_count(len(self.changed))} changed")
+        if self.warning:
+            parts.append(_clean(self.warning, 300))
+        return "  ".join(parts)
 
     def _list_body(self, width: int, room: int) -> tuple[list[str], int | None]:
         """The column header and ``room`` rows of the list in ``width`` cells: the lines and the
@@ -678,14 +697,10 @@ class State:
             return "this item is no longer in the store"
         return ""
 
-    def _pane_lines(self, width: int, height: int) -> list[str]:
-        """The pane in exactly ``height`` lines of at most ``width`` cells: a head line, then the
-        sections (the list row's data until the ``show`` answer arrives), scrolled."""
-        if width <= 0 or height <= 0:
-            return [""] * max(0, height)
-        selected = self.selected_id
-        row = self.rows[self.index] if 0 <= self.index < len(self.rows) else {}
-        shown = self.detail if self.detail_state in ("ready", "failed") else None
+    def _pane_content(
+        self, width: int, selected: str | None, row: object, shown: dict[str, Any] | None
+    ) -> list[str]:
+        """Every line of the pane, wrapped to ``width``, before it is scrolled."""
         lines: list[str] = []
         note = self._pane_note()
         if note:
@@ -699,6 +714,30 @@ class State:
                 if opened:
                     for text in section.lines:
                         lines += ["  " + piece for piece in _wrap(text, max(1, width - 2))]
+        return lines
+
+    def _pane_lines(self, width: int, height: int) -> list[str]:
+        """The pane in exactly ``height`` lines of at most ``width`` cells: a head line, then the
+        sections (the list row's data until the ``show`` answer arrives), scrolled."""
+        if width <= 0 or height <= 0:
+            return [""] * max(0, height)
+        selected = self.selected_id
+        row = self.rows[self.index] if 0 <= self.index < len(self.rows) else {}
+        shown = self.detail if self.detail_state in ("ready", "failed") else None
+        key = (
+            width,
+            selected,
+            frozenset(self.sections_open),
+            self.detail_state,
+            self.detail_error,
+            id(row),
+            id(shown),
+        )
+        if self._pane_cache is not None and self._pane_cache[0] == key:
+            lines = self._pane_cache[2]
+        else:
+            lines = self._pane_content(width, selected, row, shown)
+            self._pane_cache = (key, (row, shown), lines)
         room = height - 1
         self.detail_top = max(0, min(self.detail_top, len(lines) - room))
         window = lines[self.detail_top : self.detail_top + room]

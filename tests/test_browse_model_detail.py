@@ -289,7 +289,7 @@ def test_changed_rows_are_marked_until_the_next_key() -> None:
 
 def test_an_unchanged_refresh_marks_nothing_and_the_first_read_marks_nothing() -> None:
     s = state(rows(3))
-    s.apply_snapshot(Snapshot(rows(3)), NOW, first=True)
+    s.apply_snapshot(Snapshot(rows(3)), NOW)
     assert s.changed == set()
     s.apply_snapshot(Snapshot(rows(3)), LATER)
     assert s.changed == set()
@@ -324,11 +324,13 @@ def test_an_empty_result_counts_what_the_query_and_the_age_rule_hid() -> None:
     assert "phase = 'x'" in text  # the query is shown
 
 
-def test_one_item_is_singular_and_zero_counts_are_shown() -> None:
+def test_the_counts_use_the_wording_of_the_interface_at_every_count() -> None:
     s = state([])
     s.apply_snapshot(Snapshot([], total=1, hidden_by_age=1, hidden_by_query=0), NOW)
     text = " ".join(s.view(SIZE))
     assert "0 items hidden by the query and 1 by the age rule" in text
+    s.apply_snapshot(Snapshot([], total=3, hidden_by_age=1, hidden_by_query=1), NOW)
+    assert "1 items hidden by the query and 1 by the age rule" in " ".join(s.view(SIZE))
 
 
 def test_an_empty_result_message_is_sanitized_and_fits() -> None:
@@ -349,7 +351,7 @@ def test_the_stage_3_message_without_counts_is_kept() -> None:
 
 def focus_state(kind: str, work_id: str | None = None, **kw: Any) -> tuple[State, list[Any]]:
     s = state([], focus="PROJ-3")
-    effects = s.apply_snapshot(Snapshot(rows(5), focus=Focus(kind, work_id, **kw)), NOW, first=True)
+    effects = s.apply_snapshot(Snapshot(rows(5), focus=Focus(kind, work_id, **kw)), NOW)
     return s, effects
 
 
@@ -396,7 +398,7 @@ def test_a_focus_that_cannot_be_shown_leaves_the_selection_and_a_notice(
 
 def test_a_hostile_focus_text_is_sanitized_in_the_notice() -> None:
     s = state([], focus="K-1\x1b[2J‮")
-    s.apply_snapshot(Snapshot(rows(2), focus=Focus("none")), NOW, first=True)
+    s.apply_snapshot(Snapshot(rows(2), focus=Focus("none")), NOW)
     assert "\x1b" not in s.status and "‮" not in s.status
 
 
@@ -476,3 +478,104 @@ def test_a_state_with_a_pane_never_leaves_the_scroll_out_of_range() -> None:
     s.handle("pgdn", SIZE)
     assert s.view(SIZE) == first  # clamped at the end
     assert 0 <= s.detail_top < 200
+
+
+# --- round 1 of the review of the detail view ----------------------------------------------------
+
+
+def test_set_rows_is_linear_in_the_rows() -> None:
+    import time
+
+    s = state(rows(3000))
+    again = rows(3000)
+    again[1500] = row(1501, title="edited")
+    started = time.monotonic()
+    s.apply_snapshot(Snapshot(again), LATER)
+    assert time.monotonic() - started < 1.0  # it took seconds when each row scanned the list
+    assert s.changed == {"jira:PROJ-1501"}
+
+
+def test_wrap_cuts_a_huge_word_without_remeasuring_it() -> None:
+    import time
+
+    from ticket_work.browse import model
+
+    started = time.monotonic()
+    out = model._wrap("x" * 60_000, 10)
+    assert time.monotonic() - started < 1.0
+    assert len(out) == 6000 and all(len(line) == 10 for line in out)
+
+
+def test_the_pane_lines_are_kept_until_something_they_depend_on_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ticket_work.browse import detail
+
+    calls: list[int] = []
+    real = detail.sections
+    monkeypatch.setattr(detail, "sections", lambda *a: calls.append(1) or real(*a))
+    s = opened()
+    s.apply_detail("jira:PROJ-1", full(1), None)
+    first = s.view(SIZE)
+    assert s.view(SIZE) == first and s.view(SIZE) == first
+    assert len(calls) == 1  # three draws, one build
+    s.handle("2", SIZE)  # a section toggled
+    s.view(SIZE)
+    s.view((130, 30))  # a new width
+    assert len(calls) == 3
+    s.apply_detail("jira:PROJ-1", full(1, title="other"), None)
+    assert "other" in "\n".join(s.view(SIZE))
+    assert len(calls) == 4
+
+
+def test_a_warning_does_not_hide_the_stale_or_changed_notes() -> None:
+    s = state(rows(3), warning="the query was not applied: x")
+    s.apply_snapshot(Snapshot(rows(3)), NOW)
+    again = rows(3)
+    again[0] = row(1, title="edited")
+    s.apply_snapshot(Snapshot(again), LATER)
+    s.read_failed("state_io", LATER)
+    wide = s.view((300, 24))[-2]
+    assert "[stale: state_io]" in wide and "1 item changed" in wide
+    assert "the query was not applied: x" in wide
+    narrow = s.view((MIN_WIDTH, 24))[-2]
+    assert narrow.startswith("[stale: state_io]")  # first, so a cut keeps it
+
+
+def test_a_warning_alone_and_changed_with_a_warning_show_both() -> None:
+    s = state(rows(2), warning="w")
+    assert s.view(SIZE)[-2].strip() == "w"
+    s.apply_snapshot(Snapshot([row(1, title="x"), row(2)]), LATER)
+    status = s.view(SIZE)[-2]
+    assert "1 item changed" in status and status.rstrip().endswith("w")
+
+
+def test_the_changed_note_shows_whole_from_60_columns() -> None:
+    s = state(rows(3))
+    again = rows(3)
+    again[0] = row(1, title="edited")
+    s.apply_snapshot(Snapshot(again), LATER)
+    for width in range(60, 120):
+        screen = s.view((width, 24))
+        assert any("[changed]" in line for line in screen), width
+        assert width_ok(screen, width)
+
+
+def test_the_last_report_keeps_its_blank_lines_and_indentation() -> None:
+    s = opened()
+    summary = "first\n\n    indented line\nlast"
+    s.apply_detail("jira:PROJ-1", full(1, last_report={"status": "ok", "summary": summary}), None)
+    screen = s.view((60, 40))
+    start = next(i for i, line in enumerate(screen) if "first" in line)
+    assert screen[start + 1].strip() == ""  # the blank line is there
+    assert screen[start + 2].startswith(" " * 8 + "indented line")  # 2 + 2 + 4 spaces kept
+    assert "last" in screen[start + 3]
+
+
+def test_the_more_lines_note_counts_the_blank_lines_too() -> None:
+    from ticket_work.browse import detail
+
+    summary = "\n".join("" if n % 2 else f"l{n}" for n in range(30))
+    lines = detail.sections({}, full(1, last_report={"status": "s", "summary": summary}))[4].lines
+    assert "  ... 10 more lines" in lines
+    assert sum(1 for line in lines if line == "  ") >= 9

@@ -294,3 +294,82 @@ def test_the_app_gets_the_readers_the_interval_and_the_focus(
     assert kwargs["focus"] == "K-1" and kwargs["refresh_seconds"] == 7.0
     assert callable(kwargs["reader"]) and callable(kwargs["detail_reader"])
     assert callable(kwargs["stat"])
+
+
+def test_a_costly_query_drops_focus_with_a_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    from ticket_work import query
+
+    made = install_app(monkeypatch, lambda app: None)
+
+    def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
+        raise query.QueryError("too_expensive", "the query costs too much")
+
+    monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
+    assert screen.run(dataclasses.replace(plan(), focus="K-1")) == 0
+    assert made[0].kwargs["focus"] is None  # never resolved, so never left pending
+    assert "--focus not applied: query failed" in made[0].warning
+    assert "not applied" in made[0].warning.split(";")[0]
+
+
+def test_without_focus_the_warning_does_not_mention_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ticket_work import query
+
+    made = install_app(monkeypatch, lambda app: None)
+
+    def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
+        raise query.QueryError("too_expensive", "x")
+
+    monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
+    assert screen.run(plan()) == 0
+    assert "--focus" not in made[0].warning
+
+
+@pytest.mark.parametrize(
+    ("reason", "code", "text"),
+    [
+        ("schema_newer", 12, "schema_newer"),
+        ("unsafe_state_dir", 12, "unsafe_state_dir"),
+        ("busy", 20, "busy"),
+    ],
+)
+def test_a_first_read_state_error_is_the_start_up_exit_of_list(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reason: str,
+    code: int,
+    text: str,
+) -> None:
+    from ticket_work import cli
+    from ticket_work.statedir import StateError
+
+    install_app(monkeypatch, lambda app: None)
+
+    def newer(context: Any, parsed: Any, **kw: Any) -> Any:
+        raise StateError(reason, "the store says no")
+
+    monkeypatch.setattr(screen.source, "read_snapshot", newer)
+    monkeypatch.setattr(cli.browse_preflight, "prepare", lambda args: plan())
+    assert cli.main(["browse"]) == code
+    err = capsys.readouterr().err
+    assert text in err and "the screen failed" not in err
+
+
+def test_a_thread_that_does_not_end_is_reported_after_the_screen(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_app(monkeypatch, lambda app: None)
+    stub = sys.modules["ticket_work.browse.app"].BrowseApp
+    monkeypatch.setattr(stub, "shutdown_reads", lambda self: False)
+    assert screen.run(plan()) == 0  # the exit code does not change
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "did not end within 5 seconds" in err
+
+
+def test_a_joined_worker_prints_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_app(monkeypatch, lambda app: None)
+    assert screen.run(plan()) == 0
+    assert capsys.readouterr().err == ""

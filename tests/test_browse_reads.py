@@ -62,8 +62,50 @@ def test_an_answer_after_a_newer_one_is_dropped() -> None:
     (first,) = wait_for(reader)
     assert first.seq == new and first.value == "new"
     release_old.set()
-    reader.stop()  # joins the old thread; its answer is not delivered
-    assert reader.poll() == []
+    deadline = time.monotonic() + 30
+    while reader.alive and time.monotonic() < deadline:  # the old read ends on its own, no stop
+        time.sleep(0.001)
+    assert reader.alive == 0
+    assert reader.busy("rows") is True  # its answer waits in the queue ...
+    assert reader.poll() == []  # ... and poll itself drops it
+    assert reader.busy("rows") is False
+    reader.stop()
+
+
+def test_a_thread_that_cannot_start_answers_with_a_code_and_stop_still_works(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = reads.Reads()
+
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    seq = reader.submit("detail", lambda: "never", key="s:K-1")
+    monkeypatch.undo()
+    assert seq == 1
+    (result,) = reader.poll()
+    assert (result.kind, result.seq, result.key) == ("detail", 1, "s:K-1")
+    assert result.error == "internal" and result.value is None
+    assert reader.alive == 0
+    assert reader.stop() is True  # no unstarted thread is left to join
+    later = reads.Reads()
+    assert later.submit("rows", lambda: "ok") == 1
+    assert [r.value for r in wait_for(later)] == ["ok"]
+    later.stop()
+
+
+def test_busy_can_name_the_key() -> None:
+    reader = reads.Reads()
+    release = threading.Event()
+    reader.submit("detail", lambda: release.wait(30), key="s:K-1")
+    assert reader.busy("detail", "s:K-1", any_key=False) is True
+    assert reader.busy("detail", "s:K-2", any_key=False) is False
+    assert reader.busy("detail") is True
+    release.set()
+    wait_for(reader)
+    assert reader.busy("detail", "s:K-1", any_key=False) is False
+    reader.stop()
 
 
 def test_kinds_are_independent() -> None:

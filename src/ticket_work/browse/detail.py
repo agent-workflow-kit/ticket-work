@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from ..sanitize import sanitize_text
@@ -19,6 +20,8 @@ LINE_LIMIT = 1024
 EVENTS_SHOWN = 20
 REPORT_LINES = 20
 REPORT_CHARS = 4096
+JSON_DEPTH = 4
+JSON_ENTRIES = 20
 READING = "reading detail..."
 TITLES = ("Facts", "Pull requests", "Attention", "Pending", "Events")
 
@@ -29,10 +32,17 @@ class Section:
     lines: list[str]
 
 
+def _scalar(value: object) -> str:
+    """The text of a field: a string, or a number as it prints; any other type is skipped."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)[:64]
+    return ""
+
+
 def _clean(value: object, limit: int = TEXT_LIMIT) -> str:
-    return sanitize_text(
-        value if isinstance(value, str) else "" if value is None else str(value), limit=limit
-    )
+    return sanitize_text(_scalar(value), limit=limit)
 
 
 def _map(value: object) -> Mapping[str, Any]:
@@ -48,9 +58,31 @@ def _field(label: str, value: object) -> str | None:
     return f"{label}: {text}" if text else None
 
 
+def _bounded(value: object, depth: int = 0) -> object:
+    """A copy of a JSON value cut to a few levels and entries, strings and numbers (what is
+    unexpected, or deeper, is left out), so the work never grows with a hostile value."""
+    if isinstance(value, str):
+        return value[:TEXT_LIMIT]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    if isinstance(value, bool) or value is None:
+        return value
+    if depth >= JSON_DEPTH:
+        return None
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for key, inner in islice(value.items(), JSON_ENTRIES):
+            if isinstance(key, str):
+                out[key[:80]] = _bounded(inner, depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_bounded(inner, depth + 1) for inner in value[:JSON_ENTRIES]]
+    return None
+
+
 def _json(value: object) -> str:
     try:
-        return _clean(json.dumps(value, sort_keys=True, default=str))
+        return _clean(json.dumps(_bounded(value), sort_keys=True))
     except (TypeError, ValueError):
         return ""
 
@@ -90,7 +122,11 @@ def _facts(row: Mapping[str, Any], item: Mapping[str, Any] | None) -> list[str]:
             f"claim={_clean(cleanup.get('claim'), 80)}"
         )
     keys = source.get("requested_keys")
-    requested = ", ".join(_clean(k, 80) for k in keys[:10]) if isinstance(keys, list) else ""
+    requested = (
+        ", ".join(k for k in (_clean(k, 80) for k in keys[:10]) if k)
+        if isinstance(keys, list)
+        else ""
+    )
     return _compact(
         [
             _field("id", source.get("id")),

@@ -3,8 +3,8 @@
 No Textual import.
 
 Every function here opens the store, reads in one connection and closes it, so nothing is held
-between reads (a long ``sync`` is never blocked by the screen). They are called from a worker
-thread; each opens its own connection.
+between reads. They are called from a worker thread; each opens its own connection. Opening runs
+``BEGIN IMMEDIATE`` as for ``list``, so a read can wait behind a writer up to the busy timeout.
 """
 
 from __future__ import annotations

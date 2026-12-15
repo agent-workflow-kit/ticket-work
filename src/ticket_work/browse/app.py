@@ -84,7 +84,7 @@ class BrowseApp(App[None]):
         )
         self._start_effects: list[Effect] = []
         if snapshot is not None:
-            self._start_effects = self.model.apply_snapshot(snapshot, started, first=True)
+            self._start_effects = self.model.apply_snapshot(snapshot, started)
         self._reader = reader
         self._detail_reader = detail_reader
         self.reads = Reads()
@@ -94,6 +94,7 @@ class BrowseApp(App[None]):
         self._seen_size: tuple[int, int] | None = None
         self._drawn: tuple[Any, ...] | None = None
         self._ending = False
+        self._joined: bool | None = None  # whether the read threads had all ended at the stop
 
     def compose(self) -> ComposeResult:
         yield Static("", id="body", markup=False)
@@ -111,8 +112,12 @@ class BrowseApp(App[None]):
         self.shutdown_reads()
 
     def shutdown_reads(self) -> bool:
-        """Stop the read worker and join its threads (every exit path ends here; safe to repeat)."""
-        return self.reads.stop()
+        """Stop the read worker and join its threads (every exit path ends here; safe to repeat:
+        the first answer is kept, so a thread that does not end is waited for once). True when
+        none is left running."""
+        if self._joined is None:
+            self._joined = self.reads.stop()
+        return self._joined
 
     def stop_timer(self) -> None:
         if self._poll is not None:
@@ -172,6 +177,8 @@ class BrowseApp(App[None]):
         if reader is None:
             self.model.apply_detail(work_id, None, "unavailable")
             return
+        if self.reads.busy("detail", work_id, any_key=False):
+            return  # one is already out for this item: its answer shows
         self.reads.submit("detail", lambda: reader(work_id), key=work_id)
 
     def collect(self) -> None:

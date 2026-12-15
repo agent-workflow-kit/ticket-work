@@ -201,3 +201,10 @@ def test_b2_migration_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     meta = dict(after_dump["meta"][1])
     assert meta["schema_version"] == str(SCHEMA_VERSION)  # the migration did happen
     assert [r for r in app.model.rows][0]["id"] == "s:K-1"
+
+    # a later refresh read (the list and one detail) finds the store migrated and writes nothing
+    context = Context()
+    source.read_snapshot(context, None)
+    assert source.read_detail(context, "s:K-1") is not None
+    assert files_of(directory) == after_state
+    assert dump(directory / "state.db") == after_dump

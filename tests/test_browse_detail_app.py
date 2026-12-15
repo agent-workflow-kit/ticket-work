@@ -55,12 +55,15 @@ class Source:
         self.detail_calls: list[str] = []
         self.threads: set[int] = set()
         self.gate: threading.Event | None = None
+        self.list_gate: threading.Event | None = None
         self.signature: Any = ((1, 1), None)
         self.stats = 0
 
     def read(self) -> Snapshot:
         self.list_calls += 1
         self.threads.add(threading.get_ident())
+        if self.list_gate is not None:
+            self.list_gate.wait(30)
         if self.fail is not None:
             raise StateError(self.fail, "failed")
         return Snapshot(list(self.rows))
@@ -450,3 +453,59 @@ def test_shutdown_reads_is_safe_to_repeat() -> None:
     assert app.shutdown_reads() is True and app.shutdown_reads() is True
     app.start_rows_read()  # nothing starts after the stop
     assert app.reads.alive == 0
+
+
+def test_r_and_ticks_while_a_list_read_is_out_run_the_reader_once() -> None:
+    source, clock = Source(3), Clock()
+    source.list_gate = threading.Event()
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("r")
+        await until(app, pilot, lambda: source.list_calls == 1)
+        await pilot.press("r", "r", "r")
+        for _ in range(3):
+            clock.advance(60)  # the backstop is due too
+            app.tick()
+            await pilot.pause()
+        assert source.list_calls == 1 and app.reads.busy("rows")
+        source.list_gate.set()  # type: ignore[union-attr]
+        await until(app, pilot, lambda: not app.reads.busy("rows"))
+        assert source.list_calls == 1
+        await pilot.press("q")
+
+    drive(make(source, clock, refresh_seconds=5.0), scenario)
+
+
+def test_r_while_a_detail_read_of_the_same_item_is_out_starts_no_second_read() -> None:
+    source, clock = Source(3), Clock()
+    source.gate = threading.Event()
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("enter")
+        await until(app, pilot, lambda: source.detail_calls == ["jira:PROJ-1"])
+        await pilot.press(*["r"] * 20)
+        await until(app, pilot, lambda: source.list_calls >= 1)
+        assert source.detail_calls == ["jira:PROJ-1"]
+        assert app.reads.alive <= 2  # the detail read and at most one list read
+        source.gate.set()  # type: ignore[union-attr]
+        await until(app, pilot, lambda: not app.reads.busy("detail"))
+        assert source.detail_calls == ["jira:PROJ-1"]
+        await pilot.press("q")
+
+    drive(make(source, clock), scenario)
+
+
+def test_a_detail_read_of_another_item_is_not_swallowed_by_a_busy_one() -> None:
+    source, clock = Source(3), Clock()
+    source.gate = threading.Event()
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("enter")
+        await until(app, pilot, lambda: source.detail_calls == ["jira:PROJ-1"])
+        await pilot.press("escape", "j", "enter")
+        await until(app, pilot, lambda: source.detail_calls == ["jira:PROJ-1", "jira:PROJ-2"])
+        source.gate.set()  # type: ignore[union-attr]
+        await until(app, pilot, lambda: not app.reads.busy("detail"))
+        await pilot.press("q")
+
+    drive(make(source, clock), scenario)
