@@ -37,9 +37,8 @@ PR_STATES = ("open", "closed", "merged", "draft")
 PR_STATE_CELLS = 7  # "unread" is the longest state shown; anything longer is cut
 _WORK_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _PR_NUMBER = (
-    re.compile(r"#(\d+)\s*$"),
-    re.compile(r"/(?:pull|merge_requests)/(\d+)"),
-    re.compile(r"(\d+)\s*$"),
+    re.compile(r"/(?:pull|merge_requests)/(\d+)(?!\d)"),
+    re.compile(r"[/#](\d+)\s*$"),
 )
 
 
