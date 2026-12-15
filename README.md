@@ -223,6 +223,7 @@ ticket-work cron uninstall
 - Tool design guide: [`../awkit-docs/design-guide.md`](../awkit-docs/design-guide.md) ([published](https://github.com/agent-workflow-kit/awkit-docs/blob/main/design-guide.md))
 - This tool's design: [`docs/design.md`](docs/design.md)
 - This tool's interface: [`docs/interface.md`](docs/interface.md)
+- The planned `browse` TUI (1.x): [`docs/design/browse-tui.md`](docs/design/browse-tui.md)
 
 ## License
 
