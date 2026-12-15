@@ -34,6 +34,7 @@ VALID_INVOCATIONS: list[list[str]] = [
     ["resume", "PROJ-1", "--mode", "interactive", "--prompt-file", "-"],
     ["sync"],
     ["sync", "PROJ-1"],
+    ["sync", "--early"],
     ["list"],
     ["list", "--board", "b", "--phase", "working", "--phase", "merged", "--needs-attention"],
     ["list", "--label", "a=b", "--label", "c=d", "--pr", "host/g/p#1", "--all"],

@@ -37,6 +37,21 @@ A missing required tool is exit 12 `tool_missing`, and the message names its ins
 uv tool install git+https://github.com/agent-workflow-kit/ticket-work
 ```
 
+### Early trigger from pr-watch
+
+Cron stays the guaranteed path. If you also run pr-watch, a merged or closed pull request can start `sync` early (the example wires only those two events; `on-opened` and `on-ready` can be wired the same way), with `sync --early` in pr-watch's own hook configuration (ticket-work never reads that file and never calls pr-watch):
+
+```yaml
+hooks:
+  on-merged: [{cmd: "ticket-work sync --early --quiet --actor auto:pr-watch", timeout: 600, async: true}]
+  on-closed: [{cmd: "ticket-work sync --early --quiet --actor auto:pr-watch", timeout: 600, async: true}]
+```
+
+- It is the same `sync`, run unattended: pending confirmations are recorded, never asked, and `--early` refuses a human actor, a KEY and `--dry-run`. The hook payload is never read.
+- A trigger that finds a `sync` running asks it for one more pass and exits 0; any number of triggers cost one extra pass. A trigger that arrives less than `sync.early_min_interval` (default `60s`; `0s` turns it off) after a full `sync` ended exits 0 with `throttled: true` and does nothing; the next cron run covers it.
+- The tools must be on the `PATH` of the pr-watch process (hooks see only absolute `PATH` entries, and `HOME` and `XDG_*` only when absolute), or named in `tools.*`.
+- A hook occupies one of pr-watch's `hooks.concurrency` pool slots and keeps the pr-watch poll process alive until the pool drains, so keep `timeout` close to the expected `sync` duration.
+
 Install the six tools above the same way, then set up each of them (credentials, sites, repositories) as its own README says. ticket-work holds no credentials.
 
 ## Quick start
@@ -62,7 +77,7 @@ ticket-work sync
 ```text
 ticket-work start [KEY] [--auto] [--board B] [--skill S] [--mode interactive|headless] [--sandbox LEVEL] [--dry-run] [--yes]
 ticket-work resume KEY [--mode interactive|headless] [--prompt-file F]
-ticket-work sync [KEY]
+ticket-work sync [KEY | --early]
 ticket-work list [--board B] [--phase P]... [--needs-attention] [--label k=v]... [--pr PR] [--all]
 ticket-work show KEY
 ticket-work stop KEY

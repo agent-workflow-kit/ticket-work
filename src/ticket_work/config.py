@@ -154,6 +154,7 @@ def static_defaults() -> dict[str, Any]:
             "reread_open_after": "1h",
             "pr_idle_after": "14d",
             "call_timeout": "120s",
+            "early_min_interval": "60s",
         },
         "agent": {
             "skill": "ticket-work:implement-ticket",

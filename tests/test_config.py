@@ -56,6 +56,7 @@ def test_no_files_gives_the_documented_defaults() -> None:
     assert data["start"] == {"max_pending": 1, "scan_limit": 5}
     assert data["claim"] == {"ttl": None, "renew_below": 0.5, "orphan_after": "15m"}
     assert data["sync"]["call_timeout"] == "120s"
+    assert data["sync"]["early_min_interval"] == "60s"
     assert data["defaults"] == {"confirm": "ask"}
     assert data["boards"] == {}
 
@@ -325,6 +326,10 @@ def test_bare_off_is_a_yaml_boolean_with_a_hint(conf: Path) -> None:
         ("claim: {renew_below: .inf}\n", "claim.renew_below"),
         ("sync: {call_timeout: 4s}\n", "sync.call_timeout"),
         ("sync: {call_timeout: 31m}\n", "sync.call_timeout"),
+        ("sync: {early_min_interval: 25h}\n", "sync.early_min_interval"),
+        ("sync: {early_min_interval: 1000s}\n", "sync.early_min_interval"),
+        ("sync: {early_min_interval: 1m30s}\n", "sync.early_min_interval"),
+        ("sync: {early_min_interval: -1s}\n", "sync.early_min_interval"),
         ("sync: {overlap: 1hour}\n", "sync.overlap"),
         ("pending: {expiry: 30s}\n", "pending.expiry"),
         ("instance: 'a b'\n", "instance"),

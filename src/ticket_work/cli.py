@@ -214,6 +214,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = command("sync", "read every tool and apply the status map")
     p.add_argument("key", nargs="?", metavar="KEY")
+    p.add_argument(
+        "--early",
+        action="store_true",
+        help="started by an event: unattended, and nothing to do soon after a full run",
+    )
 
     p = command("list", "list work items")
     p.add_argument("--board", metavar="B")
@@ -281,6 +286,11 @@ def _check_combinations(args: argparse.Namespace) -> None:
             raise UsageError("start --auto takes no KEY", "invalid_combination")
         if args.yes:
             raise UsageError("start --auto takes no --yes", "invalid_combination")
+    if args.command == "sync" and args.early:
+        if args.key is not None:
+            raise UsageError("sync --early takes no KEY", "invalid_combination")
+        if args.dry_run:
+            raise UsageError("sync --early takes no --dry-run", "invalid_combination")
     if args.command == "cron":
         if args.action == "uninstall" and (
             args.sync_interval or args.with_start or args.start_interval
@@ -688,7 +698,9 @@ def _sync_command(args: argparse.Namespace) -> int:
     stderr (exit 12, or 1 when only internal failures happened)."""
     services = build_start_services(args, args.context)
     try:
-        request = sync.SyncRequest(key=args.key, dry_run=args.dry_run, yes=args.yes)
+        request = sync.SyncRequest(
+            key=args.key, dry_run=args.dry_run, yes=args.yes, early=args.early
+        )
         with _stop_children_on_signal():
             try:
                 output = sync.Sync(services, request).run()
