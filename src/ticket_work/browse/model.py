@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from .. import query
 from ..sanitize import sanitize_text
 from . import cells, detail
+from . import panel as panels
 from .keys import BINDINGS, binding_for
 
 if TYPE_CHECKING:
@@ -241,6 +242,17 @@ class State:
     changed: set[str] = field(default_factory=set)
     # (items in the store, hidden by the age rule, hidden by the query) of an empty result
     empty: tuple[int, int, int] | None = None
+    # the query in force (parsed from ``query_text``), the ``/`` filter, the retention toggle and
+    # the rows both are applied to: every row the retention rule shows, before the query
+    parsed: query.Query | None = None
+    text_filter: str = ""
+    all_items: bool = False
+    universe: list[Any] | None = None
+    aged_out: int = 0
+    # the open query panel, the open ``/`` input, and the session's applied queries (memory only)
+    panel: panels.Panel | None = None
+    filter_line: panels.Line | None = None
+    history: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.rows = list(self.rows)
@@ -256,9 +268,17 @@ class State:
             return None
         return _row_id(self.rows[self.index])
 
-    def set_rows(self, rows: Sequence[Any], now: datetime) -> None:
+    def set_rows(
+        self,
+        rows: Sequence[Any],
+        now: datetime,
+        *,
+        mark_changed: bool = True,
+        marks_in: set[str] | None = None,
+    ) -> None:
         """Replace the rows (a re-read): the selection stays on the same id while that item is
-        listed, else moves to the nearest row and says so; marks of vanished items are dropped."""
+        listed, else moves to the nearest row and says so; marks of vanished items are dropped
+        (``marks_in``: the ids a mark may stay on, when more items exist than are listed)."""
         before = self.selected_id
         old_index = self.index
         previous: dict[str, Any] = {}
@@ -273,8 +293,12 @@ class State:
             new_id = _row_id(new)
             if new_id is not None:
                 current.setdefault(new_id, new)
-        self.changed = {i for i, r in current.items() if i not in previous or previous[i] != r}
-        self.marks &= current.keys()
+        self.changed = (
+            {i for i, r in current.items() if i not in previous or previous[i] != r}
+            if mark_changed
+            else set()
+        )
+        self.marks &= current.keys() if marks_in is None else marks_in
         if before is not None:
             for position, item in enumerate(self.rows):
                 if _row_id(item) == before:
@@ -288,20 +312,38 @@ class State:
         """A successful read: new rows, the stale mark cleared, the counts of an empty result and,
         once, the answer to ``--focus``. Returns the detail read the open pane needs (none while
         the selected item is unchanged)."""
-        self.set_rows(snapshot.rows, now)
+        if snapshot.universe is None:
+            self.set_rows(snapshot.rows, now)
+        else:
+            try:
+                shown = panels.select_rows(snapshot.universe, self.parsed, self.text_filter, now)
+            except query.QueryError as exc:  # the query costs too much on the new data
+                self.read_failed(exc.reason, now)
+                return []
+            self.universe = list(snapshot.universe)
+            self.aged_out = snapshot.aged_out
+            self.set_rows(shown, now, marks_in=self._universe_ids())
         self.stale = None
         self.read_at = now
         self.clock = now
-        self.empty = (
-            (snapshot.total, snapshot.hidden_by_age, snapshot.hidden_by_query)
-            if not snapshot.rows
-            else None
-        )
+        if self.rows:
+            self.empty = None
+        elif snapshot.universe is None:
+            self.empty = (snapshot.total, snapshot.hidden_by_age, snapshot.hidden_by_query)
+        else:
+            shown_count = len(snapshot.universe)
+            self.empty = (shown_count + snapshot.aged_out, snapshot.aged_out, shown_count)
         effects: list[Effect] = []
         if snapshot.focus is not None and self.focus is not None:
             effects += self._resolve_focus(snapshot.focus)
         if effects:
             return effects
+        return self._pane_effects()
+
+    def _pane_effects(self) -> list[Effect]:
+        """The detail read the open pane needs after the rows changed (none while the selected
+        item is unchanged)."""
+        effects: list[Effect] = []
         if self.pane_open:
             selected = self.selected_id
             if selected is None:
@@ -379,6 +421,12 @@ class State:
             return [Quit("back", ())] if key in ("q", "ctrl+c") else []
         self.status = ""
         self.changed.clear()
+        if key in ("ctrl+q", "ctrl+c"):
+            return [Quit("back", ())]
+        if self.panel is not None:
+            return self._panel_key(key)
+        if self.filter_line is not None:
+            return self._filter_key(key)
         if self.pane_open and not self.help_open and key in SECTION_KEYS:
             self._toggle_section(int(key) - 1)
             return []
@@ -404,11 +452,169 @@ class State:
         elif key == "r":
             return self._reread()
         elif key == "escape":
-            self._close_pane()
+            if self.pane_open:
+                self._close_pane()
+            elif self.text_filter:
+                self.text_filter = ""
+                self.status = "filter cleared"
+                return self._rederive()
+        elif key == "F":
+            self._open_panel()
+        elif key == "/":
+            self.filter_line = panels.Line(panels.FILTER_CAP, self.text_filter)
+        elif key == "a":
+            return self._toggle_retention()
         elif self.pane_open:
             self._scroll_pane(key, self._body_rows(height))
         else:
             self._move(key, self._body_rows(height))
+        return []
+
+    # --- query panel, filter and retention ------------------------------------------------------
+
+    def _at(self) -> datetime:
+        return self.clock or self.now
+
+    def _base(self) -> list[Any]:
+        """The rows a query is evaluated over: everything the retention rule shows."""
+        return self.rows if self.universe is None else self.universe
+
+    def _universe_ids(self) -> set[str]:
+        return {i for i in (_row_id(r) for r in self._base()) if i is not None}
+
+    def _rederive(self) -> list[Effect]:
+        """Show the rows the query and the filter keep, from the rows in memory (nothing is read).
+        A query that costs too much on a row changes nothing and says so."""
+        if self.universe is None:
+            self.universe = list(self.rows)
+        try:
+            shown = panels.select_rows(self.universe, self.parsed, self.text_filter, self._at())
+        except query.QueryError as exc:
+            self.status = f"not applied: {_clean(str(exc), 200)}"
+            return []
+        return self._show(shown)
+
+    def _show(self, shown: list[Any]) -> list[Effect]:
+        """Display ``shown`` (rows chosen from the universe in memory) and say, when it is empty,
+        how many items the query or filter hid and how many the age rule did."""
+        assert self.universe is not None
+        self.set_rows(shown, self.now, mark_changed=False, marks_in=self._universe_ids())
+        hidden = len(self.universe)
+        self.empty = None if shown else (hidden + self.aged_out, self.aged_out, hidden)
+        return self._pane_effects()
+
+    def _toggle_retention(self) -> list[Effect]:
+        self.all_items = not self.all_items
+        self.status = (
+            "showing finished items too"
+            if self.all_items
+            else "hiding finished items older than 24 hours"
+        )
+        return [ReadRows()]
+
+    def _open_panel(self) -> None:
+        opened = panels.Panel(panels.Line(panels.LINE_CAP, self.query_text or ""), self.history)
+        opened.recompute(self._base(), self._at())
+        self.panel = opened
+
+    def _panel_key(self, key: str) -> list[Effect]:
+        panel = self.panel
+        assert panel is not None
+        before = panel.line.text
+        if key == "escape":
+            self.panel = None
+            return []
+        if key == "enter":
+            return self._apply_panel(panel)
+        if key == "tab":
+            panel.focus = "presets" if panel.focus == "line" else "line"
+            return []
+        if key == "ctrl+u":
+            panel.line.clear()
+            panel.recall = None
+        elif panel.focus == "presets":
+            self._preset_key(panel, key)
+        elif key == "backspace":
+            panel.line.backspace()
+            panel.recall = None
+        elif key in ("up", "down"):
+            panel.step_history(older=key == "up")
+        elif key == "space" or len(key) == 1:
+            panel.line.insert(" " if key == "space" else key)
+            panel.recall = None
+        if panel.line.text != before:
+            panel.note = ""
+            panel.recompute(self._base(), self._at())
+        return []
+
+    @staticmethod
+    def _preset_key(panel: panels.Panel, key: str) -> None:
+        for number, _name, term in panels.PRESETS:
+            if key == number:
+                toggled = panels.toggle_term(panel.line.text, term)
+                if toggled is None:
+                    panel.note = "the line would be longer than the query limit"
+                else:
+                    panel.line.text = toggled
+                    panel.recall = None
+
+    def _apply_panel(self, panel: panels.Panel) -> list[Effect]:
+        """Apply the line when it is a valid query that the rows in memory can evaluate; otherwise
+        the panel stays open with the error and the displayed list does not change."""
+        text = panel.line.text
+        panel.recompute(self._base(), self._at())
+        shown = panel.shown
+        if shown.error is not None:
+            return []
+        if self.universe is None:
+            self.universe = list(self.rows)
+        try:
+            rows = panels.select_rows(self.universe, shown.parsed, self.text_filter, self._at())
+        except query.QueryError as exc:
+            panel.shown = panels.Preview(total=len(self.universe), error=exc)
+            return []
+        self.parsed = shown.parsed
+        self.query_text = text if text.strip() else None
+        panels.remember(self.history, text)
+        self.panel = None
+        effects = self._show(rows)
+        self.status = f"query applied: {_count(len(rows))}" if self.parsed else "query cleared"
+        return effects
+
+    def _filter_key(self, key: str) -> list[Effect]:
+        line = self.filter_line
+        assert line is not None
+        if key == "enter":
+            self.filter_line = None
+            return []
+        if key == "escape":
+            self.filter_line = None
+            self.text_filter = ""
+            return self._rederive()
+        before = line.text
+        if key == "backspace":
+            line.backspace()
+        elif key == "ctrl+u":
+            line.clear()
+        elif key == "space" or len(key) == 1:
+            line.insert(" " if key == "space" else key)
+        if line.text == before:
+            return []
+        self.text_filter = line.text
+        return self._rederive()
+
+    def paste(self, text: str) -> list[Effect]:
+        """Pasted text (a bracketed paste): plain characters for the open line or filter, with
+        every control character dropped; ignored when neither is open."""
+        if self.panel is not None and self.panel.focus == "line":
+            self.panel.line.insert(text)
+            self.panel.recall = None
+            self.panel.note = ""
+            self.panel.recompute(self._base(), self._at())
+        elif self.filter_line is not None:
+            self.filter_line.insert(text)
+            self.text_filter = self.filter_line.text
+            return self._rederive()
         return []
 
     def _toggle_pane(self) -> list[Effect]:
@@ -537,6 +743,8 @@ class State:
             return Screen([cells.cut(TOO_SMALL, width)], None)
         if self.help_open:
             return Screen(self._help(width, height), None)
+        if self.panel is not None:
+            return Screen(self._panel_view(width, height), None)
         return self._list(width, height)
 
     def _frame(
@@ -559,6 +767,12 @@ class State:
         if self.stale is not None:
             parts.append(f"[stale: {self.stale[0]}]")  # first, so a cut keeps it
         parts.append(_count(len(self.rows)))
+        if self.all_items:
+            parts.append("[all items]")
+        if self.parsed is not None:
+            parts.append("[query]")
+        if self.text_filter:
+            parts.append(f"[filter: {cells.cut(_clean(self.text_filter, 40), 24)}]")
         if self.marks:
             parts.append(f"{len(self.marks)} marked")
         if self.stale is not None:
@@ -568,12 +782,15 @@ class State:
         return "  ".join(parts)
 
     def _footer(self) -> str:
+        if self.filter_line is not None:
+            return "enter keeps the filter  escape clears it  ctrl+u empties the line"
         if self.pane_open:
             hints = ["esc close", "1-5 sections", "j k pgup pgdn scroll", "r refresh", "q quit"]
         else:
             hints = ["q quit", "? help", "j k move", "enter detail", "space mark", "r refresh"]
             if self.has_result_file:
                 hints.append("o open")
+            hints += ["F query", "/ filter", "a all"]
         return "  ".join(hints)
 
     def _columns(self, width: int) -> list[tuple[str, int]]:
@@ -618,15 +835,18 @@ class State:
         total, by_age, by_query = self.empty
         if total == 0:
             return EMPTY_STORE
+        suffix = f" - filter: {_clean(self.text_filter)}" if self.text_filter else ""
         message = (
             f"{by_query} items hidden by the query and {by_age} by the age rule "
             "(`a` shows finished items)"
         )
         if self.query_text:
             message += f" - query: {_clean(self.query_text)}"
-        return message
+        return message + suffix
 
     def _status_text(self) -> str:
+        if self.filter_line is not None:
+            return "/" + _clean(self.filter_line.text, panels.FILTER_CAP) + "_"
         if self.status:
             return _clean(self.status, 300)
         parts: list[str] = []
@@ -748,6 +968,50 @@ class State:
         out = [head, *window]
         out += [""] * (height - len(out))
         return [cells.cut(line, width) for line in out]
+
+    # --- the query panel ------------------------------------------------------------------------
+
+    def _panel_view(self, width: int, height: int) -> list[str]:
+        panel = self.panel
+        assert panel is not None
+        text = panel.line.text
+        shown = panel.shown
+        room = max(1, width - 3)
+        line = "> " + cells.cut(_clean(text, panels.LINE_CAP), room, left=True) + "_"
+        fits = cells.cell_len(text) <= room
+        problem = ""
+        pointer = ""
+        if shown.error is not None:
+            position = shown.error.position
+            problem = f"error: {_clean(str(shown.error), 300)}"
+            if position is not None:
+                pointer = f"at position {position}"
+                if fits and 0 <= position <= len(text):
+                    pointer = " " * (2 + cells.cell_len(text[:position])) + "^ " + pointer
+        elif panel.note:
+            problem = _clean(panel.note, 200)
+        if shown.error is not None:
+            counts = f"{shown.total} items in memory; nothing is applied until the line is valid"
+        elif not text.strip():
+            counts = f"no query: all {shown.total} items (enter applies, ctrl+u clears)"
+        else:
+            counts = (
+                f"{shown.matching} of {shown.total} items match; "
+                f"{shown.undecided} undecided (not shown)"
+            )
+        body = [line, problem, pointer, counts]
+        pointing = ">" if panel.focus == "presets" else " "  # tab moves the keys 1-4 to the presets
+        for number, name, term in panels.PRESETS:
+            mark = "x" if panels.has_term(text, term) else " "
+            body.append(f"{pointing} [{mark}] {number} {name}: {_clean(term, 80)}")
+        body.append("session queries (up, down in the line):")
+        body += [f"  {_clean(h, 200)}" for h in reversed(panel.history[-5:])]
+        header = "ticket-work browse - Query (enter applies, escape cancels)"
+        footer = "tab presets (1-4)  up down session queries  ctrl+u clears  enter applies"
+        room_rows = max(0, height - 2)
+        shown_rows = body[:room_rows]
+        shown_rows += [""] * (room_rows - len(shown_rows))
+        return [cells.cut(row, width) for row in [header, *shown_rows, footer]]
 
     # --- help -----------------------------------------------------------------------------------
 

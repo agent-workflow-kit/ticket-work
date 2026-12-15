@@ -158,3 +158,63 @@ def test_a_vanished_item_has_no_detail_and_no_store_has_none() -> None:
     with open_store() as store:
         add_item(store, "s:K-1")
     assert source.read_detail(Context(), "s:K-9") is None
+
+
+# --- the universe the screen evaluates its own query over (stage 5) ------------------------------
+
+
+def seed_ages() -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1", phase="working")
+        add_item(store, "s:K-2", phase="in_review")
+        add_finished(store, "s:K-3", "merged")
+        add_finished(store, "s:K-4", "stopped")
+
+
+def test_the_snapshot_carries_the_universe_before_the_query_and_the_aged_out_count() -> None:
+    seed_ages()
+    parsed = query.parse("phase = 'working'")
+    snapshot = source.read_snapshot(Context(), parsed)
+    assert [r["id"] for r in snapshot.rows] == ["s:K-1"]
+    assert snapshot.universe == source.read_rows(Context(), None)
+    assert {r["id"] for r in snapshot.universe or []} == {"s:K-1", "s:K-2"}
+    assert snapshot.aged_out == 2
+    assert snapshot.rows == source.read_rows(Context(), parsed)  # the same rows ``list`` shows
+
+
+def test_all_items_puts_the_finished_items_in_the_universe_and_nothing_is_aged_out() -> None:
+    seed_ages()
+    snapshot = source.read_snapshot(Context(), None, all_items=True)
+    assert {r["id"] for r in snapshot.universe or []} == {"s:K-1", "s:K-2", "s:K-3", "s:K-4"}
+    assert snapshot.aged_out == 0
+    assert snapshot.rows == snapshot.universe
+
+
+def test_the_universe_of_a_missing_store_is_empty() -> None:
+    snapshot = source.read_snapshot(Context(), None)
+    assert snapshot.universe == [] and snapshot.aged_out == 0
+
+
+def test_a_query_that_costs_too_much_still_raises_from_the_snapshot() -> None:
+    seed_ages()
+    heavy = query.parse(" OR ".join(["title LIKE '%aaaaaaaab'"] * 37))
+    with open_store() as store:
+        store.conn.execute("UPDATE work_items SET title = ?", ("a" * 600,))
+    with pytest.raises(query.QueryError) as caught:
+        source.read_snapshot(Context(), heavy)
+    assert caught.value.reason == "too_expensive"
+    assert source.read_snapshot(Context(), None).universe  # the screen's own read has no query
+
+
+def test_count_hidden_by_age_equals_what_list_hides() -> None:
+    from ticket_work import readside
+
+    seed_ages()
+    with open_store() as store:
+        everything = len(readside.list_summaries(store, None, all_items=True))
+        visible = len(readside.list_summaries(store, None))
+        assert readside.count_hidden_by_age(store) == everything - visible == 2
+
+
+def test_settings_start_with_the_age_rule_on() -> None:
+    assert source.Settings().all_items is False

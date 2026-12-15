@@ -21,6 +21,8 @@ from tests.test_readside import seed_mixed
 
 require_textual()
 
+from textual import events  # noqa: E402
+
 from ticket_work import store as store_module  # noqa: E402
 from ticket_work.browse import app as browse_app  # noqa: E402
 from ticket_work.browse import keys, source  # noqa: E402
@@ -122,6 +124,26 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
                 for key in every_key():
                     await pilot.press(key)
                     await settle(pilot)
+                    if app.model.panel is not None or app.model.filter_line is not None:
+                        await pilot.press("escape")  # leave the panel or the filter line open
+                        await settle(pilot)
+            # the panel keys by hand: apply a query, lift and restore the retention rule, filter,
+            # a preset, a history walk, a paste, then clear everything
+            await pilot.press("F", "1", "tab", "1", "tab", "enter")  # preset on, off, apply ""
+            await settle(pilot)
+            await pilot.press("F", *"pending > 0 AND", "enter")  # an error: nothing is applied
+            await pilot.press("ctrl+u", "up", "escape")
+            await pilot.press("F", *"needs_attention", "enter")
+            await settle(pilot)
+            await pilot.press("a")
+            await settle(pilot)
+            await pilot.press("a")
+            await settle(pilot)
+            app.post_message(events.Paste("title\x1b[2J = 'x'\n"))
+            await pilot.press("/", *"K-", "enter")
+            await settle(pilot)
+            await pilot.press("escape", "F", "ctrl+u", "enter")  # clear the filter, then the query
+            await settle(pilot)
             await pilot.press("enter")  # open the pane on the current item, read the detail
             await settle(pilot)
             await pilot.press("r")

@@ -618,6 +618,18 @@ def list_summaries(
     return _list(store, flags, parsed)
 
 
+def count_hidden_by_age(store: Store) -> int:
+    """How many items the age rule of ``list`` hides (finished more than 24 hours ago, no
+    attention, no outstanding cleanup), counted without building their summaries."""
+    conn = store.conn
+    cutoff = durations.format_ts(durations.now() - RETAIN_AFTER)
+    return sum(
+        1
+        for row in _rows(conn, f"SELECT {_ITEM_COLUMNS} FROM work_items")
+        if _hidden_by_age(row, _attention(conn, row["id"]), cutoff)
+    )
+
+
 def _line(value: object) -> str:
     return sanitize_text("" if value is None else str(value))
 

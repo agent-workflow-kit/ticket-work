@@ -78,19 +78,20 @@ def _without_terminal_size_variables() -> Iterator[None]:
         os.environ.update(saved)
 
 
-def _read(plan: Plan) -> tuple[source.Snapshot, str | None, str | None]:
+def _read(plan: Plan) -> tuple[source.Snapshot, str | None, str | None, query.Query | None]:
     """The first read (the read path of ``list``, with the preflight's query, and the lookup of
     ``--focus``), the status warning and the focus the screen is left to apply. A query that costs
     too much on the stored rows is shown, not fatal: the screen opens empty, and ``--focus``,
-    which that read never looked up, is dropped with a word about it."""
+    which that read never looked up, is dropped with a word about it. The query is returned too:
+    None when it was not applied."""
     try:
         snapshot = source.read_snapshot(plan.context, plan.query, focus=plan.focus)
-        return snapshot, plan.warning, plan.focus
+        return snapshot, plan.warning, plan.focus, plan.query
     except query.QueryError as exc:
         message = f"the query was not applied: {exc}"
         if plan.focus is not None:
             message += "; --focus not applied: query failed"
-        return source.Snapshot([]), sanitize_text(message), None
+        return source.Snapshot([]), sanitize_text(message), None, None
 
 
 def _report_stuck_reads() -> None:
@@ -117,7 +118,8 @@ def _run(plan: Plan, stuck: list[bool]) -> int:
 
     interrupt = Interrupt()
     try:
-        snapshot, warning, focus = _read(plan)
+        snapshot, warning, focus, parsed = _read(plan)
+        settings = source.Settings()
         directory = state_dir_path()
         with _stderr_on_the_terminal(), _without_terminal_size_variables():
             app = BrowseApp(  # Textual reads the size variables here
@@ -126,9 +128,15 @@ def _run(plan: Plan, stuck: list[bool]) -> int:
                 snapshot=snapshot,
                 now=datetime.now(UTC),
                 query_text=plan.query_text,
+                parsed=parsed,
+                settings=settings,
                 has_result_file=plan.result_file is not None,
                 focus=focus,
-                reader=lambda: source.read_snapshot(plan.context, plan.query),
+                # no query here: the screen evaluates it over the rows in memory (so a query typed
+                # in the panel needs no read), and ``a`` is read from the settings
+                reader=lambda: source.read_snapshot(
+                    plan.context, None, all_items=settings.all_items
+                ),
                 detail_reader=lambda work_id: source.read_detail(plan.context, work_id),
                 refresh_seconds=plan.refresh_seconds,
                 stat=lambda: refresh.stat_signature(directory),

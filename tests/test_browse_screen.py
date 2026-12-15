@@ -373,3 +373,45 @@ def test_a_joined_worker_prints_nothing(
     install_app(monkeypatch, lambda app: None)
     assert screen.run(plan()) == 0
     assert capsys.readouterr().err == ""
+
+
+def test_the_reader_reads_the_retention_setting_and_no_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made = install_app(monkeypatch, lambda app: None)
+    seen: list[tuple[Any, Any]] = []
+
+    def record(context: Any, parsed: Any, **kw: Any) -> Any:
+        seen.append((parsed, kw.get("all_items")))
+        return screen.source.Snapshot(ROWS)
+
+    monkeypatch.setattr(screen.source, "read_snapshot", record)
+    assert screen.run(plan()) == 0
+    kwargs = made[0].kwargs
+    settings = kwargs["settings"]
+    assert settings.all_items is False
+    kwargs["reader"]()
+    settings.all_items = True  # what the app does on ``a``, before it starts a read
+    kwargs["reader"]()
+    assert seen[1:] == [(None, False), (None, True)]  # the screen evaluates the query itself
+
+
+def test_the_parsed_query_reaches_the_app_unless_it_was_not_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    from ticket_work import query
+
+    made = install_app(monkeypatch, lambda app: None)
+    parsed = query.parse("phase = 'working'")
+    wanted = dataclasses.replace(plan(), query=parsed, query_text="phase = 'working'")
+    assert screen.run(wanted) == 0
+    assert made[0].kwargs["parsed"] is parsed
+
+    def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
+        raise query.QueryError("too_expensive", "x")
+
+    monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
+    assert screen.run(wanted) == 0
+    assert made[1].kwargs["parsed"] is None  # a query that was not applied is not kept
