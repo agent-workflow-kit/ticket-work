@@ -7,9 +7,13 @@ case where the read path writes, and only the migration. Needs the extra (run in
 from __future__ import annotations
 
 import asyncio
+import builtins
+import contextlib
+import io
 import sqlite3
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +24,8 @@ from tests.storefix import INSTANCE, add_event, open_store, setup_environment, s
 from tests.test_readside import seed_mixed
 
 require_textual()
+
+from textual import events  # noqa: E402
 
 from ticket_work import store as store_module  # noqa: E402
 from ticket_work.browse import app as browse_app  # noqa: E402
@@ -41,8 +47,16 @@ class Context:
 
 
 @pytest.fixture(autouse=True)
-def environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The fixed instance and clock, and a private working and temporary directory (the home
+    directory is the suite's private one) that the tests watch: a file written in any of them
+    would be a history write."""
     setup_environment(monkeypatch)
+    for name in ("cwd", "tmp"):
+        (tmp_path / "watched" / name).mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "watched" / "tmp"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "watched" / "tmp"))
+    monkeypatch.chdir(tmp_path / "watched" / "cwd")
 
 
 def files_of(root: Path) -> dict[str, bytes | None]:
@@ -96,13 +110,37 @@ def every_key() -> list[str]:
     return [*names, *"0123456789", "x", "tab", "ctrl+x", "f1", "delete", "backspace"]
 
 
+@contextlib.contextmanager
+def no_writes_through_python() -> Iterator[list[str]]:
+    """Make every ``open`` for writing fail while the session runs and list the attempts, so a
+    history file anywhere (the home directory, the working directory, the temporary directory) is
+    caught, not only one in the state or configuration directory. SQLite writes in C and is
+    covered by the dumps."""
+    attempts: list[str] = []
+    real_open = builtins.open
+
+    def guarded(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(mode, str) and any(c in mode for c in "wax+"):
+            attempts.append(f"{file!s} ({mode})")
+            raise PermissionError("browse must not write")
+        return real_open(file, mode, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(builtins, "open", guarded)
+        patch.setattr(io, "open", guarded)
+        yield attempts
+
+
 def session(timeout: float = 120) -> browse_app.BrowseApp:
-    """Press every key against the real read path, then a refresh, then quit."""
+    """Press every key against the real read path (``a`` reads with the retention setting, as
+    ``screen.run`` wires it), then a refresh, then quit."""
     context = Context()
+    settings = source.Settings()
     app = browse_app.BrowseApp(
         Interrupt(),
         snapshot=source.read_snapshot(context, None),
-        reader=lambda: source.read_snapshot(context, None),
+        settings=settings,
+        reader=lambda: source.read_snapshot(context, None, all_items=settings.all_items),
         detail_reader=lambda work_id: source.read_detail(context, work_id),
     )
 
@@ -122,13 +160,35 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
                 for key in every_key():
                     await pilot.press(key)
                     await settle(pilot)
+                    if app.model.panel is not None or app.model.filter_line is not None:
+                        await pilot.press("escape")  # leave the panel or the filter line open
+                        await settle(pilot)
+            # the panel keys by hand: apply a query, lift and restore the retention rule, filter,
+            # a preset, a history walk, a paste, then clear everything
+            await pilot.press("F", "1", "tab", "1", "tab", "enter")  # preset on, off, apply ""
+            await settle(pilot)
+            await pilot.press("F", *"pending > 0 AND", "enter")  # an error: nothing is applied
+            await pilot.press("ctrl+u", "up", "escape")
+            await pilot.press("F", *"needs_attention", "enter")
+            await settle(pilot)
+            await pilot.press("a")
+            await settle(pilot)
+            await pilot.press("a")
+            await settle(pilot)
+            app.post_message(events.Paste("title\x1b[2J = 'x'\n"))
+            await pilot.press("/", *"K-", "enter")
+            await settle(pilot)
+            await pilot.press("escape", "F", "ctrl+u", "enter")  # clear the filter, then the query
+            await settle(pilot)
             await pilot.press("enter")  # open the pane on the current item, read the detail
             await settle(pilot)
             await pilot.press("r")
             await settle(pilot)
             await pilot.press("q")
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=300))
+    with no_writes_through_python() as attempts:
+        asyncio.run(asyncio.wait_for(scenario(), timeout=300))
+    assert attempts == []  # no file was opened for writing by the session
     return app
 
 
@@ -136,8 +196,12 @@ def test_b2_read_only_session(tmp_path: Path) -> None:
     directory, config = populate(tmp_path)
     before_state, before_config = files_of(directory), files_of(config)
     before_dump = dump(directory / "state.db")
+    home = files_of(tmp_path / "home")
+    watched = files_of(tmp_path / "watched")  # the working and temporary directories
     app = session()
     assert app.return_code == 0 and app.reads.alive == 0
+    assert files_of(tmp_path / "watched") == watched == {}
+    assert files_of(tmp_path / "home") == home == {}
     after_state = files_of(directory)
     new = set(after_state) - set(before_state)
     assert new <= SIDE_FILES, new  # no new file but the WAL and the shared-memory file

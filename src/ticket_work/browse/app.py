@@ -22,11 +22,12 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.widgets import Static
 
+from .. import query
 from .interrupt import Interrupt
 from .model import Effect, Quit, ReadDetail, ReadRows, State
 from .reads import Reads, Result
 from .refresh import Refresher, Signature
-from .source import Snapshot
+from .source import Settings, Snapshot
 
 POLL_SECONDS = 0.1
 KEY_NAMES = {"pageup": "pgup", "pagedown": "pgdn"}
@@ -58,6 +59,8 @@ class BrowseApp(App[None]):
         rows: Sequence[Any] = (),
         now: datetime | None = None,
         query_text: str | None = None,
+        parsed: query.Query | None = None,
+        settings: Settings | None = None,
         has_result_file: bool = False,
         snapshot: Snapshot | None = None,
         focus: str | None = None,
@@ -78,6 +81,7 @@ class BrowseApp(App[None]):
             list(snapshot.rows if snapshot is not None else rows),
             now=started,
             query_text=query_text,
+            parsed=parsed,
             warning=warning,
             has_result_file=has_result_file,
             focus=focus,
@@ -86,6 +90,9 @@ class BrowseApp(App[None]):
         if snapshot is not None:
             self._start_effects = self.model.apply_snapshot(snapshot, started)
         self._reader = reader
+        self._settings = settings  # what a read depends on besides the store (the toggle ``a``)
+        self._rows_key: str | None = None  # the retention a list read in flight was made with
+        self._reread = False  # a read is wanted again once the one in flight is collected
         self._detail_reader = detail_reader
         self.reads = Reads()
         self.refresher = Refresher(refresh_seconds, stat or (lambda: (None, None)))
@@ -142,6 +149,13 @@ class BrowseApp(App[None]):
         event.stop()
         self.press(key_name(event))
 
+    def on_paste(self, event: events.Paste) -> None:
+        """A bracketed paste is plain text for the open line or filter (control characters are
+        dropped by the model) and nothing otherwise; no escape sequence is ever interpreted."""
+        event.stop()
+        self.dispatch(self.model.paste(event.text))
+        self.draw()
+
     def action_press(self, key: str) -> None:
         self.press(key)
 
@@ -166,11 +180,22 @@ class BrowseApp(App[None]):
 
     # --- reads ----------------------------------------------------------------------------------
 
+    @property
+    def _retention_key(self) -> str:
+        return "all" if self.model.all_items else "age"
+
     def start_rows_read(self) -> None:
-        if self._reader is None or self.reads.busy("rows"):
+        if self._reader is None:
+            return
+        if self.reads.busy("rows"):
+            # the one in flight answers for the other setting, or it does not (a toggled back)
+            self._reread = self._rows_key != self._retention_key
             return
         self.refresher.begin_read(self._clock())
-        self.reads.submit("rows", self._reader)
+        if self._settings is not None:
+            self._settings.all_items = self.model.all_items  # set here, read when the worker starts
+        self._rows_key = self._retention_key
+        self.reads.submit("rows", self._reader, key=self._rows_key)
 
     def start_detail_read(self, work_id: str) -> None:
         reader = self._detail_reader
@@ -185,15 +210,22 @@ class BrowseApp(App[None]):
         """Apply the answers the worker has produced (called by the timer, never by a thread)."""
         for result in self.reads.poll():
             self.apply(result)
+        if self._reread and not self.reads.busy("rows"):
+            self._reread = False
+            self.start_rows_read()
 
     def apply(self, result: Result) -> None:
         if result.kind == "rows":
-            if result.error is not None:
+            if result.key != self._retention_key:  # made for a setting that has changed since
+                self._reread = True
+            elif result.error is not None:
                 self.model.read_failed(result.error, self._wall())
                 self.refresher.read_failed()
             else:
                 self.refresher.read_succeeded()
                 self.dispatch(self.model.apply_snapshot(result.value, self._wall()))
+                if self.model.stale is not None:  # the rows arrived but the query cost too much
+                    self.refresher.read_failed()
         elif result.key is not None:
             gone = result.error is None and result.value is None
             self.model.apply_detail(result.key, result.value, result.error, gone=gone)
