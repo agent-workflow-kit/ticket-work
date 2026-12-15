@@ -1304,13 +1304,24 @@ class State:
         wrapped = [_wrap(text, width) for text in dialog.lines]
         before = [row for piece in wrapped[:start] for row in piece]
         clipped = [row for piece in wrapped[start:end] for row in piece]
-        after = [row for piece in wrapped[end:] for row in piece]
+        footer = self._DIALOG_FOOTERS.get(dialog.kind, "")
+        tail = wrapped[end:]
+        if tail and " ".join(dialog.lines[-1].split()) == " ".join(footer.split()):
+            tail = tail[:-1]  # the footer already shows this hint: show it once
+        after = [row for piece in tail for row in piece]
         if dialog.kind == "box" and dialog.line is not None:
             shown = _clean(dialog.line.text, panels.LINE_CAP * 4)
             after.append("> " + cells.cut(shown, max(1, width - 3), left=True) + "_")
         if dialog.note:
             after += _wrap(_clean(dialog.note, 300), width)
         room = max(0, height - 2)
+        after = after[max(0, len(after) - max(0, room - (1 if clipped else 0))) :]
+        need = 1 if clipped else 0  # one plan row, or a "... n more" row, always stays
+        allowed = max(0, room - len(after) - need)
+        if len(before) > allowed:  # the command gives way before the plan or contacts do
+            before = before[:allowed]
+            if before:
+                before[-1] = cells.cut(before[-1], max(1, width - 1)) + "…"
         space = room - len(before) - len(after)
         if len(clipped) > space:  # only the variable lines give way: the rest is always shown
             keep = max(0, space - 1)
@@ -1319,7 +1330,7 @@ class State:
         body = [*before, *clipped, *after]
         rows = body[:room]
         rows += [""] * (room - len(rows))
-        frame = [dialog.title, *rows, self._DIALOG_FOOTERS.get(dialog.kind, "")]
+        frame = [dialog.title, *rows, footer]
         return [cells.cut(line, width) for line in frame]
 
     # --- the query panel ------------------------------------------------------------------------

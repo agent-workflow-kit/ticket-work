@@ -566,6 +566,22 @@ def test_a_long_plan_is_clipped_but_the_command_contacts_and_hint_stay(
     assert len(lines) == size[1] and all(model.cells.cell_len(x) <= size[0] for x in lines)
 
 
+def test_a_long_command_gives_way_before_the_plan_does() -> None:
+    forward = Forward(
+        actor="human:alex",
+        config_path="/home/user/.config/ticket-work/" + "d" * 70 + "/config.toml",
+        decision_ids=("d1", "d2"),
+    )
+    state, clock = make(forward=forward)
+    prune_dialog(state, clock, 20)
+    lines = state.view((40, 10))
+    text = "\n".join(lines)
+    assert "warning agent_left" in text or " more" in text, text
+    assert "contacts:" in text, text
+    assert text.count("y runs it") == 1, text
+    assert len(lines) == 10 and all(model.cells.cell_len(x) <= 40 for x in lines)
+
+
 def test_a_short_plan_is_shown_whole_without_a_more_line() -> None:
     state, clock = make()
     prune_dialog(state, clock, 2)
