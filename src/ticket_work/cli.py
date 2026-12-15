@@ -671,13 +671,22 @@ def _resume_command(args: argparse.Namespace) -> int:
 HANDLERS["resume"] = _resume_command
 
 
+def _no_store(key: str, args: argparse.Namespace) -> int:
+    """A command on an existing store when there is none: a value that is not a key is exit 2
+    (a refusal printed here, never a traceback), any other key is exit 10."""
+    try:
+        readside.parse_typed_key(key)
+    except readside.CommandError as exc:
+        return _print_failure(exc, as_json=args.json)
+    return _print_failure(readside.not_found("work item"), as_json=args.json)
+
+
 def _stop_command(args: argparse.Namespace) -> int:
     """``stop KEY``: a command on an existing store (nothing is created)."""
     services = build_start_services(args, args.context, create=False)
     try:
         if services.store is None:
-            readside.parse_typed_key(args.key)  # a value that is not a key is exit 2, not exit 10
-            return _print_failure(readside.not_found("work item"), as_json=args.json)
+            return _no_store(args.key, args)
         request = stop.StopRequest(
             key=args.key, dry_run=args.dry_run, yes=args.yes, config_path=args.config
         )
@@ -695,8 +704,7 @@ def _link_command(args: argparse.Namespace) -> int:
     services = build_start_services(args, args.context, create=False)
     try:
         if services.store is None:
-            readside.parse_typed_key(args.key)  # a value that is not a key is exit 2, not exit 10
-            return _print_failure(readside.not_found("work item"), as_json=args.json)
+            return _no_store(args.key, args)
         request = linkcmd.LinkRequest(key=args.key, pr=args.pr, dry_run=args.dry_run)
         runner = linkcmd.Link if args.command == "link" else linkcmd.Unlink
         return _run_runner(lambda: runner(services, request).run(), args)

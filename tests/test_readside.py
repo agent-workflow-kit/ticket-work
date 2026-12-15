@@ -310,7 +310,7 @@ def seed_show() -> None:
         )
         add_link(store, "s:K-1", "p1", state="linked", repo_display="host/o/r")
         store.conn.execute("UPDATE links SET facts = ? WHERE pr_id = 'p1'", (json.dumps(FACTS),))
-        add_pending(store, "s:K-1", "pd-aaaaaaaa")
+        add_pending(store, "s:K-1", "pd-aaaaaaaa", expires="2026-12-14T10:00:00Z")  # fixed: golden
         add_pending(store, "s:K-1", "pd-bbbbbbbb", expires="2026-12-01T00:00:00Z")
         add_pending(store, "s:K-1", "pd-cccccccc", status="confirmed")
         for n in range(25):
@@ -416,7 +416,7 @@ def test_show_text_sanitizes_every_untrusted_field(capsys: pytest.CaptureFixture
             agent=json.dumps({"id": f"a{hostile}", "status": "live", "needs_attention": None}),
         )
         add_link(store, "s:K-1", "p1", url=f"https://host/o/r/pull/1{hostile}")
-        add_pending(store, "s:K-1", summary=f"s{hostile}")
+        add_pending(store, "s:K-1", summary=f"s{hostile}", expires="2026-12-14T10:00:00Z")  # golden
         add_event(store, "s:K-1", "pr_opened", f"k{hostile}", RECENT, reason=None)
     code, text, err = run(capsys, "show", "K-1", json_mode=False)
     assert code == 0 and err == ""
