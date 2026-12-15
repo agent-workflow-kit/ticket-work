@@ -7,9 +7,13 @@ case where the read path writes, and only the migration. Needs the extra (run in
 from __future__ import annotations
 
 import asyncio
+import builtins
+import contextlib
+import io
 import sqlite3
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -43,8 +47,16 @@ class Context:
 
 
 @pytest.fixture(autouse=True)
-def environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The fixed instance and clock, and a private working and temporary directory (the home
+    directory is the suite's private one) that the tests watch: a file written in any of them
+    would be a history write."""
     setup_environment(monkeypatch)
+    for name in ("cwd", "tmp"):
+        (tmp_path / "watched" / name).mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "watched" / "tmp"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "watched" / "tmp"))
+    monkeypatch.chdir(tmp_path / "watched" / "cwd")
 
 
 def files_of(root: Path) -> dict[str, bytes | None]:
@@ -98,13 +110,40 @@ def every_key() -> list[str]:
     return [*names, *"0123456789", "x", "tab", "ctrl+x", "f1", "delete", "backspace"]
 
 
+@contextlib.contextmanager
+def no_writes_through_python() -> Iterator[list[str]]:
+    """Make every ``open`` for writing fail while the session runs and list the attempts, so a
+    history file anywhere (the home directory, the working directory, the temporary directory) is
+    caught, not only one in the state or configuration directory. SQLite writes in C and is
+    covered by the dumps."""
+    attempts: list[str] = []
+    real_open = builtins.open
+
+    def guarded(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(mode, str) and any(c in mode for c in "wax+"):
+            attempts.append(f"{file!s} ({mode})")
+            raise PermissionError("browse must not write")
+        return real_open(file, mode, *args, **kwargs)
+
+    builtins.open = guarded  # type: ignore[assignment]
+    io.open = guarded  # type: ignore[assignment]
+    try:
+        yield attempts
+    finally:
+        builtins.open = real_open
+        io.open = real_open
+
+
 def session(timeout: float = 120) -> browse_app.BrowseApp:
-    """Press every key against the real read path, then a refresh, then quit."""
+    """Press every key against the real read path (``a`` reads with the retention setting, as
+    ``screen.run`` wires it), then a refresh, then quit."""
     context = Context()
+    settings = source.Settings()
     app = browse_app.BrowseApp(
         Interrupt(),
         snapshot=source.read_snapshot(context, None),
-        reader=lambda: source.read_snapshot(context, None),
+        settings=settings,
+        reader=lambda: source.read_snapshot(context, None, all_items=settings.all_items),
         detail_reader=lambda work_id: source.read_detail(context, work_id),
     )
 
@@ -150,7 +189,9 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
             await settle(pilot)
             await pilot.press("q")
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=300))
+    with no_writes_through_python() as attempts:
+        asyncio.run(asyncio.wait_for(scenario(), timeout=300))
+    assert attempts == []  # no file was opened for writing by the session
     return app
 
 
@@ -158,8 +199,12 @@ def test_b2_read_only_session(tmp_path: Path) -> None:
     directory, config = populate(tmp_path)
     before_state, before_config = files_of(directory), files_of(config)
     before_dump = dump(directory / "state.db")
+    home = files_of(tmp_path / "home")
+    watched = files_of(tmp_path / "watched")  # the working and temporary directories
     app = session()
     assert app.return_code == 0 and app.reads.alive == 0
+    assert files_of(tmp_path / "watched") == watched == {}
+    assert files_of(tmp_path / "home") == home == {}
     after_state = files_of(directory)
     new = set(after_state) - set(before_state)
     assert new <= SIDE_FILES, new  # no new file but the WAL and the shared-memory file

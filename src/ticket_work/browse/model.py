@@ -323,6 +323,8 @@ class State:
             self.universe = list(snapshot.universe)
             self.aged_out = snapshot.aged_out
             self.set_rows(shown, now, marks_in=self._universe_ids())
+        if self.panel is not None:  # the counts of an open panel follow the new rows
+            self.panel.recompute(self._base(), now)
         self.stale = None
         self.read_at = now
         self.clock = now
@@ -711,6 +713,9 @@ class State:
             return []
         listed = (_row_id(r) for r in self.rows)
         chosen = list(dict.fromkeys(i for i in listed if i is not None and i in self.marks))
+        if not chosen and self.marks:  # marks only on hidden items: nothing listed to open
+            self.status = "no marked item is listed"
+            return []
         if not chosen:
             selected = self.selected_id
             if selected is None:
@@ -774,7 +779,9 @@ class State:
         if self.text_filter:
             parts.append(f"[filter: {cells.cut(_clean(self.text_filter, 40), 24)}]")
         if self.marks:
-            parts.append(f"{len(self.marks)} marked")
+            listed = sum(1 for r in self.rows if _row_id(r) in self.marks)
+            hidden = len(self.marks) - listed
+            parts.append(f"{listed} marked" + (f" (+{hidden} hidden)" if hidden else ""))
         if self.stale is not None:
             parts.append(self._stale_text())
         elif self.read_at is not None and self.clock is not None:
@@ -977,8 +984,9 @@ class State:
         text = panel.line.text
         shown = panel.shown
         room = max(1, width - 3)
-        line = "> " + cells.cut(_clean(text, panels.LINE_CAP), room, left=True) + "_"
-        fits = cells.cell_len(text) <= room
+        shown_text = _clean(text, panels.LINE_CAP)  # what is drawn: the caret is placed on this
+        line = "> " + cells.cut(shown_text, room, left=True) + "_"
+        fits = cells.cell_len(shown_text) <= room
         problem = ""
         pointer = ""
         if shown.error is not None:
@@ -987,7 +995,8 @@ class State:
             if position is not None:
                 pointer = f"at position {position}"
                 if fits and 0 <= position <= len(text):
-                    pointer = " " * (2 + cells.cell_len(text[:position])) + "^ " + pointer
+                    before = _clean(text[:position], panels.LINE_CAP)
+                    pointer = " " * (2 + cells.cell_len(before)) + "^ " + pointer
         elif panel.note:
             problem = _clean(panel.note, 200)
         if shown.error is not None:

@@ -249,3 +249,23 @@ def test_a_costly_query_in_a_new_read_leaves_the_rows_and_marks_them_stale() -> 
         await pilot.press("q")
 
     drive(make(store), scenario)
+
+
+def test_two_a_presses_while_a_read_is_out_leave_no_redundant_read() -> None:
+    store = Store()
+    store.gate = threading.Event()
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("r")  # a read with the age rule on, held at the gate
+        await until(app, pilot, store.started.is_set)
+        await pilot.press("a")  # the read in flight is for the other setting
+        assert app._reread
+        await pilot.press("a")  # back to the setting the read in flight answers for
+        assert not app._reread
+        store.gate.set()  # type: ignore[union-attr]
+        await until(app, pilot, lambda: not app.reads.busy("rows"))
+        app.tick()
+        assert store.calls == [False] and not app._reread
+        await pilot.press("q")
+
+    drive(make(store), scenario)

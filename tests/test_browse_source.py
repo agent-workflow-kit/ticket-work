@@ -218,3 +218,37 @@ def test_count_hidden_by_age_equals_what_list_hides() -> None:
 
 def test_settings_start_with_the_age_rule_on() -> None:
     assert source.Settings().all_items is False
+
+
+def test_the_age_count_asks_for_attention_only_of_finished_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ticket_work import readside
+
+    seed_ages()
+    asked: list[str] = []
+    real = readside._attention
+
+    def spy(conn: object, work_id: str) -> object:
+        asked.append(work_id)
+        return real(conn, work_id)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(readside, "_attention", spy)
+    with open_store() as store:
+        phases = {r[0]: r[1] for r in store.conn.execute("SELECT id, phase FROM work_items")}
+        assert readside.count_hidden_by_age(store) == 2
+    assert asked and all(phases[i] in readside.FINISHED for i in asked)
+    assert any(p not in readside.FINISHED for p in phases.values())  # the guard has teeth
+
+
+def test_a_read_without_a_query_evaluates_none_over_the_universe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_ages()
+
+    def refuse(*args: object, **kw: object) -> object:
+        raise AssertionError("the query engine ran with no query")
+
+    monkeypatch.setattr(source.panel, "select_rows", refuse)
+    snapshot = source.read_snapshot(Context(), None)
+    assert snapshot.rows == snapshot.universe and snapshot.rows

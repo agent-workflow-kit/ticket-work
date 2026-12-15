@@ -246,12 +246,17 @@ def test_a_query_that_costs_too_much_is_a_warning_and_an_empty_list(
 
     made = install_app(monkeypatch, lambda app: None)
 
+    reads: list[Any] = []
+
     def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
-        raise query.QueryError("too_expensive", "the query costs too much\x1b[2J")
+        reads.append(parsed)
+        if len(reads) == 1:  # the read with the query; the read without it succeeds
+            raise query.QueryError("too_expensive", "the query costs too much\x1b[2J")
+        return screen.source.Snapshot(ROWS, universe=ROWS)
 
     monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
     assert screen.run(plan()) == 0
-    assert made[0].kwargs["snapshot"].rows == []
+    assert made[0].kwargs["snapshot"].rows == ROWS
     assert "not applied" in made[0].warning and "\x1b" not in made[0].warning
 
 
@@ -303,8 +308,13 @@ def test_a_costly_query_drops_focus_with_a_notice(monkeypatch: pytest.MonkeyPatc
 
     made = install_app(monkeypatch, lambda app: None)
 
+    reads: list[Any] = []
+
     def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
-        raise query.QueryError("too_expensive", "the query costs too much")
+        reads.append(parsed)
+        if len(reads) == 1:  # the read with the query; the read without it succeeds
+            raise query.QueryError("too_expensive", "the query costs too much")
+        return screen.source.Snapshot(ROWS, universe=ROWS)
 
     monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
     assert screen.run(dataclasses.replace(plan(), focus="K-1")) == 0
@@ -318,8 +328,13 @@ def test_without_focus_the_warning_does_not_mention_it(monkeypatch: pytest.Monke
 
     made = install_app(monkeypatch, lambda app: None)
 
+    reads: list[Any] = []
+
     def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
-        raise query.QueryError("too_expensive", "x")
+        reads.append(parsed)
+        if len(reads) == 1:  # the read with the query; the read without it succeeds
+            raise query.QueryError("too_expensive", "x")
+        return screen.source.Snapshot(ROWS, universe=ROWS)
 
     monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
     assert screen.run(plan()) == 0
@@ -409,9 +424,41 @@ def test_the_parsed_query_reaches_the_app_unless_it_was_not_applied(
     assert screen.run(wanted) == 0
     assert made[0].kwargs["parsed"] is parsed
 
+    reads: list[Any] = []
+
     def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
-        raise query.QueryError("too_expensive", "x")
+        reads.append(parsed)
+        if len(reads) == 1:  # the read with the query; the read without it succeeds
+            raise query.QueryError("too_expensive", "x")
+        return screen.source.Snapshot(ROWS, universe=ROWS)
 
     monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
     assert screen.run(wanted) == 0
     assert made[1].kwargs["parsed"] is None  # a query that was not applied is not kept
+
+
+def test_a_costly_start_query_opens_on_the_rows_with_no_query_in_force(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    from ticket_work import query
+
+    made = install_app(monkeypatch, lambda app: None)
+    asked: list[Any] = []
+
+    def read(context: Any, parsed: Any, **kw: Any) -> Any:
+        asked.append(parsed)
+        if parsed is not None:
+            raise query.QueryError("too_expensive", "the query costs too much")
+        return screen.source.Snapshot(ROWS, universe=ROWS)
+
+    monkeypatch.setattr(screen.source, "read_snapshot", read)
+    parsed = query.parse("phase = 'working'")
+    wanted = dataclasses.replace(plan(), query=parsed, query_text="phase = 'working'")
+    assert screen.run(wanted) == 0
+    kwargs = made[0].kwargs
+    assert asked == [parsed, None]  # then the universe is read without it
+    assert kwargs["snapshot"].rows == ROWS and kwargs["snapshot"].universe == ROWS
+    assert kwargs["parsed"] is None and kwargs["query_text"] is None  # the panel starts empty
+    assert "the query was not applied" in made[0].warning

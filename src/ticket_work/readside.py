@@ -20,7 +20,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, TextIO
 
 from . import attention_store, durations, listquery, query
@@ -573,12 +573,15 @@ def list_items(args: argparse.Namespace) -> Output:
 
 
 def _list(
-    store: Store, args: argparse.Namespace, parsed: query.Query | None
+    store: Store,
+    args: argparse.Namespace,
+    parsed: query.Query | None,
+    at: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """The rows ``list`` shows: the age rule and the flags, then the query (ANDed with them: a
     query only narrows, and only ``--all`` lifts the age rule), in the query's order."""
     conn = store.conn
-    moment = durations.now()
+    moment = at or durations.now()
     now_ts = durations.format_ts(moment)
     cutoff = durations.format_ts(moment - RETAIN_AFTER)
     phases = set(args.phase or [])
@@ -608,25 +611,30 @@ def _list(
 
 
 def list_summaries(
-    store: Store, parsed: query.Query | None = None, *, all_items: bool = False
+    store: Store,
+    parsed: query.Query | None = None,
+    *,
+    all_items: bool = False,
+    moment: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """The rows of ``list`` (no other flag) for a caller that holds the store, such as ``browse``:
     the same function, so the screen can never show a row ``list`` would not."""
     flags = argparse.Namespace(
         board=None, phase=None, needs_attention=False, label=None, pr=None, all=all_items
     )
-    return _list(store, flags, parsed)
+    return _list(store, flags, parsed, moment)
 
 
-def count_hidden_by_age(store: Store) -> int:
+def count_hidden_by_age(store: Store, moment: datetime | None = None) -> int:
     """How many items the age rule of ``list`` hides (finished more than 24 hours ago, no
     attention, no outstanding cleanup), counted without building their summaries."""
     conn = store.conn
-    cutoff = durations.format_ts(durations.now() - RETAIN_AFTER)
+    cutoff = durations.format_ts((moment or durations.now()) - RETAIN_AFTER)
     return sum(
         1
         for row in _rows(conn, f"SELECT {_ITEM_COLUMNS} FROM work_items")
-        if _hidden_by_age(row, _attention(conn, row["id"]), cutoff)
+        # only a finished item can be aged out: the attention query runs for those alone
+        if row["phase"] in FINISHED and _hidden_by_age(row, _attention(conn, row["id"]), cutoff)
     )
 
 

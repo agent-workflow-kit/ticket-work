@@ -81,9 +81,9 @@ def _without_terminal_size_variables() -> Iterator[None]:
 def _read(plan: Plan) -> tuple[source.Snapshot, str | None, str | None, query.Query | None]:
     """The first read (the read path of ``list``, with the preflight's query, and the lookup of
     ``--focus``), the status warning and the focus the screen is left to apply. A query that costs
-    too much on the stored rows is shown, not fatal: the screen opens empty, and ``--focus``,
-    which that read never looked up, is dropped with a word about it. The query is returned too:
-    None when it was not applied."""
+    too much on the stored rows is shown, not fatal: the screen opens on the rows with no query, and
+    ``--focus``, which that read never looked up, is dropped with a word about it. The query is
+    returned too: None when it was not applied."""
     try:
         snapshot = source.read_snapshot(plan.context, plan.query, focus=plan.focus)
         return snapshot, plan.warning, plan.focus, plan.query
@@ -91,7 +91,10 @@ def _read(plan: Plan) -> tuple[source.Snapshot, str | None, str | None, query.Qu
         message = f"the query was not applied: {exc}"
         if plan.focus is not None:
             message += "; --focus not applied: query failed"
-        return source.Snapshot([]), sanitize_text(message), None, None
+        # the rows are still read, with no query: the screen opens on them and the query is not in
+        # force (so the panel does not offer one that is not)
+        snapshot = source.read_snapshot(plan.context, None)
+        return snapshot, sanitize_text(message), None, None
 
 
 def _report_stuck_reads() -> None:
@@ -127,7 +130,7 @@ def _run(plan: Plan, stuck: list[bool]) -> int:
                 warning=warning,
                 snapshot=snapshot,
                 now=datetime.now(UTC),
-                query_text=plan.query_text,
+                query_text=plan.query_text if parsed is not None else None,
                 parsed=parsed,
                 settings=settings,
                 has_result_file=plan.result_file is not None,

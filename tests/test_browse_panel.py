@@ -285,9 +285,8 @@ def test_filter_ascii_folding_only() -> None:
     assert panel.filter_matches(row, "É")
 
 
-def test_a_blank_filter_keeps_everything_and_odd_rows_never_raise() -> None:
-    for blank in ("", "  "):
-        assert panel.filter_matches(item(1), blank)
+def test_an_empty_filter_keeps_everything_and_odd_rows_never_raise() -> None:
+    assert panel.filter_matches(item(1), "")
     for odd in (
         None,
         "x",
@@ -355,3 +354,52 @@ def test_remember_moves_repeats_to_the_end_and_is_bounded() -> None:
     for n in range(200):
         panel.remember(history, f"q{n}")
     assert len(history) == panel.HISTORY_CAP and history[-1] == "q199"
+
+
+def test_a_whitespace_filter_is_a_literal_space_not_a_blank() -> None:
+    spaced, tight = item(1, title="two words"), item(2, title="oneword", labels=[])
+    spaced["labels"] = []
+    assert panel.filter_matches(spaced, " ")
+    assert not panel.filter_matches(tight, " ")
+    kept = panel.select_rows([spaced, tight], None, " ", NOW)
+    assert kept == [spaced]
+
+
+def test_the_512_character_boundary_of_the_filter_holds_for_id_title_and_labels() -> None:
+    tail = "a" * 512
+    for field, value in (("id", tail + "b"), ("title", tail + "b"), ("labels", [tail + "b"])):
+        row = item(1, labels=[])
+        row[field] = value
+        assert not panel.filter_matches(row, "ab"), field  # the 513th character is not compared
+        assert panel.filter_matches(row, "aa"), field
+    row = item(1, labels=[])
+    row["title"] = "a" * 511 + "b"
+    assert panel.filter_matches(row, "ab")  # the 512th character is
+
+
+def test_removing_a_duplicated_preset_term_removes_every_copy() -> None:
+    twice = "needs_attention AND needs_attention"
+    assert panel.toggle_term(twice, "needs_attention") == ""
+    assert panel.toggle_term(f"{twice} AND pending > 0", "needs_attention") == "pending > 0"
+    out = panel.toggle_term("needs_attention AND x = 1 AND needs_attention", "needs_attention")
+    assert out == "x = 1"
+    assert not panel.has_term(out or "", "needs_attention")
+
+
+def test_a_cumulative_budget_stops_a_query_over_many_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [item(n, title="a" * 40) for n in range(1, 30)]
+    parsed = query.parse("title LIKE '%aaaaaaaab'")
+    for row in rows:  # each row alone is far under the engine's per-row budget
+        assert query.matches(parsed, row, NOW) is False
+    monkeypatch.setattr(panel, "TOTAL_BUDGET", 500)
+    with pytest.raises(query.QueryError) as caught:
+        panel.select_rows(rows, parsed, "", NOW)
+    assert caught.value.reason == "too_expensive"
+    got = panel.preview("title LIKE '%aaaaaaaab'", rows, NOW)
+    assert got.error is not None and got.error.reason == "too_expensive"
+
+
+def test_the_cumulative_budget_leaves_an_ordinary_query_alone() -> None:
+    rows = [item(n, title="a" * 40) for n in range(1, 300)]
+    assert panel.preview("title LIKE '%b%' OR phase = 'working'", rows, NOW).matching == 299
+    assert len(panel.select_rows(rows, query.parse("title LIKE '%b%'"), "", NOW)) == 0

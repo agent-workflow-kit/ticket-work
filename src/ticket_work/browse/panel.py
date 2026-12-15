@@ -17,6 +17,9 @@ from .. import query
 
 LINE_CAP = query.MAX_QUERY_CHARS  # the engine refuses a longer query, so the line stops here
 FILTER_CAP = query.MAX_WORD  # the ``/`` filter is one literal word-sized text
+# comparisons one query may spend over all the rows in memory (about a second); the engine's own
+# per-row budget (``query.LIKE_BUDGET``) still applies
+TOTAL_BUDGET = 1_000_000
 HISTORY_CAP = 50  # session queries kept (in memory only)
 PASTE_READ = 4 * LINE_CAP  # a paste is cut to this many characters before it is looked at
 _DROPPED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})  # the engine's refused categories
@@ -152,15 +155,9 @@ def has_term(text: str, term: str) -> bool:
     return any(_shape(_tokens_in(tokens, a, b)) == wanted for a, b in _segments(text, tokens, stop))
 
 
-def toggle_term(text: str, term: str) -> str | None:
-    """``text`` with ``term`` added (``AND``, before any ``ORDER BY``) or, when it is already a
-    top-level term, removed together with its ``AND``. None when the result would not fit the
-    line. A text that cannot be tokenized only gets the term appended."""
-    split = _split(text)
-    if split is None:
-        added = f"{text.rstrip()} AND {term}" if text.strip() else term
-        return added if len(added) <= LINE_CAP else None
-    tokens, stop = split
+def _remove_first(text: str, tokens: Sequence[query.Token], stop: int, term: str) -> str | None:
+    """``text`` without the first top-level term equal to ``term`` (and its ``AND``), or None when
+    there is none."""
     segments = _segments(text, tokens, stop)
     wanted = _term_shape(term)
     tail = text[stop:] if stop < len(text) else ""
@@ -177,6 +174,28 @@ def toggle_term(text: str, term: str) -> str | None:
             head, rest = "", ""
         expr = (head.rstrip() + " " + rest.lstrip()).strip()
         return _join(expr, tail)
+    return None
+
+
+def toggle_term(text: str, term: str) -> str | None:
+    """``text`` with ``term`` added (``AND``, before any ``ORDER BY``) or, when it is already a
+    top-level term, removed (every copy of it) together with its ``AND``. None when the result
+    would not fit the line. A text that cannot be tokenized only gets the term appended."""
+    split = _split(text)
+    if split is None:
+        added = f"{text.rstrip()} AND {term}" if text.strip() else term
+        return added if len(added) <= LINE_CAP else None
+    tokens, stop = split
+    if has_term(text, term):
+        out: str | None = text
+        while out is not None and has_term(out, term):  # every removal shortens the text
+            inner = _split(out)
+            if inner is None:
+                break
+            out = _remove_first(out, inner[0], inner[1], term)
+        return out
+    segments = _segments(text, tokens, stop)
+    tail = text[stop:] if stop < len(text) else ""
     if not segments:
         return _join(term, tail)
     expr = text[segments[0][0] : stop].rstrip()
@@ -206,6 +225,28 @@ class Preview:
     parsed: query.Query | None = None
 
 
+class _Meter:
+    """The work spent evaluating one query over many rows. The engine caps one row; this caps the
+    sum, so a big list cannot hold the screen's thread (the steps counted are deterministic)."""
+
+    def __init__(self) -> None:
+        self.used = 0
+
+    def evaluate(self, parsed: query.Query, row: Mapping[str, Any], now: datetime) -> query.Tri:
+        budget = query.Budget()
+        try:
+            return query.evaluate(parsed, row, now, budget)
+        finally:
+            self.used += budget.used
+            if self.used > TOTAL_BUDGET:
+                query.fail(
+                    f"the query is too expensive to evaluate over this many work items "
+                    f"(over {TOTAL_BUDGET} comparisons in all)",
+                    None,
+                    "too_expensive",
+                )
+
+
 def preview(text: str, rows: Sequence[Any], now: datetime) -> Preview:
     """Parse ``text`` and count its matches over ``rows``. Never raises: a refused or too costly
     query is the ``error`` (and ``too_expensive`` is only found by evaluating)."""
@@ -214,12 +255,13 @@ def preview(text: str, rows: Sequence[Any], now: datetime) -> Preview:
     except query.QueryError as exc:
         return Preview(total=len(rows), error=exc)
     matching = undecided = 0
+    meter = _Meter()
     try:
         for row in rows:
             if parsed is None:
                 matching += 1
                 continue
-            result = query.evaluate(parsed, row if isinstance(row, Mapping) else {}, now)
+            result = meter.evaluate(parsed, row if isinstance(row, Mapping) else {}, now)
             if result is True:
                 matching += 1
             elif result is None:
@@ -231,8 +273,9 @@ def preview(text: str, rows: Sequence[Any], now: datetime) -> Preview:
 
 def filter_matches(row: object, needle: str) -> bool:
     """The ``/`` filter: a literal, ASCII-case-insensitive substring of ``id``, ``title`` or one
-    of the ``labels`` (each cut at the engine's compared length). A blank filter matches all."""
-    if not needle.strip():
+    of the ``labels`` (each cut at the engine's compared length). Only the empty filter matches
+    all (a space is a space)."""
+    if not needle:
         return True
     wanted = query.ascii_lower(needle)
     if not isinstance(row, Mapping):
@@ -254,9 +297,12 @@ def select_rows(
     Raises ``query.QueryError`` (``too_expensive``) when the query costs too much on a row."""
     rows: list[Any] = list(universe)
     if parsed is not None:
-        kept = [r for r in rows if isinstance(r, Mapping) and query.matches(parsed, r, now)]
+        meter = _Meter()
+        kept = [
+            r for r in rows if isinstance(r, Mapping) and meter.evaluate(parsed, r, now) is True
+        ]
         rows = query.sort_rows(kept, parsed, now)
-    if needle.strip():
+    if needle:
         rows = [r for r in rows if filter_matches(r, needle)]
     return rows
 

@@ -531,3 +531,57 @@ def test_a_quit_in_the_too_small_screen_still_works_with_the_panel_open() -> Non
     s = make()
     press(s, "F")
     assert press(s, "q", size=(10, 5)) == [Quit("back", ())]
+
+
+# --- review round 1 -----------------------------------------------------------------------
+
+
+def test_an_open_panels_counts_follow_a_new_read() -> None:
+    s = make()
+    press(s, "F")
+    typed(s, "phase = 'working'")
+    assert s.panel is not None and (s.panel.shown.matching, s.panel.shown.total) == (2, 4)
+    more = [*items(), row(5, phase="working"), row(6, phase="working")]
+    s.apply_snapshot(snapshot(more), NOW)
+    assert (s.panel.shown.matching, s.panel.shown.total) == (4, 6)
+    assert "4 of 6 items match" in screen_text(s)
+
+
+def test_the_header_counts_listed_marks_and_names_the_hidden_ones() -> None:
+    s = make()
+    press(s, "space", "j", "space")  # PROJ-1 and PROJ-2
+    assert "2 marked" in screen_text(s) and "hidden" not in screen_text(s)
+    press(s, "F")
+    typed(s, "phase = 'working'")
+    press(s, "enter")  # PROJ-2 is in_review: hidden but still marked
+    assert "1 marked (+1 hidden)" in s.view(SIZE)[0]
+    press(s, "F", "ctrl+u")
+    typed(s, "phase = 'merged'")
+    press(s, "enter")
+    assert "0 marked (+2 hidden)" in s.view(SIZE)[0]
+
+
+def test_o_with_marks_only_on_hidden_items_opens_nothing_and_says_so() -> None:
+    s = make(has_result_file=True)
+    press(s, "space")
+    press(s, "F")
+    typed(s, "phase = 'merged'")
+    press(s, "enter")
+    assert s.marks and shown(s) == ["PROJ-3"]
+    assert press(s, "o") == []
+    assert "no marked item is listed" in screen_text(s)
+    s.marks.clear()
+    assert press(s, "o") == [Quit("open", ("jira:PROJ-3",))]  # no marks at all: the highlighted one
+
+
+def test_the_caret_stays_under_the_error_when_the_line_shows_markers() -> None:
+    s = make()
+    press(s, "F")
+    text = "title = '\u3164' AND ?"  # drawn as <U+3164>, which is wider than the character
+    typed(s, text)
+    press(s, "enter")
+    lines = s.view(SIZE)
+    drawn = next(line for line in lines if line.startswith("> "))
+    caret = next(line for line in lines if "^" in line)
+    assert "<U+3164>" in drawn
+    assert caret.index("^") == drawn.index("?")

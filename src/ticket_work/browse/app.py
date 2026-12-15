@@ -188,8 +188,8 @@ class BrowseApp(App[None]):
         if self._reader is None:
             return
         if self.reads.busy("rows"):
-            if self._rows_key != self._retention_key:
-                self._reread = True  # the one in flight answers for the other setting
+            # the one in flight answers for the other setting, or it does not (a toggled back)
+            self._reread = self._rows_key != self._retention_key
             return
         self.refresher.begin_read(self._clock())
         if self._settings is not None:

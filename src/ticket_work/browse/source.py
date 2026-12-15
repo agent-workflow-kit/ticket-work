@@ -10,10 +10,9 @@ between reads. They are called from a worker thread; each opens its own connecti
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .. import query, readside
+from .. import durations, query, readside
 from ..store import Store
 from . import panel
 
@@ -99,10 +98,13 @@ def read_snapshot(
     if store is None:
         return Snapshot([], focus=None if focus is None else Focus("none"), universe=[])
     with store:
-        universe = readside.list_summaries(store, None, all_items=all_items)
-        aged = 0 if all_items else readside.count_hidden_by_age(store)
+        moment = durations.now()  # one instant for the list, the age count and the query
+        universe = readside.list_summaries(store, None, all_items=all_items, moment=moment)
+        aged = 0 if all_items else readside.count_hidden_by_age(store, moment)
         found = None if focus is None else _focus(store, focus)
-        rows = panel.select_rows(universe, parsed, "", datetime.now(UTC))
+        # the screen evaluates its own query over the universe, so without one (every later read)
+        # nothing is evaluated here
+        rows = list(universe) if parsed is None else panel.select_rows(universe, parsed, "", moment)
         if rows:
             return Snapshot(rows, focus=found, universe=universe, aged_out=aged)
         return Snapshot(
