@@ -56,3 +56,105 @@ def test_a_query_that_costs_too_much_raises() -> None:
     with pytest.raises(query.QueryError) as caught:
         source.read_rows(Context(), heavy)
     assert caught.value.reason == "too_expensive"
+
+
+# --- the snapshot: rows, the counts of an empty result, and --focus ------------------------------
+
+
+def test_the_snapshot_rows_equal_read_rows_and_counts_are_not_needed_when_rows_exist() -> None:
+    seed_mixed()
+    snapshot = source.read_snapshot(Context(), None)
+    assert snapshot.rows == source.read_rows(Context(), None)
+    assert snapshot.focus is None
+
+
+def test_an_empty_store_is_told_apart_from_an_empty_result() -> None:
+    nothing = source.read_snapshot(Context(), None)  # no state.db at all
+    assert (nothing.rows, nothing.total) == ([], 0)
+    assert not state_path().exists()
+    with open_store():
+        pass
+    empty = source.read_snapshot(Context(), None)  # a database with no item
+    assert (empty.rows, empty.total, empty.hidden_by_age, empty.hidden_by_query) == ([], 0, 0, 0)
+
+
+def test_the_counts_of_an_empty_result_split_the_age_rule_and_the_query() -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1", phase="working")
+        add_item(store, "s:K-2", phase="working")
+        add_finished(store, "s:K-3", "merged")
+        add_finished(store, "s:K-4", "stopped")
+        add_finished(store, "s:K-5", "failed", attention="[]")
+    snapshot = source.read_snapshot(Context(), query.parse("phase = 'nothing'"))
+    assert snapshot.rows == []
+    assert snapshot.total == 5
+    assert snapshot.hidden_by_age == 3  # finished more than 24 hours ago
+    assert snapshot.hidden_by_query == 2  # the two working items the query rejects
+    all_items = source.read_snapshot(Context(), query.parse("phase = 'nothing'"), all_items=True)
+    assert (all_items.total, all_items.hidden_by_age, all_items.hidden_by_query) == (5, 0, 5)
+
+
+def test_the_age_rule_alone_can_empty_the_list() -> None:
+    with open_store() as store:
+        add_finished(store, "s:K-1", "merged")
+    snapshot = source.read_snapshot(Context(), None)
+    assert (snapshot.rows, snapshot.total) == ([], 1)
+    assert (snapshot.hidden_by_age, snapshot.hidden_by_query) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("typed", "kind", "found"),
+    [
+        ("K-1", "found", "s:K-1"),
+        ("s:K-1", "found", "s:K-1"),
+        ("k-1", "found", "s:K-1"),
+        ("K-99", "none", None),
+        ("other:K-1", "none", None),
+        ("K-2", "ambiguous", None),
+    ],
+)
+def test_focus_is_resolved_against_the_store_only(typed: str, kind: str, found: str | None) -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1")
+        add_item(store, "s:K-2")
+        add_item(store, "t:K-2")
+    focus = source.read_snapshot(Context(), None, focus=typed).focus
+    assert focus is not None and focus.kind == kind and focus.work_id == found
+    if kind == "ambiguous":
+        assert focus.candidates == ("s:K-2", "t:K-2")
+
+
+def test_a_focus_on_an_item_the_list_hides_is_still_found() -> None:
+    with open_store() as store:
+        add_item(store, "s:K-1")
+        add_finished(store, "s:K-2", "merged")
+    snapshot = source.read_snapshot(Context(), None, focus="K-2")
+    assert [r["id"] for r in snapshot.rows] == ["s:K-1"]
+    assert snapshot.focus is not None and snapshot.focus.work_id == "s:K-2"
+
+
+def test_a_focus_without_a_store_is_none_and_creates_nothing() -> None:
+    focus = source.read_snapshot(Context(), None, focus="K-1").focus
+    assert focus is not None and focus.kind == "none"
+    assert not state_path().exists()
+
+
+# --- the detail: the object ``show`` prints ------------------------------------------------------
+
+
+def test_the_detail_is_the_show_object(capsys: pytest.CaptureFixture[str]) -> None:
+    from tests.test_readside import seed_show
+
+    seed_show()
+    detail = source.read_detail(Context(), "s:K-1")
+    code, out, _ = run(capsys, "show", "s:K-1")
+    assert code == 0 and detail == out
+    assert json.loads(json.dumps(detail))
+
+
+def test_a_vanished_item_has_no_detail_and_no_store_has_none() -> None:
+    assert source.read_detail(Context(), "s:K-1") is None
+    assert not state_path().exists()
+    with open_store() as store:
+        add_item(store, "s:K-1")
+    assert source.read_detail(Context(), "s:K-9") is None

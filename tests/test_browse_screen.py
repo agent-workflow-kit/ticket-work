@@ -38,11 +38,19 @@ def install_app(
             self.return_code = return_code
             made.append(self)
 
+        def shutdown_reads(self) -> bool:
+            self.joined = True
+            return True
+
         def run(self, **kwargs: Any) -> None:
             assert kwargs == {"mouse": False}  # no mouse reporting is switched on
             behavior(self)
 
-    monkeypatch.setattr(screen.source, "read_rows", lambda context, parsed: ROWS)
+    monkeypatch.setattr(
+        screen.source,
+        "read_snapshot",
+        lambda context, parsed, **kw: screen.source.Snapshot(ROWS),
+    )
     module = types.ModuleType("ticket_work.browse.app")
     module.BrowseApp = StubApp  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ticket_work.browse.app", module)
@@ -196,7 +204,7 @@ def test_the_app_gets_the_rows_the_query_and_whether_there_is_a_result_file(
 ) -> None:
     made = install_app(monkeypatch, lambda app: None)
     assert screen.run(plan(tmp_path / "r.json")) == 0
-    assert made[0].kwargs["rows"] == ROWS and made[0].kwargs["has_result_file"] is True
+    assert made[0].kwargs["snapshot"].rows == ROWS and made[0].kwargs["has_result_file"] is True
     assert made[0].kwargs["query_text"] is None
     made = install_app(monkeypatch, lambda app: None)
     assert screen.run(plan()) == 0
@@ -238,12 +246,12 @@ def test_a_query_that_costs_too_much_is_a_warning_and_an_empty_list(
 
     made = install_app(monkeypatch, lambda app: None)
 
-    def too_expensive(context: Any, parsed: Any) -> list[Any]:
+    def too_expensive(context: Any, parsed: Any, **kw: Any) -> Any:
         raise query.QueryError("too_expensive", "the query costs too much\x1b[2J")
 
-    monkeypatch.setattr(screen.source, "read_rows", too_expensive)
+    monkeypatch.setattr(screen.source, "read_snapshot", too_expensive)
     assert screen.run(plan()) == 0
-    assert made[0].kwargs["rows"] == []
+    assert made[0].kwargs["snapshot"].rows == []
     assert "not applied" in made[0].warning and "\x1b" not in made[0].warning
 
 
@@ -252,10 +260,37 @@ def test_a_failing_read_is_exit_1_internal(
 ) -> None:
     install_app(monkeypatch, lambda app: None)
 
-    def broken(context: Any, parsed: Any) -> list[Any]:
+    def broken(context: Any, parsed: Any, **kw: Any) -> Any:
         raise OSError("disk \x1b[31m gone")
 
-    monkeypatch.setattr(screen.source, "read_rows", broken)
+    monkeypatch.setattr(screen.source, "read_snapshot", broken)
     assert screen.run(plan()) == 1
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "\x1b" not in err
+
+
+def test_every_exit_path_joins_the_read_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(app: Any) -> None:
+        app.interrupt.received = int(signal.SIGTERM)
+
+    def crashed(app: Any) -> None:
+        raise RuntimeError("boom")
+
+    for behavior, code in [(lambda app: None, 0), (interrupted, 143), (crashed, 1)]:
+        made = install_app(monkeypatch, behavior)
+        assert screen.run(plan()) == code
+        assert made[0].joined is True
+
+
+def test_the_app_gets_the_readers_the_interval_and_the_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made = install_app(monkeypatch, lambda app: None)
+    import dataclasses
+
+    wanted = dataclasses.replace(plan(), focus="K-1", refresh_seconds=7.0)
+    assert screen.run(wanted) == 0
+    kwargs = made[0].kwargs
+    assert kwargs["focus"] == "K-1" and kwargs["refresh_seconds"] == 7.0
+    assert callable(kwargs["reader"]) and callable(kwargs["detail_reader"])
+    assert callable(kwargs["stat"])

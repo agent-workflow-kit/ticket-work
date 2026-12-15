@@ -4,15 +4,15 @@ and a test compares with the key table of docs/design/browse-tui.md, so help can
 ``keys`` and ``action`` are the two first cells of a row of that table, without the backticks.
 ``names`` are the key names the reducer receives (a printable character is its own name, the rest
 are ``up``, ``down``, ``pgup``, ``pgdn``, ``home``, ``end``, ``enter``, ``escape``, ``space`` and
-``ctrl+x``). ``stage`` is the stage of the plan that implements the key (3: this one); a key of a
-later stage stays in the list so the table is whole, is marked in the help and only says so when
-pressed."""
+``ctrl+x``). ``stage`` is the stage of the plan that implements the key (4 is the last one
+implemented); a key of a later stage stays in the list so the table is whole, is marked in the
+help and only says so when pressed."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-LAST_STAGE_IMPLEMENTED = 3
+LAST_STAGE_IMPLEMENTED = 4
 
 
 @dataclass(frozen=True)

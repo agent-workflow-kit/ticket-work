@@ -13,13 +13,16 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 from .. import query
 from ..sanitize import sanitize_text
-from . import cells
+from . import cells, detail
 from .keys import BINDINGS, binding_for
+
+if TYPE_CHECKING:
+    from .source import Snapshot
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -33,6 +36,12 @@ PR_WIDTH = 16
 AGE_WIDTH = 5
 PR_MIN_WIDTH = 60  # below this the pr column goes
 TITLE_MIN_WIDTH = 80  # below this the title goes (it goes first)
+SIDE_MIN_WIDTH = 100  # from here the pane sits to the right of the list
+LIST_MIN_WIDTH = 50  # the list keeps at least this much beside the pane
+SEPARATOR = " | "
+NOTE_WIDTH = 9  # "[changed]"
+NOTE = "[changed]"
+SECTION_KEYS = ("1", "2", "3", "4", "5")
 PR_STATES = ("open", "closed", "merged", "draft")
 PR_STATE_CELLS = 7  # "unread" is the longest state shown; anything longer is cut
 _WORK_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -51,17 +60,49 @@ class Quit:
     selected: tuple[str, ...]
 
 
-Effect = Quit
+@dataclass(frozen=True)
+class ReadRows:
+    """Re-read the list now (``r``); the screen runs it in a worker."""
+
+
+@dataclass(frozen=True)
+class ReadDetail:
+    """Read the ``show`` object of this work item in a worker."""
+
+    work_id: str
+
+
+Effect = Quit | ReadRows | ReadDetail
 
 
 @dataclass(frozen=True)
 class Screen:
     lines: list[str]
     cursor: int | None  # the index of the selected line, None when no row is shown selected
+    # with the pane beside the list, the number of characters of the cursor line that belong to
+    # the list (the highlight stops there); None when the line is the list's alone
+    cursor_chars: int | None = None
 
 
 def _clean(value: object, limit: int = TEXT_LIMIT) -> str:
     return sanitize_text(value if isinstance(value, str) else "", limit=limit)
+
+
+def _clock(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%H:%M:%SZ")
+
+
+def _since(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h"
+
+
+def _count(n: int) -> str:
+    return f"{n} item" + ("" if n == 1 else "s")
 
 
 def _row_id(item: object) -> str | None:
@@ -171,6 +212,20 @@ class State:
     help_open: bool = False
     help_top: int = 0
     status: str = ""
+    focus: str | None = None  # --focus, until the first successful read has resolved it
+    pane_open: bool = False
+    detail_top: int = 0
+    sections_open: set[int] = field(default_factory=lambda: set(range(len(detail.TITLES))))
+    detail: dict[str, Any] | None = None
+    detail_id: str | None = None
+    detail_state: str = "idle"  # idle, loading, ready, failed, gone
+    detail_error: str | None = None
+    read_at: datetime | None = None  # the time of the last successful read
+    clock: datetime | None = None  # the time of the last tick, for the age of the data
+    stale: tuple[str, datetime] | None = None  # the code and time of the last failed read
+    changed: set[str] = field(default_factory=set)
+    # (items in the store, hidden by the age rule, hidden by the query) of an empty result
+    empty: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         self.rows = list(self.rows)
@@ -188,8 +243,14 @@ class State:
         listed, else moves to the nearest row and says so; marks of vanished items are dropped."""
         before = self.selected_id
         old_index = self.index
+        previous = {_row_id(r): r for r in self.rows if _row_id(r) is not None}
         self.rows = list(rows)
         self.now = now
+        self.changed = {
+            i
+            for i in (_row_id(r) for r in self.rows)
+            if i is not None and (i not in previous or previous[i] != self._by_id(i))
+        }
         ids = {_row_id(r) for r in self.rows} - {None}
         self.marks &= ids
         if before is not None:
@@ -201,6 +262,100 @@ class State:
                 self.status = "the selected item is no longer listed; moved to the nearest row"
         self.index = max(0, min(old_index, len(self.rows) - 1))
 
+    def _by_id(self, work_id: str) -> object:
+        return next((r for r in self.rows if _row_id(r) == work_id), None)
+
+    def apply_snapshot(
+        self, snapshot: Snapshot, now: datetime, *, first: bool = False
+    ) -> list[Effect]:
+        """A successful read: new rows, the stale mark cleared, the counts of an empty result and,
+        once, the answer to ``--focus``. Returns the detail read the open pane needs (none while
+        the selected item is unchanged)."""
+        self.set_rows(snapshot.rows, now)
+        if first:
+            self.changed.clear()
+        self.stale = None
+        self.read_at = now
+        self.clock = now
+        self.empty = (
+            (snapshot.total, snapshot.hidden_by_age, snapshot.hidden_by_query)
+            if not snapshot.rows
+            else None
+        )
+        effects: list[Effect] = []
+        if snapshot.focus is not None and self.focus is not None:
+            effects += self._resolve_focus(snapshot.focus)
+        if effects:
+            return effects
+        if self.pane_open:
+            selected = self.selected_id
+            if selected is None:
+                self._clear_detail()
+            elif selected != self.detail_id:
+                self._start_detail(selected)
+                effects.append(ReadDetail(selected))
+            elif selected in self.changed:
+                effects.append(ReadDetail(selected))
+        return effects
+
+    def _resolve_focus(self, found: Any) -> list[Effect]:
+        typed = _clean(self.focus, 80)
+        self.focus = None
+        if found.kind == "found" and found.work_id is not None:
+            for position, item in enumerate(self.rows):
+                if _row_id(item) == found.work_id:
+                    self.index = position
+                    self._start_detail(found.work_id)
+                    self.pane_open = True
+                    return [ReadDetail(found.work_id)]
+            self.status = f"{typed} is not listed (hidden by the query or the age rule)"
+        elif found.kind == "ambiguous":
+            shown = ", ".join(_clean(c, 80) for c in found.candidates[:3])
+            self.status = f"{typed} matches several items ({shown}); name the site (site:KEY)"
+        else:
+            self.status = f"no work item matches {typed}"
+        return []
+
+    def read_failed(self, code: str, now: datetime) -> None:
+        """A failed read: the rows stay, marked stale with the code, until the next success."""
+        self.stale = (_clean(code, 40) or "internal", now)
+        self.clock = now
+
+    def tick(self, now: datetime) -> None:
+        self.clock = now
+
+    def _start_detail(self, work_id: str) -> None:
+        self.detail_id = work_id
+        self.detail = None
+        self.detail_state = "loading"
+        self.detail_error = None
+        self.detail_top = 0
+
+    def _clear_detail(self) -> None:
+        self.detail_id = None
+        self.detail = None
+        self.detail_state = "idle"
+        self.detail_error = None
+        self.detail_top = 0
+
+    def apply_detail(
+        self, work_id: str, item: dict[str, Any] | None, error: str | None, *, gone: bool = False
+    ) -> None:
+        """An answer of a detail read. An answer for an item the pane no longer shows is dropped."""
+        if not self.pane_open or work_id != self.detail_id:
+            return
+        if error is not None:
+            self.detail_state = "failed"
+            self.detail_error = _clean(error, 40) or "internal"
+        elif gone or item is None:
+            self.detail = None
+            self.detail_state = "gone"
+            self.detail_error = None
+        else:
+            self.detail = item
+            self.detail_state = "ready"
+            self.detail_error = None
+
     # --- reducer --------------------------------------------------------------------------------
 
     def handle(self, key: str, size: tuple[int, int]) -> list[Effect]:
@@ -208,6 +363,10 @@ class State:
         if width < MIN_WIDTH or height < MIN_HEIGHT:
             return [Quit("back", ())] if key in ("q", "ctrl+c") else []
         self.status = ""
+        self.changed.clear()
+        if self.pane_open and not self.help_open and key in SECTION_KEYS:
+            self._toggle_section(int(key) - 1)
+            return []
         binding = binding_for(key)
         if binding is None:
             return []
@@ -225,9 +384,57 @@ class State:
             self._mark()
         elif key == "o":
             return self._open()
-        elif key != "escape":
+        elif key == "enter":
+            return self._toggle_pane()
+        elif key == "r":
+            return self._reread()
+        elif key == "escape":
+            self._close_pane()
+        elif self.pane_open:
+            self._scroll_pane(key, self._body_rows(height))
+        else:
             self._move(key, self._body_rows(height))
         return []
+
+    def _toggle_pane(self) -> list[Effect]:
+        if self.pane_open:
+            self._close_pane()
+            return []
+        selected = self.selected_id
+        if selected is None:
+            self.status = "nothing to open" if not self.rows else "this item has no id to open"
+            return []
+        self.pane_open = True
+        self._start_detail(selected)
+        return [ReadDetail(selected)]
+
+    def _close_pane(self) -> None:
+        self.pane_open = False
+        self._clear_detail()
+
+    def _toggle_section(self, number: int) -> None:
+        self.sections_open ^= {number}
+
+    def _reread(self) -> list[Effect]:
+        effects: list[Effect] = [ReadRows()]
+        selected = self.selected_id
+        if self.pane_open and selected is not None:
+            effects.append(ReadDetail(selected))
+        return effects
+
+    def _scroll_pane(self, key: str, page: int) -> None:
+        if key in ("up", "k"):
+            self.detail_top = max(0, self.detail_top - 1)
+        elif key in ("down", "j"):
+            self.detail_top += 1
+        elif key == "pgup":
+            self.detail_top = max(0, self.detail_top - max(1, page - 1))
+        elif key == "pgdn":
+            self.detail_top += max(1, page - 1)
+        elif key in ("home", "g"):
+            self.detail_top = 0
+        elif key in ("end", "G"):
+            self.detail_top = 10**6  # clamped when drawn
 
     def _help_key(self, key: str, height: int) -> list[Effect]:
         page = max(1, height - 3)
@@ -323,16 +530,35 @@ class State:
         lines = [header, *body, status, footer]
         return [cells.cut(line, width) for line in lines]
 
+    def _stale_text(self) -> str:
+        if self.stale is None:
+            return ""
+        code, failed_at = self.stale
+        text = f"read failed {_clock(failed_at)}"
+        if self.read_at is not None:
+            text += f", data from {_clock(self.read_at)}"
+        return text
+
     def _header(self) -> str:
-        parts = ["ticket-work browse", f"{len(self.rows)} items"]
+        parts = ["ticket-work browse"]
+        if self.stale is not None:
+            parts.append(f"[stale: {self.stale[0]}]")  # first, so a cut keeps it
+        parts.append(_count(len(self.rows)))
         if self.marks:
             parts.append(f"{len(self.marks)} marked")
+        if self.stale is not None:
+            parts.append(self._stale_text())
+        elif self.read_at is not None and self.clock is not None:
+            parts.append(f"read {_since((self.clock - self.read_at).total_seconds())} ago")
         return "  ".join(parts)
 
     def _footer(self) -> str:
-        hints = ["q quit", "? help", "j k move", "space mark"]
-        if self.has_result_file:
-            hints.append("o open")
+        if self.pane_open:
+            hints = ["esc close", "1-5 sections", "j k pgup pgdn scroll", "r refresh", "q quit"]
+        else:
+            hints = ["q quit", "? help", "j k move", "enter detail", "space mark", "r refresh"]
+            if self.has_result_file:
+                hints.append("o open")
         return "  ".join(hints)
 
     def _columns(self, width: int) -> list[tuple[str, int]]:
@@ -340,6 +566,8 @@ class State:
         if width >= PR_MIN_WIDTH:
             columns.append(("pr", PR_WIDTH))
         columns.append(("age", AGE_WIDTH))
+        if self.changed and width >= PR_MIN_WIDTH:
+            columns.append(("note", NOTE_WIDTH))
         if width >= TITLE_MIN_WIDTH:
             used = 2 + sum(w + 1 for _, w in columns)
             columns.append(("title", width - used))
@@ -356,23 +584,53 @@ class State:
             return _pr(item)
         if name == "age":
             return _age(item, self.now)
+        if name == "note":
+            return NOTE if _row_id(item) in self.changed else ""
         return _clean(item.get("title"))
 
-    def _list(self, width: int, height: int) -> Screen:
-        room = self._body_rows(height)  # rows below the column header
+    def _empty_message(self) -> str:
+        if self.rows:
+            return ""
+        if self.stale is not None and self.read_at is None:
+            return f"the store could not be read ({self.stale[0]}); r retries"
+        if self.empty is None:
+            if self.query_text:
+                return f"No work items match the query: {_clean(self.query_text)}"
+            return EMPTY_STORE
+        total, by_age, by_query = self.empty
+        if total == 0:
+            return EMPTY_STORE
+        message = (
+            f"{_count(by_query)} hidden by the query and {by_age} by the age rule "
+            "(`a` shows finished items)"
+        )
+        if self.query_text:
+            message += f" - query: {_clean(self.query_text)}"
+        return message
+
+    def _status_text(self) -> str:
+        if self.status:
+            return _clean(self.status, 300)
+        if self.warning:
+            return _clean(self.warning, 300)
+        if self.stale is not None:
+            return f"[stale: {self.stale[0]}] {self._stale_text()}; r retries"
+        if self.changed:
+            return f"{_count(len(self.changed))} changed"
+        return ""
+
+    def _list_body(self, width: int, room: int) -> tuple[list[str], int | None]:
+        """The column header and ``room`` rows of the list in ``width`` cells: the lines and the
+        index (in them) of the selected row."""
         columns = self._columns(width)
         head = "  " + " ".join(cells.fit(name, w) for name, w in columns)
         body: list[str] = [head]
         cursor: int | None = None
-        status = _clean(self.status or self.warning, 300)
         if not self.rows:
-            if self.query_text:
-                message = f"No work items match the query: {_clean(self.query_text)}"
-            else:
-                message = EMPTY_STORE
-            body.extend(_wrap(message, width)[:room])
+            body.extend(_wrap(self._empty_message(), width)[:room])
         else:
             top = self._top_for(room)
+            self.top = top
             for position in range(top, min(len(self.rows), top + room)):
                 item = self.rows[position]
                 item = item if isinstance(item, Mapping) else {}
@@ -384,13 +642,73 @@ class State:
                     + " ".join(cells.fit(self._cell(name, item), w) for name, w in columns)
                 )
                 if position == self.index:
-                    cursor = len(body) + 1  # one for the header line of the frame
+                    cursor = len(body)
                 body.append(text.rstrip())
-            if not status:
-                status = f"item {self.index + 1} of {len(self.rows)}"
         body += [""] * (room + 1 - len(body))
-        lines = self._frame(width, self._header(), body[: room + 1], self._footer(), status)
-        return Screen(lines, cursor)
+        return body[: room + 1], cursor
+
+    def _list(self, width: int, height: int) -> Screen:
+        room = self._body_rows(height)  # rows below the column header
+        status = self._status_text()
+        if self.pane_open and width >= SIDE_MIN_WIDTH:
+            left = max(LIST_MIN_WIDTH, width // 2)
+            body, cursor = self._list_body(left, room)
+            pane = self._pane_lines(width - left - len(SEPARATOR), room + 1)
+            joined = [cells.fit(a, left) + SEPARATOR + b for a, b in zip(body, pane, strict=True)]
+            chars = None if cursor is None else len(cells.fit(body[cursor], left))
+            body = joined
+        elif self.pane_open:
+            body, cursor, chars = self._pane_lines(width, room + 1), None, None
+        else:
+            body, cursor = self._list_body(width, room)
+            chars = None
+        if not status and self.rows and not self.pane_open:
+            status = f"item {self.index + 1} of {len(self.rows)}"
+        elif not status and self.pane_open and self.selected_id is not None:
+            status = f"item {self.index + 1} of {len(self.rows)}"
+        lines = self._frame(width, self._header(), body, self._footer(), status)
+        return Screen(lines, None if cursor is None else cursor + 1, chars)
+
+    # --- the detail pane ------------------------------------------------------------------------
+
+    def _pane_note(self) -> str:
+        if self.detail_state == "failed":
+            return f"detail read failed: {self.detail_error or 'internal'} (r retries)"
+        if self.detail_state == "gone":
+            return "this item is no longer in the store"
+        return ""
+
+    def _pane_lines(self, width: int, height: int) -> list[str]:
+        """The pane in exactly ``height`` lines of at most ``width`` cells: a head line, then the
+        sections (the list row's data until the ``show`` answer arrives), scrolled."""
+        if width <= 0 or height <= 0:
+            return [""] * max(0, height)
+        selected = self.selected_id
+        row = self.rows[self.index] if 0 <= self.index < len(self.rows) else {}
+        shown = self.detail if self.detail_state in ("ready", "failed") else None
+        lines: list[str] = []
+        note = self._pane_note()
+        if note:
+            lines += _wrap(note, width)
+        if selected is None:
+            lines.append("no item selected")
+        else:
+            for number, section in enumerate(detail.sections(row, shown)):
+                opened = number in self.sections_open
+                lines.append(f"[{'-' if opened else '+'}] {number + 1} {section.title}")
+                if opened:
+                    for text in section.lines:
+                        lines += ["  " + piece for piece in _wrap(text, max(1, width - 2))]
+        room = height - 1
+        self.detail_top = max(0, min(self.detail_top, len(lines) - room))
+        window = lines[self.detail_top : self.detail_top + room]
+        more = f" [{self.detail_top + 1}-{self.detail_top + len(window)}/{len(lines)}]"
+        head = "detail: " + (selected or "-")
+        if len(lines) > room:
+            head = cells.cut(head, max(1, width - len(more))) + more
+        out = [head, *window]
+        out += [""] * (height - len(out))
+        return [cells.cut(line, width) for line in out]
 
     # --- help -----------------------------------------------------------------------------------
 

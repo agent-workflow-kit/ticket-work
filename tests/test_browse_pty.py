@@ -267,3 +267,49 @@ def test_the_list_draws_and_o_writes_the_marked_items(
     assert oct(target.stat().st_mode & 0o777) == "0o600"
     session.drain()
     assert session.attributes_after() == session.before
+
+
+# --- the read path on a real terminal: --focus, the detail pane and the refresh ------------------
+
+
+def seed_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tests.storefix import add_item, open_store, setup_environment
+
+    setup_environment(monkeypatch)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    with open_store() as store:
+        add_item(store, "s:K-1", title="first item")
+
+
+def test_focus_opens_the_detail_pane_of_the_item(
+    started: list[PtySession], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_store(monkeypatch, tmp_path)
+    session = start(started, tmp_path, "--focus", "K-1", extra_env={"TICKET_WORK_INSTANCE": "t"})
+    session.read_until(b"detail: s:K-1")  # the pane replaces the list at 80 columns
+    session.read_until(b"[-] 1 Facts")
+    session.read_until(b"feat/k-1")  # filled from the show object, not only the list row
+    session.send(b"q")
+    assert session.wait() == 0
+    session.drain()
+    assert session.attributes_after() == session.before
+
+
+def test_a_store_change_appears_without_a_key(
+    started: list[PtySession], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stat check sees the new row (the interval is 1 second here); no key is pressed."""
+    from tests.storefix import add_item, open_store
+
+    seed_store(monkeypatch, tmp_path)
+    config = tmp_path / "xdg-config" / "ticket-work"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text("browse: {refresh_interval: 1s}\n", encoding="utf-8")
+    session = start(started, tmp_path, extra_env={"TICKET_WORK_INSTANCE": "t"})
+    session.read_until(b"first item")
+    with open_store() as store:
+        add_item(store, "s:K-2", title="arrived later")
+    session.read_until(b"arrived later")
+    session.read_until(b"[changed]")
+    session.send(b"q")
+    assert session.wait() == 0

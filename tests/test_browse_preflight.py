@@ -449,6 +449,24 @@ def test_browse_default_actor_is_human_me_name(
     assert launched.plans[0].actor == "human:ada"
 
 
+@pytest.mark.parametrize(
+    ("line", "seconds"),
+    [
+        ("", 5.0),
+        ("browse: {refresh_interval: 2s}\n", 2.0),
+        ("browse: {refresh_interval: 0}\n", None),
+        ("browse: {refresh_interval: 0s}\n", None),
+        ("browse: {refresh_interval: 1d}\n", 86400.0),
+    ],
+)
+def test_the_refresh_interval_reaches_the_plan(
+    launched: Recorder, terminal: None, tmp_path: Path, line: str, seconds: float | None
+) -> None:
+    config = write_config(tmp_path, "me: {name: ada}\n" + line)
+    assert cli.main(["--config", str(config), "browse"]) == 0
+    assert launched.plans[0].refresh_seconds == seconds
+
+
 # --- --focus -------------------------------------------------------------------------------------
 
 

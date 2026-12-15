@@ -12,11 +12,11 @@ import signal
 import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any
 
 from .. import query
 from ..sanitize import sanitize_text
-from . import result, source
+from ..statedir import state_dir_path
+from . import refresh, result, source
 from .interrupt import SIGNALS, Interrupt
 from .preflight import Plan
 
@@ -78,13 +78,15 @@ def _without_terminal_size_variables() -> Iterator[None]:
         os.environ.update(saved)
 
 
-def _read(plan: Plan) -> tuple[list[Any], str | None]:
-    """The rows (the read path of ``list``, with the preflight's query) and the status warning.
-    A query that costs too much on the stored rows is shown, not fatal: the screen opens empty."""
+def _read(plan: Plan) -> tuple[source.Snapshot, str | None]:
+    """The first read (the read path of ``list``, with the preflight's query, and the lookup of
+    ``--focus``) and the status warning. A query that costs too much on the stored rows is shown,
+    not fatal: the screen opens empty."""
     try:
-        return source.read_rows(plan.context, plan.query), plan.warning
+        snapshot = source.read_snapshot(plan.context, plan.query, focus=plan.focus)
+        return snapshot, plan.warning
     except query.QueryError as exc:
-        return [], sanitize_text(f"the query was not applied: {exc}")
+        return source.Snapshot([]), sanitize_text(f"the query was not applied: {exc}")
 
 
 def run(plan: Plan) -> int:
@@ -92,18 +94,27 @@ def run(plan: Plan) -> int:
 
     interrupt = Interrupt()
     try:
-        rows, warning = _read(plan)
+        snapshot, warning = _read(plan)
+        directory = state_dir_path()
         with _stderr_on_the_terminal(), _without_terminal_size_variables():
             app = BrowseApp(  # Textual reads the size variables here
                 interrupt,
                 warning=warning,
-                rows=rows,
+                snapshot=snapshot,
                 now=datetime.now(UTC),
                 query_text=plan.query_text,
                 has_result_file=plan.result_file is not None,
+                focus=plan.focus,
+                reader=lambda: source.read_snapshot(plan.context, plan.query),
+                detail_reader=lambda work_id: source.read_detail(plan.context, work_id),
+                refresh_seconds=plan.refresh_seconds,
+                stat=lambda: refresh.stat_signature(directory),
             )
-            with interrupt.installed():
-                app.run(mouse=False)
+            try:
+                with interrupt.installed():
+                    app.run(mouse=False)
+            finally:
+                app.shutdown_reads()  # every exit path joins the worker
     except Exception as exc:
         return _fail(f"the screen failed ({type(exc).__name__})")
     if interrupt.exit_code is not None:
