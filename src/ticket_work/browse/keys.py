@@ -1,5 +1,5 @@
 """The key bindings of ``browse``: one list that the reducer dispatches on, the help screen prints
-and a test compares with the key table of docs/design/browse-tui.md, so help cannot drift.
+and a test compares with the key table of docs/interface.md, so help cannot drift.
 
 ``keys`` and ``action`` are the two first cells of a row of that table, without the backticks.
 ``names`` are the key names the reducer receives (a printable character is its own name, the rest

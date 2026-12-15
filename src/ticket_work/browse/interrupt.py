@@ -30,7 +30,12 @@ class Interrupt:
         return self.received
 
     def _record(self, signum: int, frame: FrameType | None) -> None:
-        if self.received is None:  # the first one decides
+        self.record(signum)
+
+    def record(self, signum: int) -> None:
+        """Record a signal (the first one decides). Also for an end that no signal announced, such
+        as the hangup of the terminal that the gateway found while a child ran."""
+        if self.received is None:
             self.received = signum
 
     @staticmethod

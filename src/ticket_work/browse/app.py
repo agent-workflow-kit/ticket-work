@@ -123,6 +123,7 @@ class BrowseApp(App[None]):
         self._seen_size: tuple[int, int] | None = None
         self._drawn: tuple[Any, ...] | None = None
         self._ending = False
+        self._input_cutoff = 0.0  # keys created before this (monotonic time) are never acted on
         self._joined: bool | None = None  # whether the read threads had all ended at the stop
 
     def compose(self) -> ComposeResult:
@@ -168,6 +169,14 @@ class BrowseApp(App[None]):
     @property
     def terminal_size(self) -> tuple[int, int]:
         return self._seen_size or (self.size.width, self.size.height)
+
+    async def on_event(self, event: events.Event) -> None:
+        """Input that Textual had already read when a terminal child took the screen is dropped:
+        the keys of the human were meant for the screen as it was, and a quit among them must not
+        act once the child is done (docs/interface.md, browse (50))."""
+        if isinstance(event, events.Key | events.Paste) and event.time < self._input_cutoff:
+            return
+        await super().on_event(event)
 
     def on_key(self, event: events.Key) -> None:
         event.stop()
@@ -260,9 +269,11 @@ class BrowseApp(App[None]):
         """Run a command on the terminal (A-4): the screen is suspended (Textual leaves the
         alternate screen and raw mode and stops reading input), the gateway runs the child and
         waits for it, and the screen comes back and re-reads the list. The event loop is blocked
-        meanwhile, so no key of this screen can arrive (typeahead is discarded by the gateway), a
-        SIGINT sent to this process does nothing and SIGHUP and SIGTERM are forwarded to the child's
-        group by the gateway's wait and then end this screen through ``check_interrupt``."""
+        meanwhile, so no key of this screen can arrive (typeahead is discarded by the gateway, and
+        what Textual had read before the suspend is dropped by ``on_event``), a SIGINT sent to this
+        process does nothing and SIGHUP and SIGTERM are forwarded to the child's group by the
+        gateway's wait and then end this screen through ``check_interrupt``. A hangup of the
+        terminal that the gateway found is recorded here as SIGHUP."""
         runner, forward = self._terminal, self.model.forward
         if runner is None or forward is None:
             self.model.status = "no terminal command can run here"
@@ -278,10 +289,17 @@ class BrowseApp(App[None]):
                 outcome = runner(
                     args, actions.terminal_label(spec), notice, self._interrupt.pending
                 )
+                # Textual's input thread is stopped for the suspend: every key it had read is
+                # older than this moment and every later one is newer
+                self._input_cutoff = time.monotonic()
         except SuspendNotSupported:
             self.model.status = "this terminal cannot suspend the screen; nothing was run"
             return
+        if outcome.interrupted is not None:  # also a hangup that came with no signal
+            self._interrupt.record(outcome.interrupted)
         self.check_interrupt()  # a signal that ended the child ends the screen with its code
+        if self._ending:  # also a signal that came during the pause line: no read, no repaint
+            return
         self._drawn = None  # the screen is repainted whole, whatever the child left on it
         self.refresh(layout=True)
         self.dispatch(self.model.apply_terminal(spec, outcome))

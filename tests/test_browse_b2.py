@@ -241,6 +241,19 @@ def session(
             await pilot.press("d")
             await settle(pilot)
             await pilot.press("escape")
+            # the item with an open pending record is selected, and the two keys of the record
+            # run their terminal children (the fake runner records them)
+            # (the migration case has no such item and presses nothing here)
+            await pilot.press("home")
+            for _step in range(20):
+                if app.model.selected_id == "s:K-2":
+                    break
+                await pilot.press("j")
+            if app.model.selected_id == "s:K-2":
+                await pilot.press("c")
+                await settle(pilot)
+                await pilot.press("X")
+                await settle(pilot)
             await pilot.press("enter")  # open the pane on the current item, read the detail
             await settle(pilot)
             await pilot.press("r")
@@ -264,7 +277,7 @@ def test_b2_read_only_session(tmp_path: Path) -> None:
     app = session(runner=runner, terminal=terminal)
     assert app.return_code == 0 and app.reads.alive == 0
     ran = {call[call.index("--") - 1] for call in terminal.calls}  # the terminal children ran
-    assert {"sync", "start", "resume", "stop"} <= ran
+    assert ran == {"sync", "start", "resume", "stop", "confirm", "reject"}  # every terminal key
     assert all("--yes" not in call and "--json" not in call for call in terminal.calls)
     assert any("--dry-run" not in call and "prune" in call for call in runner.calls)  # a write ran
     assert any("--prompt-file=-" in call for call in runner.calls)

@@ -98,7 +98,7 @@ class PtySession:
     def drain(self) -> bytes:
         """Take what is already in the terminal's buffer (call it after the process exited: the
         harness keeps its own end open, so the terminal never reports an end by itself)."""
-        while True:
+        while self.master >= 0:
             ready, _, _ = select.select([self.master], [], [], 0)
             if not ready:
                 return self.output
@@ -109,12 +109,16 @@ class PtySession:
             if not chunk:
                 return self.output
             self.output += chunk
+        return self.output
 
     def _read_some(self, deadline: float) -> bool:
         """One bounded read; False at end of output (EIO or EOF); raises at the deadline."""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise PtyTimeout(f"timed out; output so far: {self.output[-400:]!r}")
+        if self.master < 0:  # the master was closed by the test: nothing more can be read
+            time.sleep(min(remaining, 0.05))
+            return False
         ready, _, _ = select.select([self.master], [], [], min(remaining, 1.0))
         if not ready:
             return True
@@ -151,14 +155,18 @@ class PtySession:
     def close_slave(self) -> None:
         """Drop the harness's own end, so closing the master hangs the terminal up."""
         if self._slave_open:
-            os.close(self.slave)
+            slave, self.slave = self.slave, -1
+            os.close(slave)
             self._slave_open = False
 
     def attributes_after(self) -> list[object]:
         return termios.tcgetattr(self.slave)
 
     def close_master(self) -> None:
-        os.close(self.master)
+        """Close the master (a hangup of the terminal when the slave end is closed too). The
+        descriptor is forgotten, so ``cleanup`` never closes a number that was reused."""
+        master, self.master = self.master, -1
+        os.close(master)
 
     def cleanup(self) -> None:
         """Stop the recorded process if a failed test left it running; close the descriptors."""
@@ -166,6 +174,8 @@ class PtySession:
             self.process.kill()
             self.process.wait(timeout=10)
         for name in ("master", "slave"):
+            if getattr(self, name) < 0:
+                continue
             try:
                 os.close(getattr(self, name))
             except OSError:

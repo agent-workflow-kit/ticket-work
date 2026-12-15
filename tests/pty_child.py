@@ -18,6 +18,9 @@ byte to it. Modes:
 - ``stop-self``: stops itself with SIGTSTP once, before the marker
 - ``killed``: kills itself with SIGKILL after the release
 - ``straggler``: leaves a grandchild of its group that ignores SIGTERM, then exits
+- ``ignore-hup``: ignores SIGHUP
+- ``trap-term``: on SIGTERM writes the file named by ``PTY_CHILD_TERMFILE`` and exits 0 at once
+- ``xoff``: reads one line from the terminal (the test types Ctrl-S before it) and exits 0
 """
 
 from __future__ import annotations
@@ -62,6 +65,16 @@ def main() -> int:
         os.kill(os.getpid(), signal.SIGTSTP)  # continued by the gateway; the marker comes after
     if mode == "ignore-term":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == "ignore-hup":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if mode == "trap-term":
+        term_file = Path(os.environ["PTY_CHILD_TERMFILE"])
+
+        def on_term(signum: int, frame: object) -> None:
+            term_file.write_text("got SIGTERM", encoding="utf-8")
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, on_term)
     if mode == "scramble":
         tty.setraw(0)
     if mode == "straggler":
@@ -81,6 +94,8 @@ def main() -> int:
         "sigint": handler_name(signal.SIGINT),
         "sigterm": handler_name(signal.SIGTERM),
         "sighup": handler_name(signal.SIGHUP),
+        "sigttou": handler_name(signal.SIGTTOU),
+        "sigttin": handler_name(signal.SIGTTIN),
         "argv": sys.argv[1:],
     }
     report.write_text(json.dumps(data), encoding="utf-8")
@@ -90,6 +105,10 @@ def main() -> int:
     if mode == "stdin":  # what typed-ahead input reaches the child (nothing, after the flush)
         ready, _, _ = select.select([0], [], [], 0.5)
         data["stdin"] = os.read(0, 256).decode("utf-8", "replace") if ready else ""
+        report.write_text(json.dumps(data), encoding="utf-8")
+        return 0
+    if mode == "xoff":  # the test types Ctrl-S and then a line: the line arrives after the stop
+        data["line"] = os.read(0, 256).decode("utf-8", "replace")
         report.write_text(json.dumps(data), encoding="utf-8")
         return 0
     if mode == "dialog":

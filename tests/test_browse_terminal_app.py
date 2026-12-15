@@ -23,6 +23,8 @@ from tests.test_browse_model import NOW
 
 require_textual()
 
+from textual import events  # noqa: E402
+
 from ticket_work.browse import actions  # noqa: E402
 from ticket_work.browse import app as browse_app  # noqa: E402
 from ticket_work.browse.actions import TerminalOutcome  # noqa: E402
@@ -33,8 +35,14 @@ ACTOR = "human:alex"
 
 
 class FakeTerminal:
-    def __init__(self, *outcomes: TerminalOutcome, interrupt: Interrupt | None = None) -> None:
+    def __init__(
+        self,
+        *outcomes: TerminalOutcome,
+        interrupt: Interrupt | None = None,
+        during: Callable[[], None] | None = None,
+    ) -> None:
         self.script = list(outcomes)
+        self.during = during  # what happens while the child runs (a signal, a key read earlier)
         self.calls: list[dict[str, Any]] = []
         self.interrupt = interrupt
         self.suspended = False
@@ -59,6 +67,8 @@ class FakeTerminal:
             }
         )
         self.events.append("run")
+        if self.during is not None:
+            self.during()
         return self.script.pop(0) if self.script else TerminalOutcome(0)
 
 
@@ -182,6 +192,65 @@ def test_a_signal_that_ended_the_child_ends_the_screen_with_its_code_and_reads_n
 
     app = drive(make(source, clock, terminal, interrupt=interrupt), scenario)
     assert app.return_code == 143
+
+
+def test_a_signal_during_the_pause_line_ends_the_screen_and_reads_nothing() -> None:
+    """The child ended by itself and the signal came while the pause line waited: the gateway
+    returns an ordinary outcome, and the list must not be read again after it (47)."""
+    source, clock = Source(1), Clock()
+    interrupt = Interrupt()
+    terminal = FakeTerminal(
+        TerminalOutcome(0), interrupt=interrupt, during=lambda: interrupt.record(signal.SIGTERM)
+    )
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        reads = source.list_calls
+        await pilot.press("s")
+        await until(app, pilot, lambda: app.return_code is not None)
+        assert source.list_calls == reads  # no list read was made
+
+    app = drive(make(source, clock, terminal, interrupt=interrupt), scenario)
+    assert app.return_code == 143
+
+
+def test_a_hangup_found_by_the_gateway_ends_the_screen_with_129_and_reads_nothing() -> None:
+    source, clock = Source(1), Clock()
+    terminal = FakeTerminal(TerminalOutcome(None, interrupted=signal.SIGHUP))
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        reads = source.list_calls
+        await pilot.press("s")  # nobody recorded a signal: the outcome alone says it
+        await until(app, pilot, lambda: app.return_code is not None)
+        assert source.list_calls == reads
+
+    app = drive(make(source, clock, terminal), scenario)
+    assert app.return_code == 129
+
+
+def test_keys_read_before_the_child_never_act_after_it() -> None:
+    """Textual had read ``sq`` in one go: the ``q`` that was queued behind the ``s`` must not quit
+    the screen once the child is done (50). A key typed afterwards acts."""
+    source, clock = Source(1), Clock()
+    holder: list[Any] = []
+
+    def queued_before() -> None:
+        holder[0].post_message(events.Key("q", "q"))  # read before the suspend, still queued
+        holder[0].post_message(events.Key("ctrl+c", None))  # a priority binding too
+
+    terminal = FakeTerminal(during=queued_before)
+    app = make(source, clock, terminal)
+    holder.append(app)
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.pause()
+        assert terminal.events == ["suspend", "run", "resume"]
+        assert app.return_code is None and not app._ending  # neither key quit the screen
+        await pilot.press("q")  # a key typed after the child is the human's
+        await until(app, pilot, lambda: app.return_code is not None)
+
+    assert drive(app, scenario).return_code == 0
 
 
 def test_without_a_suspend_nothing_runs_and_the_status_says_so() -> None:

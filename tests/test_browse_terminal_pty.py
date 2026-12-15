@@ -60,6 +60,7 @@ class Rig:
         self.fifo = tmp_path / "release"
         self.alive = tmp_path / "alive"
         self.report = tmp_path / "child.json"
+        self.term_file = tmp_path / "term"
         os.mkfifo(self.fifo)
         os.mkfifo(self.alive)
         self.release_end = os.open(self.fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -70,6 +71,7 @@ class Rig:
             "PTY_CHILD_FIFO": str(self.fifo),
             "PTY_CHILD_ALIVE": str(self.alive),
             "PTY_CHILD_REPORT": str(self.report),
+            "PTY_CHILD_TERMFILE": str(tmp_path / "term"),
         }
         python_args = ["-m", "ticket_work", "browse"] if real_child else [DRIVER]
         self.session = PtySession(
@@ -325,6 +327,38 @@ def test_a_signal_to_the_browse_reaches_the_childs_group_and_ends_it_with_its_co
     tail = session.output.rsplit(LEAVE_ALT, 1)[1]
     assert re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]", b"", tail).strip() == b""  # nothing printed after
     assert not target.exists()  # nothing written, the result file included
+
+
+def test_keys_already_read_before_the_child_started_never_act_after_it(make: Any) -> None:
+    """``sq`` arrives in one read: Textual's input thread has both keys when the ``s`` starts the
+    child, and the ``q`` behind it must not quit the screen once the child is done (50)."""
+    rig: Rig = make()
+    session = rig.session
+    session.send(b"sq")
+    session.read_until(b"CHILD-MARKER")
+    rig.release()
+    session.read_until(PAUSE)
+    enter_and_return(rig)
+    session.send(b"?")  # processed after the queued ``q``: a quit would come first
+    session.read_until(b"sync the item")
+    assert session.process.poll() is None
+    session.send(b"\x1b")
+    session.send(b"q")
+    assert session.wait() == 0
+
+
+def test_sigterm_reaches_the_child_first_and_a_child_that_handles_it_is_not_killed(
+    make: Any,
+) -> None:
+    rig: Rig = make("trap-term")
+    session = rig.session
+    session.send(b"s")
+    session.read_until(b"CHILD-MARKER")
+    session.signal(signal.SIGTERM)
+    assert session.wait() == 143
+    assert rig.term_file.read_text(encoding="utf-8") == "got SIGTERM"
+    session.drain()
+    assert session.attributes_after() == session.before
 
 
 def test_a_child_that_ignores_sigterm_is_killed_and_the_browse_ends_with_143(make: Any) -> None:

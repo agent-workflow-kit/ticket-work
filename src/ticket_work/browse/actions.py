@@ -281,8 +281,8 @@ def terminal_notice(spec: TerminalSpec, forward: Forward) -> str:
 class TerminalOutcome:
     """What a terminal child did. ``exit_code`` is None when it was killed by ``term_signal`` or
     never started (``start_error`` names the exception class). ``interrupted`` is the signal that
-    ended the browse itself while the child ran (the child's group was stopped; the screen ends
-    with 128 plus it)."""
+    ended the browse itself while the child ran, or ``SIGHUP`` for a hangup of the terminal that the
+    gateway found (the child's group was stopped; the screen ends with 128 plus it)."""
 
     exit_code: int | None
     term_signal: int | None = None
