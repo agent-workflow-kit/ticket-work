@@ -5,7 +5,7 @@ the parsed output."""
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -17,6 +17,7 @@ from ticket_work.store import Store
 
 INSTANCE = "t"
 NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+FAR_EXPIRY = timedelta(days=3650)  # a record a child process reads outlives the real clock
 RECENT = "2026-12-07T10:00:00Z"
 OLD = "2026-06-01T00:00:00Z"  # more than 90 days before NOW
 
@@ -97,7 +98,7 @@ def add_pending(store: Store, work_id: str, pending_id: str = "pd-aaaaaaaa", **f
         "plan_sha256": json.dumps({"transition": "a" * 64}),
         "summary": "move to review",
         "created": RECENT,
-        "expires": "2026-12-14T10:00:00Z",
+        "expires": durations.format_ts(NOW + FAR_EXPIRY),  # a child reads it with the real clock
         "actor": "auto:cron",
         "event": "pr_opened",
         "rule": "pr_opened",

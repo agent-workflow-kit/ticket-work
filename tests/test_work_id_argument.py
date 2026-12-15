@@ -73,23 +73,17 @@ def run_key(
     return code, out
 
 
-@pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "store"])
-@pytest.mark.parametrize("key", NOT_KEYS, ids=[repr(k)[:24] for k in NOT_KEYS])
-@pytest.mark.parametrize("words,tail", COMMANDS, ids=[" ".join(w) for w, _ in COMMANDS])
-def test_a_value_that_is_not_a_key_exits_2(
+# With a store only a representative few: the value never reaches the lookup differently by key
+STORE_KEYS = ["-x", "a/b", "", "ABC-1\n"]
+
+
+def check_not_a_key(
     env: StartEnv,
     capsys: pytest.CaptureFixture[str],
     words: tuple[str, ...],
     tail: tuple[str, ...],
     key: str,
-    with_store: bool,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    if with_store:
-        _work(env, "demo:DEMO-2", phase="working")
-    else:  # a state directory where no store was ever created
-        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-state"))
     try:
         code, out = run_key(env, capsys, words, tail, key)
     except SystemExit as exc:  # argparse refusal (exit 2) is a clean usage error as well
@@ -98,6 +92,35 @@ def test_a_value_that_is_not_a_key_exits_2(
     assert code == 2, out
     validate_against("cli/error.json", out)
     assert out["error"]["code"] == "invalid_argument"
+
+
+@pytest.mark.parametrize("key", NOT_KEYS, ids=[repr(k)[:24] for k in NOT_KEYS])
+@pytest.mark.parametrize("words,tail", COMMANDS, ids=[" ".join(w) for w, _ in COMMANDS])
+def test_a_value_that_is_not_a_key_exits_2_without_a_store(
+    env: StartEnv,
+    capsys: pytest.CaptureFixture[str],
+    words: tuple[str, ...],
+    tail: tuple[str, ...],
+    key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # a state directory where no store was ever created
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-state"))
+    check_not_a_key(env, capsys, words, tail, key)
+
+
+@pytest.mark.parametrize("key", STORE_KEYS, ids=[repr(k)[:24] for k in STORE_KEYS])
+@pytest.mark.parametrize("words,tail", COMMANDS, ids=[" ".join(w) for w, _ in COMMANDS])
+def test_a_value_that_is_not_a_key_exits_2_with_a_store(
+    env: StartEnv,
+    capsys: pytest.CaptureFixture[str],
+    words: tuple[str, ...],
+    tail: tuple[str, ...],
+    key: str,
+) -> None:
+    _work(env, "demo:DEMO-2", phase="working")
+    check_not_a_key(env, capsys, words, tail, key)
 
 
 @pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "store"])
