@@ -607,6 +607,7 @@ def test_result_file_path_checks(tmp_path: Path) -> None:
             "a\x00b",
             "bad\nname.json",
             "x" * 5000,
+            folder / ("a" * 250),  # the temporary name would pass NAME_MAX
         ]
         if os.geteuid() != 0:
             unusable.append(readonly / "r.json")
@@ -666,3 +667,24 @@ def test_the_plan_forwards_the_global_flags_the_children_will_need(
     plan = launched.plans[0]
     assert plan.config_path == str(config)
     assert plan.decision_ids == ["d1"] and plan.verbose and not plan.quiet
+
+
+# --- an interrupt before the screen's own handlers ----------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["preflight", "screen"])
+def test_an_interrupt_before_the_screen_is_130_with_no_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], terminal: None, where: str
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    if where == "preflight":
+        monkeypatch.setattr(preflight, "prepare", interrupted)
+    else:
+        monkeypatch.setattr(preflight, "prepare", lambda args: object())
+        monkeypatch.setattr(screen, "run", interrupted)
+    code = cli.main(["browse"])
+    captured = capsys.readouterr()
+    assert code == 130
+    assert captured.err == "" and captured.out == ""

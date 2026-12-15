@@ -14,6 +14,10 @@ import stat
 
 INTENTS = ("back", "open")
 MAX_PATH = 4096
+NAME_MAX = 255
+TEMPORARY_OVERHEAD = (
+    40  # ".", ".", PID, ".", 8 hex digits, ".tmp": room kept for the temporary name
+)
 
 
 class ResultFileError(Exception):
@@ -26,6 +30,14 @@ def path_problem(path: str) -> str | None:
         return "the path is empty or longer than 4096 characters"
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return "the path holds a control character"
+    try:
+        encoded = os.fsencode(path)
+    except UnicodeEncodeError:
+        return "the path cannot be encoded for the file system"
+    if any(len(part) > NAME_MAX for part in encoded.split(b"/")):
+        return "a component of the path is longer than 255 bytes"
+    if len(os.path.basename(encoded)) > NAME_MAX - TEMPORARY_OVERHEAD:
+        return "the file name is too long (at most 215 bytes: the temporary name is longer)"
     directory = os.path.dirname(path) or "."
     try:
         parent = os.stat(directory)

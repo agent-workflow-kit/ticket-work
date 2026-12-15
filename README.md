@@ -132,8 +132,8 @@ Notes on behavior that matter day to day:
 | Exit | Meaning |
 |---|---|
 | 0 | success (including `unchanged` and `already_running`) |
-| 1 | internal error |
-| 2 | usage, invalid config, `human_only` |
+| 1 | internal error (for `browse` also reason `result_file`: the result file could not be written) |
+| 2 | usage, invalid config, `human_only` (for `browse` also reasons `tui_missing`, `no_terminal`, `result_file`, `bad_focus`) |
 | 10 | not found |
 | 11 | a pre-hook vetoed |
 | 12 | a lower tool failed or is missing |
@@ -142,6 +142,7 @@ Notes on behavior that matter day to day:
 | 20 | refused, with a `reason` |
 | 21 | ambiguous key |
 | 22 | `start`: nothing to start (reasons `empty`, `no_capacity`, `pending_exists`, `scan_exhausted`) |
+| 129, 130, 143 | `browse` only: SIGHUP, SIGINT or SIGTERM ended the screen; nothing is printed or written (the result file included) |
 
 The refusal reasons and each command's own codes are in the interface.
 

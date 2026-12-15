@@ -9,6 +9,7 @@ bounded. Signals go to that process only.
 from __future__ import annotations
 
 import json
+import os
 import re
 import signal
 from collections.abc import Iterator
@@ -16,9 +17,10 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("textual")
+from tests.helpers import require_textual, validate_against
 
-from tests.helpers import validate_against  # noqa: E402
+require_textual()
+
 from tests.ptyharness import PtySession  # noqa: E402
 
 DRAWN = b"ticket-work browse"
@@ -34,9 +36,16 @@ def started(tmp_path: Path) -> Iterator[list[PtySession]]:
 
 
 def start(
-    started: list[PtySession], tmp_path: Path, *args: str, term: str | None = "xterm"
+    started: list[PtySession],
+    tmp_path: Path,
+    *args: str,
+    term: str | None = "xterm",
+    extra_env: dict[str, str] | None = None,
+    stderr_file: Path | None = None,
 ) -> PtySession:
-    session = PtySession(["browse", *args], tmp_path, term=term)
+    session = PtySession(
+        ["browse", *args], tmp_path, term=term, extra_env=extra_env, stderr_file=stderr_file
+    )
     started.append(session)
     return session
 
@@ -93,13 +102,67 @@ def test_a_signal_ends_it_with_the_terminal_restored_and_nothing_written(
     assert list(folder.iterdir()) == []  # nothing written, the result file included
 
 
-def test_closing_the_terminal_ends_the_process(started: list[PtySession], tmp_path: Path) -> None:
-    session = start(started, tmp_path)
+def test_closing_the_terminal_ends_the_process_with_129_and_writes_nothing(
+    started: list[PtySession], tmp_path: Path
+) -> None:
+    folder = tmp_path / "out"
+    folder.mkdir()
+    session = start(started, tmp_path, "--result-file", str(folder / "result.json"))
     session.read_until(DRAWN)
     session.close_slave()
     session.close_master()
-    code = session.process.wait(timeout=30)
-    assert code in (129, 1)  # the hangup, or the closed terminal seen first; never a hang
+    assert session.process.wait(timeout=30) == 129
+    assert list(folder.iterdir()) == []
+
+
+def test_a_redirected_stderr_stays_clean_and_the_screen_draws_on_the_terminal(
+    started: list[PtySession], tmp_path: Path
+) -> None:
+    """Textual draws to the stderr descriptor: with stderr redirected (an explicit human actor
+    allows it) the screen still draws on the terminal and the redirect gets no escape code."""
+    errors = tmp_path / "stderr.txt"
+    session = start(started, tmp_path, "--actor", "human:x", stderr_file=errors)
+    session.read_until(DRAWN)
+    session.send(b"q")
+    assert session.wait() == 0
+    session.drain()
+    assert b"\x1b[?1049h" in session.output and LEAVE_ALT_SCREEN in session.output
+    assert errors.read_bytes() == b""
+
+
+def test_stderr_is_restored_before_an_error_line_after_the_screen(
+    started: list[PtySession], tmp_path: Path
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can write into a read-only directory")
+    errors = tmp_path / "stderr.txt"
+    folder = tmp_path / "out"
+    folder.mkdir()
+    target = folder / "result.json"
+    session = start(
+        started, tmp_path, "--actor", "human:x", "--result-file", str(target), stderr_file=errors
+    )
+    session.read_until(DRAWN)
+    folder.chmod(0o500)  # the write after the screen fails
+    try:
+        session.send(b"q")
+        assert session.wait() == 1
+    finally:
+        folder.chmod(0o700)
+    session.drain()
+    text = errors.read_text(encoding="utf-8")
+    assert text.startswith("ticket-work: error: internal (result_file): ")
+    assert "\x1b" not in text
+    assert b"error: internal" not in session.output  # nothing of it on the terminal
+
+
+def test_huge_columns_and_lines_do_not_hang_the_screen(
+    started: list[PtySession], tmp_path: Path
+) -> None:
+    session = start(started, tmp_path, extra_env={"COLUMNS": "99999999999", "LINES": "-5"})
+    session.read_until(DRAWN)
+    session.send(b"q")
+    assert session.wait() == 0
 
 
 def test_ctrl_c_and_ctrl_q_quit_like_q(started: list[PtySession], tmp_path: Path) -> None:

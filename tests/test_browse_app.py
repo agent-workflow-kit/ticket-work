@@ -9,7 +9,9 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("textual")
+from tests.helpers import require_textual
+
+require_textual()
 
 from textual.widgets import Footer, Header, Static  # noqa: E402
 

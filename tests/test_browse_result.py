@@ -126,3 +126,24 @@ def test_the_schema_rejects_a_wrong_document() -> None:
         with pytest.raises(ValidationError):
             validate_against("cli/browse-result.json", bad)
     validate_against("cli/browse-result.json", {"intent": "open", "selected": ["s:K-1"]})
+
+
+def test_a_basename_too_long_for_the_temporary_name_is_refused(box: Path) -> None:
+    assert result.path_problem(str(box / ("a" * 215))) is None
+    for length in (216, 250):
+        assert result.path_problem(str(box / ("a" * length))) is not None
+
+
+def test_a_multibyte_basename_is_counted_in_bytes(box: Path) -> None:
+    assert result.path_problem(str(box / ("\u00e9" * 107))) is None  # 214 bytes
+    assert result.path_problem(str(box / ("\u00e9" * 108))) is not None  # 216 bytes
+
+
+def test_a_component_over_255_bytes_is_refused(box: Path) -> None:
+    assert result.path_problem(str(box / ("d" * 256) / "r.json")) is not None
+
+
+def test_a_refused_long_basename_writes_nothing(box: Path) -> None:
+    with pytest.raises(result.ResultFileError):
+        result.write(str(box / ("a" * 250)), "back", [])
+    assert list(box.iterdir()) == []

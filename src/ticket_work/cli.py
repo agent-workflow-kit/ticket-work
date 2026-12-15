@@ -53,6 +53,7 @@ DESCRIPTION = (
 EXIT_OK = 0
 EXIT_INTERNAL = 1
 EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
 
 ACTOR_RE = re.compile(r"^(human|auto):[A-Za-z0-9._@-]{1,64}$")
 DECISION_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
@@ -800,7 +801,12 @@ def _browse_command(args: argparse.Namespace) -> int:
             details=exc.details,
             as_json=args.json,
         )
-    return browse_screen.run(plan)
+    except KeyboardInterrupt:  # before the screen: the terminal is still in normal mode
+        return EXIT_INTERRUPTED
+    try:
+        return browse_screen.run(plan)
+    except KeyboardInterrupt:  # before the screen's own handlers are installed
+        return EXIT_INTERRUPTED
 
 
 HANDLERS["browse"] = _browse_command

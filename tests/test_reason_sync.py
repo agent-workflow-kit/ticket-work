@@ -63,6 +63,7 @@ def test_every_reason_the_browse_code_raises_is_registered() -> None:
                     if isinstance(arg, ast.Constant):
                         used.add(str(arg.value))
     assert used, "the scan found no reason; it would pass for any code"
+    assert "result_file" in used  # the exit-1 reason of a result file that cannot be written
     assert sorted(used - registered) == []
 
 

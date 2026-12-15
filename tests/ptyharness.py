@@ -45,6 +45,7 @@ class PtySession:
         term: str | None = "xterm",
         size: tuple[int, int] = (24, 80),
         extra_env: dict[str, str] | None = None,
+        stderr_file: Path | None = None,
     ) -> None:
         self.master, self.slave = pty.openpty()
         self._set_size(*size)
@@ -56,16 +57,19 @@ class PtySession:
             env["TERM"] = term
         env.update(extra_env or {})
         self.output = b""
+        redirected = None if stderr_file is None else stderr_file.open("wb")
         self.process = subprocess.Popen(
             [sys.executable, "-c", _WRAPPER, "-m", "ticket_work", *args],
             stdin=self.slave,
             stdout=self.slave,
-            stderr=self.slave,
+            stderr=self.slave if redirected is None else redirected,
             env=env,
             cwd=root,
             start_new_session=True,
             close_fds=True,
         )
+        if redirected is not None:
+            redirected.close()
         self.pid = self.process.pid
         self._slave_open = True
 

@@ -7,12 +7,19 @@ import importlib.metadata
 import re
 import tomllib
 
-import pytest
-
-from tests.helpers import ROOT
+from tests.helpers import ROOT, require_textual
 
 PIN = "textual>=8.2,<9"
-PERMISSIVE = ("MIT", "BSD", "Apache", "PSF", "Python Software Foundation", "ISC")
+# Permissive licenses as whole words (SPDX identifiers, Trove classifier names, license titles);
+# the match is on word boundaries, so "LIMITED" is not "MIT" and "DISCLAIMER" is not "ISC".
+PERMISSIVE = re.compile(
+    r"(?<![A-Za-z0-9])(MIT|BSD(?:-[0-9]-Clause)?|Apache(?:-2\.0)?|PSF(?:-2\.0)?|ISC|"
+    r"Python Software Foundation)(?![A-Za-z0-9])"
+)
+# Any copyleft marker rejects, whatever else the text says (an "OR MIT" does not rescue it).
+COPYLEFT = re.compile(
+    r"(?<![A-Za-z0-9])(A?GPL|LGPL)(?![A-Za-z])|GNU (Affero |Lesser |Library )?General Public"
+)
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 LOCK = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
 DESIGN = (ROOT / "docs" / "design.md").read_text(encoding="utf-8")
@@ -78,13 +85,15 @@ def license_text(name: str) -> str:
 
 
 def is_permissive(text: str) -> bool:
-    return any(word in text for word in PERMISSIVE)
+    if COPYLEFT.search(text):
+        return False
+    return PERMISSIVE.search(text) is not None
 
 
 def test_tui_dependency_licenses() -> None:
     """Every installed package of the extra's closure has a permissive license (skipped when the
     extra is not installed)."""
-    pytest.importorskip("textual")
+    require_textual()
     for name in closure("textual"):
         text = license_text(name)
         assert is_permissive(text), f"{name}: {text!r}"
@@ -93,4 +102,14 @@ def test_tui_dependency_licenses() -> None:
 def test_the_license_check_can_fail() -> None:
     assert not is_permissive("GNU General Public License v3 (GPLv3)")
     assert not is_permissive("")
+    assert not is_permissive("GNU General Public License v3 ... LIMITED ... warranty")
+    assert not is_permissive("GNU Affero General Public License ... DISCLAIMER of warranty")
+    assert not is_permissive("GPL-3.0-or-later OR MIT")
+    assert not is_permissive("LGPL-2.1-only")
+    assert not is_permissive("License :: OSI Approved :: GNU Lesser General Public License v3")
+    assert not is_permissive("Proprietary, LIMITED, DISCLAIMER")
+    assert is_permissive("MIT")
+    assert is_permissive("Apache-2.0")
+    assert is_permissive("License :: OSI Approved :: BSD License")
+    assert is_permissive("License :: OSI Approved :: Python Software Foundation License")
     assert is_permissive("License :: OSI Approved :: MIT License")

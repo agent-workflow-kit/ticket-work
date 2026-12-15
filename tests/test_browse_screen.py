@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import types
@@ -137,4 +138,46 @@ def test_a_result_file_that_cannot_be_written_is_exit_1(
     install_app(monkeypatch, lambda app: None)
     target = tmp_path / "gone" / "r.json"
     assert screen.run(plan(target)) == 1
-    assert "result file" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err.startswith("ticket-work: error: internal (result_file): ")
+    assert "the directory does not exist" in err and err.count("\n") == 1
+
+
+def test_the_signals_are_blocked_while_the_result_file_is_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ticket_work.browse import result
+
+    install_app(monkeypatch, lambda app: None)
+    guarded: set[int] = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+    seen: list[set[int]] = []
+
+    def fake_write(path: str, intent: str, selected: list[str]) -> None:
+        seen.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+
+    monkeypatch.setattr(result, "write", fake_write)
+    assert screen.run(plan(tmp_path / "r.json")) == 0
+    assert len(seen) == 1 and guarded <= seen[0]
+    assert not guarded & set(signal.pthread_sigmask(signal.SIG_BLOCK, []))  # unblocked after
+
+
+def test_the_signals_are_blocked_again_not_left_blocked_when_the_write_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    install_app(monkeypatch, lambda app: None)
+    assert screen.run(plan(tmp_path / "gone" / "r.json")) == 1
+    guarded: set[int] = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+    assert not guarded & set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+
+def test_columns_and_lines_are_not_given_to_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("LINES", "50")
+    seen: list[tuple[str | None, str | None]] = []
+    install_app(
+        monkeypatch,
+        lambda app: seen.append((os.environ.get("COLUMNS"), os.environ.get("LINES"))),
+    )
+    assert screen.run(plan()) == 0
+    assert seen == [(None, None)]
+    assert os.environ["COLUMNS"] == "200" and os.environ["LINES"] == "50"  # put back
