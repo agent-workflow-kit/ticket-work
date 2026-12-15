@@ -37,6 +37,12 @@ A missing required tool is exit 12 `tool_missing`, and the message names its ins
 uv tool install git+https://github.com/agent-workflow-kit/ticket-work
 ```
 
+`ticket-work browse`, the terminal interface over your work items, needs the optional extra (Textual); every other command works without it:
+
+```sh
+uv tool install 'ticket-work[tui] @ git+https://github.com/agent-workflow-kit/ticket-work'
+```
+
 ### Early trigger from pr-watch
 
 Cron stays the guaranteed path. If you also run pr-watch, a merged or closed pull request can start `sync` early (the example wires only those two events; `on-opened` and `on-ready` can be wired the same way), with `sync --early` in pr-watch's own hook configuration (ticket-work never reads that file and never calls pr-watch):
@@ -80,6 +86,7 @@ ticket-work resume KEY [--mode interactive|headless] [--prompt-file F]
 ticket-work sync [KEY | --early]
 ticket-work list [--board B] [--phase P]... [--needs-attention] [--label k=v]... [--pr PR] [--all] [--query Q | --query-file F]
 ticket-work show KEY
+ticket-work browse [--focus KEY] [--query Q] [--result-file PATH]
 ticket-work stop KEY
 ticket-work link KEY PR
 ticket-work unlink KEY PR
@@ -223,7 +230,7 @@ ticket-work cron uninstall
 - Tool design guide: [`../awkit-docs/design-guide.md`](../awkit-docs/design-guide.md) ([published](https://github.com/agent-workflow-kit/awkit-docs/blob/main/design-guide.md))
 - This tool's design: [`docs/design.md`](docs/design.md)
 - This tool's interface: [`docs/interface.md`](docs/interface.md)
-- The planned `browse` TUI (1.x): [`docs/design/browse-tui.md`](docs/design/browse-tui.md)
+- The `browse` TUI (1.x, being built stage by stage; the skeleton is in): [`docs/design/browse-tui.md`](docs/design/browse-tui.md)
 
 ## License
 

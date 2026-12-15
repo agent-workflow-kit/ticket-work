@@ -95,6 +95,14 @@ def _human_only(what: str) -> ContextError:
 
 def _check_human_only(args: argparse.Namespace, context: Context) -> None:
     command = args.command
+    if command == "browse" and not context.human:
+        # an auto: actor, or no --actor and no terminal on stdin and stderr (an explicit human
+        # --actor has no stderr requirement)
+        raise ContextError(
+            "browse needs a human actor: pass --actor human:NAME, or run it with stdin and "
+            "stderr on a terminal",
+            "human_only",
+        )
     if args.yes and not context.human:
         raise _human_only("--yes")
     if command == "sync" and args.early and context.human:

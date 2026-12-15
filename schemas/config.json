@@ -776,6 +776,33 @@
       "additionalProperties": false,
       "required": []
     },
+    "browse": {
+      "type": "object",
+      "description": "The browse terminal interface. query is validated where it is used (an invalid one is a warning on the screen and is ignored; it never fails a command).",
+      "properties": {
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "refresh_interval": {
+          "oneOf": [
+            {
+              "const": 0
+            },
+            {
+              "$ref": "#/$defs/duration_early"
+            }
+          ],
+          "default": "5s",
+          "description": "0 or 0s turns the periodic re-read off; otherwise 1s to 1d."
+        }
+      },
+      "additionalProperties": false,
+      "required": []
+    },
     "restore_on_failure": {
       "type": "boolean",
       "default": true

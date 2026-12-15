@@ -1,0 +1,172 @@
+"""``browse`` on a real pseudo-terminal: draws, quits on ``q``, ends on the three signals and on a
+hangup with the terminal restored and nothing written (docs/design/browse-tui.md, Terminal
+behavior). These need the Textual extra (CI installs it with the dev group); without it they skip.
+
+Every wait is on terminal output or on the exit of the one process the harness started, and is
+bounded. Signals go to that process only.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import signal
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("textual")
+
+from tests.helpers import validate_against  # noqa: E402
+from tests.ptyharness import PtySession  # noqa: E402
+
+DRAWN = b"ticket-work browse"
+LEAVE_ALT_SCREEN = b"\x1b[?1049l"
+
+
+@pytest.fixture
+def started(tmp_path: Path) -> Iterator[list[PtySession]]:
+    sessions: list[PtySession] = []
+    yield sessions
+    for session in sessions:
+        session.cleanup()
+
+
+def start(
+    started: list[PtySession], tmp_path: Path, *args: str, term: str | None = "xterm"
+) -> PtySession:
+    session = PtySession(["browse", *args], tmp_path, term=term)
+    started.append(session)
+    return session
+
+
+def visible_text_after_restore(output: bytes) -> str:
+    """The text printed after the screen was left (escape sequences removed)."""
+    tail = output.rsplit(LEAVE_ALT_SCREEN, 1)[1]
+    return re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]", b"", tail).decode("utf-8", "replace").strip()
+
+
+def test_q_exits_zero_with_the_terminal_restored(started: list[PtySession], tmp_path: Path) -> None:
+    session = start(started, tmp_path)
+    session.read_until(DRAWN)
+    session.send(b"q")
+    assert session.wait() == 0
+    session.drain()
+    assert LEAVE_ALT_SCREEN in session.output
+    assert session.attributes_after() == session.before
+    assert visible_text_after_restore(session.output) == ""
+
+
+def test_q_writes_the_result_file_for_back(started: list[PtySession], tmp_path: Path) -> None:
+    target = tmp_path / "out" / "result.json"
+    target.parent.mkdir()
+    session = start(started, tmp_path, "--result-file", str(target))
+    session.read_until(DRAWN)
+    assert not target.exists()  # nothing is written while the screen is open
+    session.send(b"q")
+    assert session.wait() == 0
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert document == {"intent": "back", "selected": []}
+    validate_against("cli/browse-result.json", document)
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert [p.name for p in target.parent.iterdir()] == ["result.json"]
+
+
+@pytest.mark.parametrize(
+    ("signum", "code"),
+    [(signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)],
+)
+def test_a_signal_ends_it_with_the_terminal_restored_and_nothing_written(
+    started: list[PtySession], tmp_path: Path, signum: signal.Signals, code: int
+) -> None:
+    folder = tmp_path / "out"
+    folder.mkdir()
+    session = start(started, tmp_path, "--result-file", str(folder / "result.json"))
+    session.read_until(DRAWN)
+    session.signal(signum)
+    assert session.wait() == code
+    session.drain()
+    assert session.attributes_after() == session.before
+    assert LEAVE_ALT_SCREEN in session.output
+    assert visible_text_after_restore(session.output) == ""  # nothing printed, no envelope
+    assert list(folder.iterdir()) == []  # nothing written, the result file included
+
+
+def test_closing_the_terminal_ends_the_process(started: list[PtySession], tmp_path: Path) -> None:
+    session = start(started, tmp_path)
+    session.read_until(DRAWN)
+    session.close_slave()
+    session.close_master()
+    code = session.process.wait(timeout=30)
+    assert code in (129, 1)  # the hangup, or the closed terminal seen first; never a hang
+
+
+def test_ctrl_c_and_ctrl_q_quit_like_q(started: list[PtySession], tmp_path: Path) -> None:
+    for key in (b"\x03", b"\x11"):
+        session = start(started, tmp_path)
+        session.read_until(DRAWN)
+        session.send(key)
+        assert session.wait() == 0, key
+        assert session.attributes_after() == session.before
+
+
+def test_other_keys_do_nothing(started: list[PtySession], tmp_path: Path) -> None:
+    """A key with no binding does not end the screen: it still answers to ``q`` after."""
+    session = start(started, tmp_path)
+    session.read_until(DRAWN)
+    session.send(b"xyz")
+    session.send(b"q")
+    assert session.wait() == 0
+
+
+def test_dumb_terminal_is_refused_without_drawing(
+    started: list[PtySession], tmp_path: Path
+) -> None:
+    session = start(started, tmp_path, term="dumb")
+    assert session.wait() == 2
+    session.drain()
+    assert b"no_terminal" in session.output
+    assert LEAVE_ALT_SCREEN not in session.output
+
+
+def test_unset_term_is_refused(started: list[PtySession], tmp_path: Path) -> None:
+    session = start(started, tmp_path, term=None)
+    assert session.wait() == 2
+    session.drain()
+    assert b"no_terminal" in session.output
+
+
+@pytest.mark.parametrize("piped", ["stdin", "stdout"])
+def test_a_piped_stdin_or_stdout_is_refused(tmp_path: Path, piped: str) -> None:
+    """The real command with a pipe on stdin (a terminal on stdout), then the reverse, exits 2
+    within a bounded time and names the reason."""
+    import os
+    import pty
+    import subprocess
+    import sys
+
+    from tests.helpers import ROOT, isolated_env
+
+    env = isolated_env(tmp_path)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    env["TERM"] = "xterm"
+    master, slave = pty.openpty()
+    try:
+        streams: dict[str, int] = {"stdin": slave, "stdout": slave}
+        streams[piped] = subprocess.PIPE
+        done = subprocess.run(
+            [sys.executable, "-m", "ticket_work", "browse"],
+            env=env,
+            cwd=tmp_path,
+            stdin=streams["stdin"],
+            stdout=streams["stdout"],
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert done.returncode == 2, done
+    assert b"no_terminal" in done.stderr

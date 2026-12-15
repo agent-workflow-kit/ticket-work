@@ -103,6 +103,10 @@ cleanup:
 
 restore_on_failure: true          # run the restore flow when a start fails after a step landed
 
+browse:                           # the terminal interface (ticket-work browse; needs the tui extra)
+  query: null                     # the query browse starts with when --query is not given, for example "needs_attention"; an invalid one is a warning on the screen and is ignored
+  refresh_interval: 5s            # how often browse re-reads the store: 1s to 1d, or 0 (also 0s) to turn it off
+
 retention:
   work: 90d                       # prune age for finished work items
   pending: 30d                    # prune age for resolved pending records
