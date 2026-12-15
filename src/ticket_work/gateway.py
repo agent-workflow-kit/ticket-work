@@ -25,6 +25,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -345,6 +346,7 @@ class HookRun:
     timed_out: bool
     output_too_large: bool
     pgid: int
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -586,12 +588,16 @@ def _wait_group(
     timeout: float | None,
     outputs: Sequence[IO[bytes]],
     cap: int,
+    cancel: Callable[[], bool] | None = None,
 ) -> str:
-    """Wait for the leader of a hook group: ``exited``, ``timeout`` or ``too_large``."""
+    """Wait for the leader of a hook group: ``exited``, ``timeout``, ``too_large`` or
+    ``cancelled`` (``cancel()`` turned true)."""
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         if _leader_exited(proc):
             return "exited"
+        if cancel is not None and cancel():
+            return "cancelled"
         if _over_cap(outputs, cap):
             return "too_large"
         if deadline is not None and time.monotonic() >= deadline:
@@ -695,12 +701,13 @@ class Gateway:
         self,
         argv: Sequence[str],
         *,
-        stdin: str,
+        stdin: str | None,
         timeout: float,
         env: Mapping[str, str],
         cwd: str | None = None,
         output_cap: int = HOOK_OUTPUT_CAP,
         on_group: Callable[[int], None] | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> HookRun:
         """Run a hook in its own process group (a new session, so the group id is the child's pid).
 
@@ -711,8 +718,9 @@ class Gateway:
         get a grace period). The group is also killed when the leader exits by itself, so no
         process is left in the hook's process group after the call (a process that left the group
         with ``setsid`` is out of reach). A leader that exited with more than ``output_cap`` bytes
-        on either stream counts as ``output_too_large`` too. ``FileNotFoundError`` when the
-        program is not found."""
+        on either stream counts as ``output_too_large`` too. ``stdin`` ``None`` is ``/dev/null``.
+        ``cancel`` is polled while waiting; once it is true the group is stopped as after a
+        timeout (``cancelled``). ``FileNotFoundError`` when the program is not found."""
         if not argv:
             raise GatewayError("an empty argv")
         found = _find_executable(argv[0], env.get("PATH"))
@@ -726,9 +734,12 @@ class Gateway:
             tempfile.TemporaryFile() as err,
             tempfile.TemporaryFile() as inp,
         ):
-            inp.write(stdin.encode("utf-8", errors="replace"))
-            inp.flush()
-            inp.seek(0)
+            stdin_arg: int | IO[bytes] = subprocess.DEVNULL
+            if stdin is not None:
+                inp.write(stdin.encode("utf-8", errors="replace"))
+                inp.flush()
+                inp.seek(0)
+                stdin_arg = inp
             pgid = 0
             proc: subprocess.Popen[bytes] | None = None
             polite = True
@@ -736,7 +747,7 @@ class Gateway:
             try:
                 proc = subprocess.Popen(
                     full,
-                    stdin=inp,
+                    stdin=stdin_arg,
                     stdout=out,
                     stderr=err,
                     cwd=cwd,
@@ -750,11 +761,11 @@ class Gateway:
                 # SystemExit, so the handler below stops this group; a SIGKILL cannot be handled.
                 if on_group is not None:
                     on_group(pgid)
-                state = _wait_group(proc, timeout, (out, err), output_cap)
-                # Only a timeout is stopped politely: a writer that passed the cap is killed at
-                # once (a SIGTERM grace would let it keep writing), and an exited leader leaves
-                # only stragglers.
-                polite = state == "timeout"
+                state = _wait_group(proc, timeout, (out, err), output_cap, cancel)
+                # Only a timeout or a cancel is stopped politely: a writer that passed the cap is
+                # killed at once (a SIGTERM grace would let it keep writing), and an exited leader
+                # leaves only stragglers.
+                polite = state in ("timeout", "cancelled")
             except BaseException:
                 # Once the process exists, any failure (an interrupt included) kills its group.
                 if proc is not None:
@@ -774,7 +785,35 @@ class Gateway:
                 timed_out=state == "timeout",
                 output_too_large=state == "too_large",
                 pgid=pgid,
+                cancelled=state == "cancelled",
             )
+
+    def run_self(
+        self,
+        args: Sequence[str],
+        *,
+        stdin: str | None,
+        timeout: float,
+        env: Mapping[str, str],
+        output_cap: int,
+        cancel: Callable[[], bool] | None = None,
+        on_group: Callable[[int], None] | None = None,
+    ) -> HookRun:
+        """Run this tool itself as a captured child: ``<python> -P -m ticket_work <args>`` in its
+        own process group and session (no terminal), standard input ``/dev/null`` or ``stdin``,
+        output captured up to ``output_cap`` bytes per stream, the whole of ``env`` explicit, no
+        shell. ``args`` are built by the caller from a closed set (``browse.actions``); this
+        entry adds nothing to them. Stopped by group on a timeout, the cap or ``cancel``."""
+        argv = [sys.executable, "-P", "-m", "ticket_work", *args]
+        return self.run_hook(
+            argv,
+            stdin=stdin,
+            timeout=timeout,
+            env=env,
+            output_cap=output_cap,
+            on_group=on_group,
+            cancel=cancel,
+        )
 
     # --- sibling tools ------------------------------------------------------------------------
 

@@ -14,9 +14,10 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 from .. import query
+from ..gateway import Gateway
 from ..sanitize import sanitize_text
 from ..statedir import StateError, state_dir_path
-from . import reads, refresh, result, source
+from . import actions, children, reads, refresh, result, source
 from .interrupt import SIGNALS, Interrupt
 from .preflight import Plan
 
@@ -143,6 +144,16 @@ def _run(plan: Plan, stuck: list[bool]) -> int:
                 detail_reader=lambda work_id: source.read_detail(plan.context, work_id),
                 refresh_seconds=plan.refresh_seconds,
                 stat=lambda: refresh.stat_signature(directory),
+                # the actions: the actor the preflight resolved goes to every child (BT-17), and
+                # the children get this process's own environment, as a shell would pass it
+                forward=actions.Forward(
+                    actor=plan.actor,
+                    config_path=plan.config_path,
+                    decision_ids=tuple(plan.decision_ids),
+                    verbose=plan.verbose,
+                    quiet=plan.quiet,
+                ),
+                runner=children.gateway_runner(Gateway(), dict(os.environ)),
             )
             try:
                 with interrupt.installed():

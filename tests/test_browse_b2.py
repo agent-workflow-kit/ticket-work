@@ -10,10 +10,11 @@ import asyncio
 import builtins
 import contextlib
 import io
+import itertools
 import sqlite3
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ import pytest
 
 from tests.helpers import require_textual
 from tests.storefix import INSTANCE, add_event, open_store, setup_environment, state_path
+from tests.test_browse_actions import PRUNE_PLAN, SYNC_PLAN, done
 from tests.test_readside import seed_mixed
 
 require_textual()
@@ -28,8 +30,8 @@ require_textual()
 from textual import events  # noqa: E402
 
 from ticket_work import store as store_module  # noqa: E402
+from ticket_work.browse import actions, keys, source  # noqa: E402
 from ticket_work.browse import app as browse_app  # noqa: E402
-from ticket_work.browse import keys, source  # noqa: E402
 from ticket_work.browse.interrupt import Interrupt  # noqa: E402
 from ticket_work.store import MIGRATIONS, SCHEMA_VERSION, Store  # noqa: E402
 
@@ -107,7 +109,23 @@ def populate(tmp_path: Path) -> tuple[Path, Path]:
 
 def every_key() -> list[str]:
     names = [n for b in keys.BINDINGS for n in b.names if n not in QUIT_KEYS]
-    return [*names, *"0123456789", "x", "tab", "ctrl+x", "f1", "delete", "backspace"]
+    return [*names, *"0123456789", "x", "y", "n", "tab", "ctrl+x", "f1", "delete", "backspace"]
+
+
+class WritesNothing:
+    """The runner of the session: every child is a fake that answers with a plan or a result and
+    touches nothing (the real children are the CLI's own commands, which write by design)."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self, args: Sequence[str], stdin: str | None, cancelled: Callable[[], bool]
+    ) -> actions.Outcome:
+        self.calls.append(list(args))
+        if "sync" in args:
+            return done(0, SYNC_PLAN)
+        return done(0, PRUNE_PLAN if "--dry-run" in args else {"dry_run": False})
 
 
 @contextlib.contextmanager
@@ -131,7 +149,7 @@ def no_writes_through_python() -> Iterator[list[str]]:
         yield attempts
 
 
-def session(timeout: float = 120) -> browse_app.BrowseApp:
+def session(timeout: float = 120, runner: WritesNothing | None = None) -> browse_app.BrowseApp:
     """Press every key against the real read path (``a`` reads with the retention setting, as
     ``screen.run`` wires it), then a refresh, then quit."""
     context = Context()
@@ -142,11 +160,15 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
         settings=settings,
         reader=lambda: source.read_snapshot(context, None, all_items=settings.all_items),
         detail_reader=lambda work_id: source.read_detail(context, work_id),
+        forward=actions.Forward(actor="human:alex"),
+        runner=runner or WritesNothing(),
     )
+    ticks = itertools.count(1000, 1)  # a clock that runs one second per look: no 300 ms wait
+    app.model.mono = lambda: float(next(ticks))
 
     async def settle(pilot: Any) -> None:
         deadline = time.monotonic() + timeout
-        while app.reads.busy("rows") or app.reads.busy("detail"):
+        while app.reads.busy("rows") or app.reads.busy("detail") or app.reads.busy("action"):
             assert time.monotonic() < deadline
             app.tick()
             await pilot.pause()
@@ -160,6 +182,9 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
                 for key in every_key():
                     await pilot.press(key)
                     await settle(pilot)
+                    if app.model.dialog is not None:
+                        await pilot.press("escape")  # leave the dialog, the box or the picker
+                        await settle(pilot)
                     if app.model.panel is not None or app.model.filter_line is not None:
                         await pilot.press("escape")  # leave the panel or the filter line open
                         await settle(pilot)
@@ -180,6 +205,19 @@ def session(timeout: float = 120) -> browse_app.BrowseApp:
             await settle(pilot)
             await pilot.press("escape", "F", "ctrl+u", "enter")  # clear the filter, then the query
             await settle(pilot)
+            # the actions by hand: a dry run, the confirmation, the write and the read after it, a
+            # link typed in, an answer, the preview (every child is the fake: nothing is written)
+            await pilot.press("P")
+            await settle(pilot)
+            await pilot.press("y")
+            await settle(pilot)
+            await pilot.press("l", *"git.example.com/g/p#1", "enter")
+            await settle(pilot)
+            await pilot.press("escape", "U", *"an answer", "enter", "y")
+            await settle(pilot)
+            await pilot.press("d")
+            await settle(pilot)
+            await pilot.press("escape")
             await pilot.press("enter")  # open the pane on the current item, read the detail
             await settle(pilot)
             await pilot.press("r")
@@ -198,8 +236,11 @@ def test_b2_read_only_session(tmp_path: Path) -> None:
     before_dump = dump(directory / "state.db")
     home = files_of(tmp_path / "home")
     watched = files_of(tmp_path / "watched")  # the working and temporary directories
-    app = session()
+    runner = WritesNothing()
+    app = session(runner=runner)
     assert app.return_code == 0 and app.reads.alive == 0
+    assert any("--dry-run" not in call and "prune" in call for call in runner.calls)  # a write ran
+    assert any("--prompt-file=-" in call for call in runner.calls)
     assert files_of(tmp_path / "watched") == watched == {}
     assert files_of(tmp_path / "home") == home == {}
     after_state = files_of(directory)

@@ -623,7 +623,8 @@ def test_the_view_model_imports_without_textual_and_rich() -> None:
         "sys.modules['rich'] = None\n"
         "import ticket_work.browse.model, ticket_work.browse.cells, "
         "ticket_work.browse.keys, ticket_work.browse.source, ticket_work.browse.detail, "
-        "ticket_work.browse.reads, ticket_work.browse.refresh\n"
+        "ticket_work.browse.reads, ticket_work.browse.refresh, ticket_work.browse.actions, "
+        "ticket_work.browse.children\n"
         "print('ok')\n"
     )
     done = subprocess.run(
