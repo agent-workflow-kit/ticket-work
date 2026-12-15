@@ -32,8 +32,9 @@ ALLOWED_COMMANDS: Final = (
     "link",
     "unlink",
     "prune",
-)  # B-1: the whole set the TUI may ever run (stage 7 adds the terminal children)
+)  # B-1: the whole set the TUI may ever run
 CAPTURED_COMMANDS: Final = ("resume", "sync", "link", "unlink", "prune")  # stage 6
+TERMINAL_COMMANDS: Final = ("sync", "start", "resume", "stop", "confirm", "reject")  # stage 7
 CHILD_SECONDS: Final = 120.0  # A-5: the bound on one child
 OUTPUT_CAP: Final = 1024 * 1024  # A-5: bytes read per stream
 MAX_ANSWER_BYTES: Final = 64 * 1024  # the answer of ``U`` (the command's own limit)
@@ -181,6 +182,126 @@ def command_line(spec: Spec, forward: Forward) -> str:
     vector that runs (the globals and ``--`` included; the answer text is never part of it)."""
     words = ["ticket-work", *argv(spec, forward)]
     return sanitize_text(" ".join(words), limit=TEXT_CAP)
+
+
+# --- terminal children (stage 7, A-4) ----------------------------------------------------------
+
+_PENDING_ID = re.compile(r"pd-[a-z2-7]{8}")
+_TERMINAL_COMMAND: Final = {
+    "sync": "sync",
+    "restart": "start",
+    "resume": "resume",
+    "stop": "stop",
+    "confirm": "confirm",
+    "reject": "reject",
+}
+# A-1: the tools each terminal command contacts, one fixed table (B-5)
+_TERMINAL_TOOLS: Final = {
+    "sync": "ticketctl, ticket-queue, agent-spawn, jobsctl, wtctl and forgectl, as configured",
+    "restart": "ticketctl, ticket-queue, agent-spawn, jobsctl, wtctl and forgectl, as configured",
+    "resume": "agent-spawn, jobsctl and ticket-queue",
+    "stop": "agent-spawn, jobsctl, ticket-queue and ticketctl",
+    "confirm": "the tools of the record's write",
+    "reject": "the tools of the record's write",
+}
+PAUSE_PROMPT: Final = "press enter to return"
+
+
+@dataclass(frozen=True)
+class TerminalSpec:
+    """One command that runs on the human's terminal with the screen suspended. ``kind``: ``sync``,
+    ``restart`` (``start KEY``), ``resume`` (no answer), ``stop``, ``confirm`` or ``reject``;
+    ``pending_id`` is the record of ``confirm`` and ``reject``."""
+
+    kind: str
+    work_id: str
+    pending_id: str | None = None
+
+    @property
+    def command(self) -> str:
+        try:
+            return _TERMINAL_COMMAND[self.kind]
+        except KeyError:
+            raise ValueError(f"unknown terminal action {self.kind!r}") from None
+
+
+def pending_id_ok(value: object) -> bool:
+    return isinstance(value, str) and _PENDING_ID.fullmatch(value) is not None
+
+
+def terminal_argv(spec: TerminalSpec, forward: Forward) -> list[str]:
+    """The arguments after ``ticket-work`` of a terminal child: the forwarded flags, the actor and
+    the command with its one id after ``--``. Never ``--json`` (the command talks to the human),
+    never ``--dry-run``, ``--yes`` or an override: the command asks its own question (B-3).
+    Raises ``ValueError`` for anything outside the closed set or of another grammar."""
+    command = spec.command
+    if command not in ALLOWED_COMMANDS or command not in TERMINAL_COMMANDS:
+        raise ValueError(f"{command!r} is not a terminal command the browse runs")
+    if not _ACTOR.fullmatch(forward.actor):
+        raise ValueError("the actor is not of the actor grammar")
+    if spec.kind in ("confirm", "reject"):
+        if spec.pending_id is None or _PENDING_ID.fullmatch(spec.pending_id) is None:
+            raise ValueError("the pending id is not of the pending id grammar")
+        target = spec.pending_id
+    else:
+        if spec.pending_id is not None:
+            raise ValueError("this command takes no pending id")
+        if not work_id_ok(spec.work_id):
+            raise ValueError("the work id is not of the work id grammar")
+        target = spec.work_id
+    out: list[str] = []
+    if forward.config_path is not None:
+        out.append(_flag("--config", forward.config_path))
+    out += [_flag("--decision-id", i) for i in forward.decision_ids]
+    if forward.verbose:
+        out.append("--verbose")
+    if forward.quiet:
+        out.append("--quiet")
+    out += [_flag("--actor", forward.actor), command, "--", target]
+    return out
+
+
+def terminal_label(spec: TerminalSpec) -> str:
+    """The fixed word the pause line and the status line name the command with."""
+    return spec.command
+
+
+def terminal_contacts(spec: TerminalSpec) -> str:
+    return _TERMINAL_TOOLS[spec.kind]
+
+
+def terminal_notice(spec: TerminalSpec, forward: Forward) -> str:
+    """The one line shown before the child starts (A-2): the command as typed and the tools."""
+    words = ["ticket-work", *terminal_argv(spec, forward)]
+    line = sanitize_text(" ".join(words), limit=TEXT_CAP)
+    return f"running `{line}` in the terminal; contacts {terminal_contacts(spec)}"
+
+
+@dataclass(frozen=True)
+class TerminalOutcome:
+    """What a terminal child did. ``exit_code`` is None when it was killed by ``term_signal`` or
+    never started (``start_error`` names the exception class). ``interrupted`` is the signal that
+    ended the browse itself while the child ran, or ``SIGHUP`` for a hangup of the terminal that the
+    gateway found (the child's group was stopped; the screen ends with 128 plus it)."""
+
+    exit_code: int | None
+    term_signal: int | None = None
+    interrupted: int | None = None
+    start_error: str | None = None
+
+
+def terminal_result_line(spec: TerminalSpec, outcome: TerminalOutcome) -> str:
+    """The status line after a terminal child: the command and its exit, and the tools it
+    contacted (the reason of a failure is not known here, which is why the command's own words
+    stay on the terminal above)."""
+    subject = _text(spec.pending_id or spec.work_id, 80)
+    if outcome.start_error is not None:
+        return f"{spec.command} {subject}: the command could not be started"[:TEXT_CAP]
+    if outcome.term_signal is not None:
+        what = f"killed by signal {outcome.term_signal}"
+    else:
+        what = f"exited {outcome.exit_code}"
+    return f"{spec.command} {subject} {what}; contacted {terminal_contacts(spec)}"[:TEXT_CAP]
 
 
 # --- what the human types ----------------------------------------------------------------------

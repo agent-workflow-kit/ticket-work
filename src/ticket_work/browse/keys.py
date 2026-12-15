@@ -1,18 +1,18 @@
 """The key bindings of ``browse``: one list that the reducer dispatches on, the help screen prints
-and a test compares with the key table of docs/design/browse-tui.md, so help cannot drift.
+and a test compares with the key table of docs/interface.md, so help cannot drift.
 
 ``keys`` and ``action`` are the two first cells of a row of that table, without the backticks.
 ``names`` are the key names the reducer receives (a printable character is its own name, the rest
 are ``up``, ``down``, ``pgup``, ``pgdn``, ``home``, ``end``, ``enter``, ``escape``, ``space`` and
-``ctrl+x``). ``stage`` is the stage of the plan that implements the key (6 is the last one
-implemented); a key of a later stage stays in the list so the table is whole, is marked in the
-help and only says so when pressed."""
+``ctrl+x``). ``stage`` is the stage of the plan that implements the key (7 is the last one
+implemented, so every key acts); a key of a later stage would stay in the list so the table is
+whole, be marked in the help and only say so when pressed."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-LAST_STAGE_IMPLEMENTED = 6
+LAST_STAGE_IMPLEMENTED = 7
 
 
 @dataclass(frozen=True)

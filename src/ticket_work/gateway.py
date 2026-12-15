@@ -18,15 +18,18 @@ is stopped, so a grandchild is not left behind.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -57,6 +60,7 @@ _STDERR_LIMIT = 2048
 # How often the wait of a running child looks at its output sizes.
 _POLL_SECONDS = 0.02
 _FIRST_POLL_SECONDS = 0.001  # a call waits this long first, then doubles up to _POLL_SECONDS
+_KILL_WAIT_SECONDS = 2.0  # how long a group that was sent SIGKILL is waited for
 _LOST_STATUS = 255  # the exit code recorded when a reap lost the real status
 _REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _LOWER_CODE_LIMIT = 64
@@ -350,6 +354,22 @@ class HookRun:
 
 
 @dataclass(frozen=True)
+class TerminalRun:
+    """The outcome of a child that ran on the human's terminal (``Gateway.run_terminal``).
+
+    ``exit_code`` is the leader's code, None when a signal killed it (``term_signal`` says which).
+    ``interrupted`` is the signal that reached this process while the child ran: the child's group
+    was stopped (the signal forwarded, SIGKILL after the grace) and no pause line was shown.
+    ``pgid`` is the group the gateway created for the child.
+    """
+
+    exit_code: int | None
+    term_signal: int | None
+    interrupted: int | None
+    pgid: int
+
+
+@dataclass(frozen=True)
 class LowerResult(RawResult):
     """The outcome of a sibling call that ran to its end: any exit code, parsed stdout.
 
@@ -579,6 +599,149 @@ def _stop_group(proc: subprocess.Popen[bytes], pgid: int, grace: float, *, polit
             raise pending
 
 
+def _tty_write(fd: int, text: str) -> None:
+    """Write ``text`` to the terminal; a terminal that is gone is not an error here."""
+    data = text.encode("utf-8", errors="replace")
+    try:
+        while data:
+            data = data[os.write(fd, data) :]
+    except OSError:
+        pass
+
+
+def _hand_over(fd: int, pgid: int) -> None:
+    """Make the child's group the terminal's foreground group and continue it (it may have been
+    stopped by a read from the background before it was foreground). The caller ignores SIGTTOU
+    and SIGTTIN, so a background caller is not stopped by ``tcsetpgrp``."""
+    try:
+        os.tcsetpgrp(fd, pgid)
+    except OSError:  # the terminal is gone, or the group ended: the wait finds out
+        pass
+    _signal_group(pgid, signal.SIGCONT)
+
+
+def _stop_stragglers(pgid: int, grace: float) -> None:
+    """After the leader of the group ``pgid`` was reaped: stop what is left of the group, SIGTERM
+    first and SIGKILL after ``grace`` seconds. Nothing is signaled when the group is empty: while
+    any member lives the kernel cannot give its group id to a new process, an empty group answers
+    ``ESRCH``, and a reused id would need a whole wrap of the pid space inside the grace window and
+    the new process to become a group leader."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(_POLL_SECONDS)
+    _signal_group(pgid, signal.SIGKILL)
+    _wait_group_gone(pgid)
+
+
+def _wait_group_gone(pgid: int) -> None:
+    """Wait (a bounded time) until no process is left in the group ``pgid``: a SIGKILL acts at
+    once, but not instantly."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return
+    deadline = time.monotonic() + _KILL_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(_POLL_SECONDS)
+
+
+def _restore(fd: int, snapshot: list[Any], when: int) -> None:
+    try:
+        termios.tcsetattr(fd, when, snapshot)
+    except (termios.error, OSError):
+        pass
+
+
+def _output_on(fd: int) -> None:
+    """Restart output that a Ctrl-S (XOFF) typed while the child ran has stopped: anything that
+    writes to the terminal or waits for its output to drain would block for good, and a signal does
+    not end such a call (Python restarts it). ``tcflow(TCOON)`` ends a stop that ``TCOOFF`` made
+    (and every stop on BSD); on Linux a stop by the XOFF character ends only with the start
+    character or when ``IXON`` is cleared, so it is cleared for a moment and put back as it was."""
+    try:
+        termios.tcflow(fd, termios.TCOON)
+    except (termios.error, OSError):
+        pass
+    try:
+        current = termios.tcgetattr(fd)
+        if current[0] & termios.IXON:
+            plain = list(current)
+            plain[0] = current[0] & ~termios.IXON
+            termios.tcsetattr(fd, termios.TCSANOW, plain)
+            termios.tcsetattr(fd, termios.TCSANOW, current)
+    except (termios.error, OSError):
+        pass
+
+
+def _tty_gone(fd: int) -> bool:
+    """Whether the terminal was hung up: asking it for its foreground group fails (``EIO`` once it
+    is hung up, ``ENOTTY`` once the process lost it as its controlling terminal)."""
+    try:
+        os.tcgetpgrp(fd)
+    except OSError as exc:
+        return exc.errno in (errno.EIO, errno.ENOTTY)
+    return False
+
+
+def _reclaim(fd: int, snapshot: list[Any]) -> None:
+    """Take the terminal back after the child: output is started again, this process's group is the
+    foreground group again, typeahead is discarded before anything is printed, and the snapshot is
+    applied at once (never waiting for output to drain), so the pause line is read in the mode the
+    screen left."""
+    _output_on(fd)
+    try:
+        os.tcsetpgrp(fd, os.getpgrp())
+    except OSError:
+        pass
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except (termios.error, OSError):
+        pass
+    _restore(fd, snapshot, termios.TCSANOW)
+
+
+def _await_enter(fd: int, pending_signal: Callable[[], int | None]) -> None:
+    """Wait for a line end on the terminal. A signal, a hangup or the end of input ends the wait.
+    The descriptor is read without blocking: ``select`` may report a terminal readable when no byte
+    is there (seen on macOS), and a blocking read would then never look at the signals again."""
+    try:
+        was_blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+    except OSError:
+        return
+    try:
+        while pending_signal() is None:
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if not ready:
+                    continue
+                data = os.read(fd, 256)
+            except BlockingIOError:  # ready without data: look at the signals, then ask again
+                time.sleep(_POLL_SECONDS)
+                continue
+            except (OSError, ValueError):
+                return
+            if not data or b"\n" in data or b"\r" in data:
+                return
+    finally:
+        try:
+            os.set_blocking(fd, was_blocking)
+        except OSError:
+            pass
+
+
 def _over_cap(outputs: Sequence[IO[bytes]], cap: int) -> bool:
     return any(os.fstat(handle.fileno()).st_size > cap for handle in outputs)
 
@@ -647,7 +810,11 @@ class Gateway:
         call_timeout: float = 120.0,
         env: Mapping[str, str] | None = None,
         stop_grace: float = STOP_GRACE_SECONDS,
+        self_command: Sequence[str] | None = None,
     ) -> None:
+        self.self_command: tuple[str, ...] = (
+            tuple(self_command) if self_command else (sys.executable, "-P", "-m", "ticket_work")
+        )
         self.tools: dict[str, str] = {tool: tool for tool in TOOLS}
         if tools:
             self.tools.update(tools)
@@ -804,7 +971,7 @@ class Gateway:
         output captured up to ``output_cap`` bytes per stream, the whole of ``env`` explicit, no
         shell. ``args`` are built by the caller from a closed set (``browse.actions``); this
         entry adds nothing to them. Stopped by group on a timeout, the cap or ``cancel``."""
-        argv = [sys.executable, "-P", "-m", "ticket_work", *args]
+        argv = [*self.self_command, *args]
         return self.run_hook(
             argv,
             stdin=stdin,
@@ -814,6 +981,180 @@ class Gateway:
             on_group=on_group,
             cancel=cancel,
         )
+
+    def run_self_terminal(
+        self,
+        args: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> TerminalRun:
+        """Run this tool itself on the human's terminal: ``<python> -P -m ticket_work <args>``
+        through ``run_terminal``. The one entry of the terminal children of ``browse``; the
+        captured one is ``run_self``. ``args`` come from a closed set built by
+        ``browse.actions``."""
+        return self.run_terminal(
+            [*self.self_command, *args],
+            env=env,
+            label=label,
+            notice=notice,
+            pending_signal=pending_signal,
+        )
+
+    def run_terminal(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> TerminalRun:
+        """Run ``argv`` on the controlling terminal (``/dev/tty``) and wait for it.
+
+        The child starts in its own process group in this process's session (never a new session:
+        it must keep the human's terminal), with standard input, output and error on ``/dev/tty``,
+        the whole of ``env`` explicit and no shell. This process makes the child's group the
+        terminal's foreground group with ``tcsetpgrp`` (``SIGTTOU`` and ``SIGTTIN`` ignored
+        meanwhile, never inherited) and sends it ``SIGCONT``; a child that stops itself is made
+        foreground again and continued, and the wait is for the child, never for a key. Typeahead
+        is discarded (``tcflush``) before the child starts and again right after it ends, before
+        anything is printed. ``notice`` is printed first, one line.
+
+        ``pending_signal`` is polled while waiting: a signal it reports is forwarded to the child's
+        group (``SIGCONT`` after it), the group gets ``stop_grace`` seconds and then ``SIGKILL``,
+        and the call returns with ``interrupted`` set and no pause line. When the leader has ended
+        the rest of its group is stopped (``SIGTERM``, then ``SIGKILL`` after the grace). At the
+        end this process is the foreground group again, the terminal attributes are the snapshot
+        taken before the child started, and unless interrupted ``[label exited N] press enter to
+        return`` was shown and an Enter awaited (on end of input the wait ends). A hangup of the
+        terminal, found while the child runs or at the pause line, is treated as ``SIGHUP``
+        whether or not this process was signaled: ``interrupted`` is ``SIGHUP``.
+        ``FileNotFoundError`` when the program is not found, ``GatewayError`` without a terminal
+        or off the main thread."""
+        if not argv:
+            raise GatewayError("an empty argv")
+        found = _find_executable(argv[0], env.get("PATH"))
+        if found is None:
+            raise FileNotFoundError(argv[0])
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError as exc:
+            raise GatewayError(f"no terminal: {exc.strerror}") from exc
+        try:
+            if not os.isatty(fd):
+                raise GatewayError("no terminal: /dev/tty is not a terminal")
+            return self._terminal_session(
+                fd, [found, *argv[1:]], env, label, notice, pending_signal
+            )
+        finally:
+            os.close(fd)
+
+    def _terminal_session(
+        self,
+        fd: int,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> TerminalRun:
+        try:
+            snapshot = termios.tcgetattr(fd)
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except termios.error as exc:
+            raise GatewayError(f"no terminal: {exc}") from exc
+        earlier = pending_signal()
+        if earlier is not None:  # a signal came before the start: nothing is started
+            return TerminalRun(None, None, earlier, 0)
+        _output_on(fd)
+        _tty_write(fd, notice + "\n")
+        saved: dict[int, Any] = {}
+        pgid = 0
+        proc: subprocess.Popen[bytes] | None = None
+        interrupted: int | None = None
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                stdin=fd,
+                stdout=fd,
+                stderr=fd,
+                env=dict(env),
+                shell=False,
+                close_fds=True,
+                process_group=0,  # its own group, the same session
+            )
+            pgid = proc.pid
+            try:  # after the start, so the child does not inherit the ignore
+                for name in ("SIGTTOU", "SIGTTIN"):
+                    saved[getattr(signal, name)] = signal.signal(
+                        getattr(signal, name), signal.SIG_IGN
+                    )
+            except ValueError as exc:  # not the main thread
+                raise GatewayError("a terminal child needs the main thread") from exc
+            _hand_over(fd, pgid)
+            interrupted = self._wait_terminal(proc, pgid, fd, pending_signal)
+            if interrupted is None:
+                _stop_stragglers(pgid, self.stop_grace)
+        except BaseException:
+            if proc is not None:  # any failure, an interrupt included, ends the child's group
+                _stop_group(proc, proc.pid, self.stop_grace, polite=True)
+            raise
+        finally:
+            _reclaim(fd, snapshot)
+            for signum, old in saved.items():
+                signal.signal(signum, old)
+        assert proc is not None
+        code = proc.returncode
+        killed = -code if code is not None and code < 0 else None
+        exit_code = None if killed is not None else code
+        if interrupted is None:
+            shown = f"killed by signal {killed}" if killed is not None else f"exited {exit_code}"
+            _tty_write(fd, f"\n[{label} {shown}] press enter to return\n")
+            _await_enter(fd, pending_signal)
+            if _tty_gone(fd):  # a hangup ended the wait: the same as SIGHUP
+                interrupted = int(signal.SIGHUP)
+        _output_on(fd)
+        _restore(fd, snapshot, termios.TCSAFLUSH)
+        _output_on(fd)
+        return TerminalRun(exit_code, killed, interrupted, pgid)
+
+    def _wait_terminal(
+        self,
+        proc: subprocess.Popen[bytes],
+        pgid: int,
+        fd: int,
+        pending_signal: Callable[[], int | None],
+    ) -> int | None:
+        """Wait for the leader, continuing it when it stops. The signal that ended the wait, if
+        any (the group is stopped before this returns)."""
+        while True:
+            try:
+                pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            except ChildProcessError:  # reaped by someone else: the status is lost
+                proc.returncode = _LOST_STATUS
+                return None
+            if pid != 0:
+                if os.WIFSTOPPED(status):  # Ctrl-Z, or a read from the background: carry on
+                    _hand_over(fd, pgid)
+                    continue
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                return None
+            signum = pending_signal()
+            if signum is None and _tty_gone(fd):  # a hangup that no signal told us about
+                signum = int(signal.SIGHUP)
+            if signum is not None:
+                _signal_group(pgid, signum)
+                _signal_group(pgid, signal.SIGCONT)  # a stopped group acts only once continued
+                deadline = time.monotonic() + self.stop_grace
+                while time.monotonic() < deadline and not _leader_exited(proc):
+                    time.sleep(_POLL_SECONDS)
+                _stop_group(proc, pgid, self.stop_grace, polite=False)
+                _wait_group_gone(pgid)
+                return signum
+            time.sleep(_POLL_SECONDS)
 
     # --- sibling tools ------------------------------------------------------------------------
 

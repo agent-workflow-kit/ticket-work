@@ -501,7 +501,9 @@ def test_movement(keys_pressed: list[str], expected: int) -> None:
     assert s.index == expected
 
 
-def test_a_key_of_a_later_stage_says_so_and_does_nothing() -> None:
+def test_a_key_of_a_later_stage_says_so_and_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No stage is later any more; the mechanism stays for a key bound ahead of its stage."""
+    monkeypatch.setattr(keys, "LAST_STAGE_IMPLEMENTED", 6)
     s = state(rows(3))
     assert s.handle("s", (80, 24)) == []
     assert "not available in this version" in "\n".join(s.view((100, 24)))

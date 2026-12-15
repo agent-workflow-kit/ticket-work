@@ -75,16 +75,13 @@ def confirm(state: State, clock: Clock) -> list[model.Effect]:
 # --- the keys -----------------------------------------------------------------------------------
 
 
-def test_the_stage_6_keys_are_available_and_the_terminal_keys_are_not() -> None:
-    assert keys.LAST_STAGE_IMPLEMENTED >= 6
-    for name in "lLPUd":
+def test_the_stage_6_and_7_keys_are_available() -> None:
+    assert keys.LAST_STAGE_IMPLEMENTED >= 7
+    for name in "lLPUdsSucxX":
         binding = keys.binding_for(name)
         assert binding is not None and binding.available, name
-    for name in "sSucxX":
-        binding = keys.binding_for(name)
-        assert binding is not None and not binding.available, name
-    state, _ = make()
-    assert press(state, "s") == [] and "not available" in state.status
+    state, _ = make()  # no terminal runner here: the terminal keys say so and run nothing
+    assert press(state, "s") == [] and "no terminal command can run here" in state.status
 
 
 def test_without_a_forward_no_action_runs() -> None:
