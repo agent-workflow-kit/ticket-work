@@ -84,6 +84,12 @@ class BrowseApp(App[None]):
     def stop_timer(self) -> None:
         if self._poll is not None:
             self._poll.stop()
+            self._poll = None
+
+    @property
+    def timer_running(self) -> bool:
+        """Whether the signal poll timer is running (it must be stopped on every exit path)."""
+        return self._poll is not None
 
     def on_resize(self, event: events.Resize) -> None:
         # the app's own size can lag the event, so the event's is kept

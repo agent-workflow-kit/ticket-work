@@ -10,9 +10,25 @@ import unicodedata
 ELLIPSIS = "…"
 
 
+# Neutral characters that terminals (and Rich's table) draw in two cells although the east asian
+# width of the running Python says narrow; named here so the answer never depends on the version
+# of ``unicodedata`` and is never below Rich's. Counting a character too wide is safe (a cell
+# short at the edge), counting it too narrow overflows the line.
+_WIDE_RANGES = (
+    (0x2630, 0x2637),  # trigrams
+    (0x268A, 0x268F),  # monogram and digram symbols
+    (0x4DC0, 0x4DFF),  # hexagram symbols
+    (0x1D300, 0x1D356),  # tai xuan jing symbols
+    (0x1D360, 0x1D376),  # counting rod numerals
+)
+
+
 def char_width(ch: str) -> int:
     if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
         return 0
+    code = ord(ch)
+    if any(low <= code <= high for low, high in _WIDE_RANGES):
+        return 2
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 

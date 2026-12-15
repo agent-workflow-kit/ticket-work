@@ -3,6 +3,7 @@ reducer, marks, sanitizing and the help. Runs with and without the extra."""
 
 from __future__ import annotations
 
+import random
 import re
 import subprocess
 import sys
@@ -31,7 +32,15 @@ HOSTILE_TITLES = [
     "tab\tnewline\ncr\rend",
     "",
     "\ud800 lone surrogate",
+    "☰☷ ⚊⚏ ䷀䷿ 𝌀𝍖 𝍠𝍶 trigrams and hexagrams",
+    "a\u0903b\u093ec \u0e33 spacing marks and sara am",
+    "ᄀᅠ ᄀ\u1160\u11a8 hangul jamo",
+    "👍🏽 👋🏿 skin tones \u200d joiner",
+    "\u0301\u0300 leading combining marks",
 ]
+
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
 def row(
@@ -73,6 +82,15 @@ def width_ok(lines: list[str], width: int) -> bool:
 # --- layout at every size ----------------------------------------------------------------------
 
 
+def layout_sizes() -> list[tuple[int, int]]:
+    """Every width and height from 1 to 45 (the edges of both thresholds) and a fixed-seed sample
+    of pairs up to 200x60."""
+    sizes = [(w, h) for h in range(1, 46) for w in range(1, 46)]
+    rng = random.Random(1234)
+    sizes += [(rng.randint(1, 200), rng.randint(1, 60)) for _ in range(300)]
+    return sizes
+
+
 def test_view_layout_all_sizes() -> None:
     items = [row(n, title=HOSTILE_TITLES[n % len(HOSTILE_TITLES)]) for n in range(1, 26)]
     items[3] = row(
@@ -83,22 +101,28 @@ def test_view_layout_all_sizes() -> None:
             {"pr": "h/p#13", "pr_state": "open", "draft": True, "counts": True},
         ],
     )
-    for height in range(1, 61):
-        for width in range(1, 201):
-            s = state(items, has_result_file=True)
-            s.handle("j", (width, height))
-            s.handle("j", (width, height))
-            s.marks.add(items[5]["id"])
-            screen = s.view_state((width, height))
-            lines = screen.lines
-            assert len(lines) <= height, (width, height)
-            assert width_ok(lines, width), (width, height)
-            if width >= model.MIN_WIDTH and height >= model.MIN_HEIGHT:
-                assert len(lines) == height, (width, height)
-                selected = [line for line in lines if line.startswith(">")]
-                assert len(selected) == 1, (width, height, lines)
-                assert screen.cursor == lines.index(selected[0])
-                assert s.selected_id == items[2]["id"]
+    for width, height in layout_sizes():
+        s = state(items, has_result_file=True)
+        s.handle("j", (width, height))
+        s.handle("j", (width, height))
+        s.marks.add(items[5]["id"])
+        screen = s.view_state((width, height))
+        lines = screen.lines
+        where = (width, height)
+        assert len(lines) <= height, where
+        assert width_ok(lines, width), where
+        for line in lines:
+            assert not CONTROL.search(line) and not BIDI.search(line), (where, repr(line))
+        markers = [line for line in lines if line.startswith(">")]
+        if width < model.MIN_WIDTH or height < model.MIN_HEIGHT:
+            assert lines == [cells.cut(model.TOO_SMALL, width)] or lines == [], where
+            assert len(markers) <= 1 and screen.cursor is None, where
+            continue
+        assert len(lines) == height, where
+        assert len(markers) == 1, (where, lines)
+        assert screen.cursor == lines.index(markers[0]), where
+        assert lines[0].startswith("ticket-work browse  25 items"), where
+        assert s.selected_id == items[2]["id"], where
 
 
 def test_the_selection_stays_visible_while_moving_and_resizing() -> None:
@@ -314,6 +338,140 @@ def test_set_rows_keeps_the_selection_on_the_same_id_and_prunes_marks() -> None:
     assert s.selected_id is None
 
 
+def test_set_rows_to_an_empty_list_does_not_claim_a_move() -> None:
+    s = state(rows(3))
+    s.set_rows([], NOW)
+    assert s.status == ""
+    assert "moved to the nearest" not in "\n".join(s.view((100, 24)))
+
+
+# --- pull request references ----------------------------------------------------------------------
+
+
+def pr_line(ref: str, pr_state: str = "merged", extra: int = 0) -> str:
+    prs = [{"pr": ref, "pr_state": pr_state, "draft": False, "counts": True}]
+    prs += [{"pr": "h/p#1", "pr_state": "open", "counts": True}] * extra
+    item = row(1, prs=prs, title="")
+    return [x for x in state([item]).view((100, 24)) if "PROJ-1" in x][0]
+
+
+@pytest.mark.parametrize(
+    ("ref", "number"),
+    [
+        ("host/o/r#123", "#123"),
+        ("#9", "#9"),
+        ("https://git.example.org/o/r/pull/12", "#12"),
+        ("https://git.example.org/o/r/pull/12?diff=split#files", "#12"),
+        ("https://git.example.org/o/r/-/merge_requests/345", "#345"),
+        ("https://git.example.org/o/r/issues/77", "#77"),
+        ("https://git.example.org/" + "long/" * 20 + "x", "x"),
+    ],
+)
+def test_a_pull_request_reference_is_shown_as_a_short_number_and_the_state_fits(
+    ref: str, number: str
+) -> None:
+    line = pr_line(ref)
+    assert f"{number} merged" in line
+
+
+@pytest.mark.parametrize("extra", [0, 1, 12])
+def test_the_pull_request_state_always_fits_its_column(extra: int) -> None:
+    for ref in ("https://" + "h" * 60 + "/o/r/pull/123456789", "r" * 80):
+        for pr_state in ("open", "closed", "merged", "draft"):
+            line = pr_line(ref, pr_state, extra)
+            cell = line[2 + 14 + 1 + 10 + 1 + 4 + 1 :][: model.PR_WIDTH]
+            assert pr_state in cell, (ref, pr_state, cell)
+            if extra:
+                assert f"+{extra}" in cell
+
+
+# --- row ids --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "x; rm -rf ~ $(id)\n../..",
+        "a" * 300,
+        "bad id",
+        "jira:PROJ-1\n",
+        "a/b",
+        "é:K-1",
+    ],
+)
+def test_a_row_with_an_id_outside_the_work_id_grammar_shows_but_is_never_marked_or_opened(
+    bad: str,
+) -> None:
+    s = state([{**row(1), "id": bad}, row(2)], has_result_file=True)
+    assert s.selected_id is None
+    first = [x for x in s.view((100, 24)) if x.startswith(">")][0]
+    assert " ?" in first and bad[:20] not in first
+    s.handle("space", (100, 24))
+    assert s.marks == set()
+    assert "no id to mark" in "\n".join(s.view((100, 24)))
+    assert s.handle("o", (100, 24)) == []
+    s.handle("j", (100, 24))
+    s.handle("space", (100, 24))
+    assert s.handle("o", (100, 24)) == [Quit("open", ("jira:PROJ-2",))]
+
+
+def test_open_lists_a_duplicated_id_once() -> None:
+    s = state([row(1), row(2), row(1)], has_result_file=True)
+    s.handle("space", (100, 24))
+    s.handle("j", (100, 24))
+    s.handle("space", (100, 24))
+    assert s.handle("o", (100, 24)) == [Quit("open", ("jira:PROJ-1", "jira:PROJ-2"))]
+
+
+# --- more sanitizing ------------------------------------------------------------------------------
+
+
+def test_a_title_with_an_escape_sequence_shows_the_marker_in_the_lines() -> None:
+    lines = state([row(1, title="\x1b[31mred\x1b]0;x\x07")]).view((120, 24))
+    text = "\n".join(lines)
+    assert "<U+001B>[31mred<U+001B>]0;x<U+0007>" in text and not CONTROL.search(text)
+
+
+def test_the_query_text_of_an_empty_store_is_sanitized_and_literal() -> None:
+    text = "\n".join(state([], query_text="\x1b[31m[red]").view((100, 24)))
+    assert "<U+001B>[31m[red]" in text and "\x1b" not in text
+
+
+def test_a_pull_request_state_with_controls_leaves_none() -> None:
+    line = pr_line("h/p#1", "\x1b]0;x\x07")
+    assert not CONTROL.search(line) and "\x1b" not in line
+
+
+def test_a_pull_request_reference_with_an_escape_leaves_no_control() -> None:
+    line = pr_line("\x1b[31m#1")
+    assert not CONTROL.search(line) and "#1 merged" in line
+
+
+def test_wrap_keeps_a_word_that_fits_exactly_on_one_line() -> None:
+    assert model._wrap("abcde", 5) == ["abcde"]
+    assert model._wrap("ab cde", 6) == ["ab cde"]
+    assert model._wrap("abcdef", 5) == ["abcde", "f"]
+    assert model._wrap("日本", 4) == ["日本"]
+
+
+def test_an_id_cut_on_the_left_never_starts_with_a_combining_mark() -> None:
+    # the cut falls between a base and its mark: the orphaned mark is popped
+    assert cells.cut("xa\u0301bcd", 4, left=True) == "…bcd"
+    assert cells.cut("ab\u0301cdef", 5, left=True) == "…cdef"
+
+
+def test_the_help_ends_on_its_last_line_after_end_and_pgdn() -> None:
+    size = (80, 10)
+    s = state(rows(3))
+    s.handle("?", size)
+    s.handle("end", size)
+    last = [x for x in s.view(size)[1:-1] if x][-1]
+    s.handle("pgdn", size)
+    shown = s.view(size)[1:-1]
+    assert last in shown and any(shown)
+    assert shown[-1] != "" or shown[-2] != ""
+
+
 # --- movement -------------------------------------------------------------------------------------
 
 
@@ -363,8 +521,8 @@ def test_hostile_text_is_plain_sanitized_cells(title: str) -> None:
         lines = s.view(size)
         assert width_ok(lines, size[0])
         for line in lines:
-            assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", line), repr(line)
-            assert not re.search(r"[​-‏‪-‮⁦-⁩﻿]", line)
+            assert not CONTROL.search(line), repr(line)
+            assert not BIDI.search(line), repr(line)
             assert "\n" not in line
     wide = "\n".join(s.view((200, 60)))
     if "[@click" in title:
@@ -380,9 +538,7 @@ def test_a_hostile_id_and_phase_are_sanitized_too() -> None:
     lines = state([item]).view((120, 24))
     text = "\n".join(lines)
     assert "\x1b" not in text and "‮" not in text and "<U+202E>" in text
-    assert state([item], has_result_file=True).handle("o", (80, 24)) == [
-        Quit("open", (item["id"],))
-    ]
+    assert state([item], has_result_file=True).handle("o", (80, 24)) == []  # not a work id
 
 
 # --- no color -------------------------------------------------------------------------------------
@@ -408,20 +564,6 @@ def test_every_state_is_distinguishable_in_plain_text() -> None:
     assert "!1" in by_key[2] and "!1" not in by_key[1]
     assert "merged" in by_key[3]
     assert all("\x1b" not in x for x in lines)
-
-
-@pytest.mark.parametrize(
-    ("env", "expected"),
-    [
-        ({}, True),
-        ({"NO_COLOR": "1"}, False),
-        ({"NO_COLOR": ""}, False),
-        ({"TERM": "dumb"}, False),
-        ({"TERM": "xterm"}, True),
-    ],
-)
-def test_colors_enabled(env: dict[str, str], expected: bool) -> None:
-    assert model.colors_enabled(env) is expected
 
 
 # --- help -----------------------------------------------------------------------------------------

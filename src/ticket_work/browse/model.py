@@ -10,6 +10,7 @@ output sanitizer and is cut by cell width.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,6 +34,13 @@ AGE_WIDTH = 5
 PR_MIN_WIDTH = 60  # below this the pr column goes
 TITLE_MIN_WIDTH = 80  # below this the title goes (it goes first)
 PR_STATES = ("open", "closed", "merged", "draft")
+PR_STATE_CELLS = 7  # "unread" is the longest state shown; anything longer is cut
+_WORK_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_PR_NUMBER = (
+    re.compile(r"#(\d+)\s*$"),
+    re.compile(r"/(?:pull|merge_requests)/(\d+)"),
+    re.compile(r"(\d+)\s*$"),
+)
 
 
 @dataclass(frozen=True)
@@ -53,19 +61,16 @@ class Screen:
     cursor: int | None  # the index of the selected line, None when no row is shown selected
 
 
-def colors_enabled(env: Mapping[str, str]) -> bool:
-    """Whether the screen may use color: not with ``NO_COLOR`` set (Textual's own test is the
-    presence of the variable, so that one is used) and not on a ``dumb`` terminal."""
-    return "NO_COLOR" not in env and env.get("TERM") != "dumb"
-
-
 def _clean(value: object, limit: int = TEXT_LIMIT) -> str:
     return sanitize_text(value if isinstance(value, str) else "", limit=limit)
 
 
 def _row_id(item: object) -> str | None:
+    """The id of a row when it is a work id (the grammar of schemas/defs.json); a row with any
+    other id is shown but can be neither marked nor opened, so nothing else can reach the result
+    file."""
     value = item.get("id") if isinstance(item, Mapping) else None
-    return value if isinstance(value, str) and value else None
+    return value if isinstance(value, str) and _WORK_ID.fullmatch(value) else None
 
 
 def _age(item: Mapping[str, Any], now: datetime) -> str:
@@ -91,9 +96,15 @@ def _attention(item: Mapping[str, Any]) -> str:
     return f"!{len(value)}" if value else "-"
 
 
-def _pr_number(ref: object) -> str:
+def _pr_number(ref: object, room: int) -> str:
+    """``#N`` from ``...#N``, ``.../pull/N``, ``.../merge_requests/N`` or trailing digits; else the
+    last path piece of the reference. Always at most ``room`` cells."""
     text = _clean(ref, 200)
-    return "#" + text.rsplit("#", 1)[1] if "#" in text else text
+    for pattern in _PR_NUMBER:
+        found = pattern.search(text)
+        if found:
+            return cells.cut("#" + found.group(1), room)
+    return cells.cut(text.rstrip("/").rsplit("/", 1)[-1] or "?", room)
 
 
 def _pr(item: Mapping[str, Any]) -> str:
@@ -109,9 +120,12 @@ def _pr(item: Mapping[str, Any]) -> str:
         state = "draft"
     else:
         raw = first.get("pr_state")
-        state = _clean(raw, 12) if isinstance(raw, str) and raw else "unread"
-    text = f"{_pr_number(first.get('pr'))} {state}"
-    return text + (f" +{len(counting) - 1}" if len(counting) > 1 else "")
+        state = (
+            cells.cut(_clean(raw, 12), PR_STATE_CELLS) if isinstance(raw, str) and raw else "unread"
+        )
+    more = f" +{len(counting) - 1}" if len(counting) > 1 else ""
+    suffix = f" {state}{more}"  # never cut: the state is the part that must stay visible
+    return _pr_number(first.get("pr"), max(1, PR_WIDTH - cells.cell_len(suffix))) + suffix
 
 
 def _wrap(text: str, width: int) -> list[str]:
@@ -184,7 +198,8 @@ class State:
                 if _row_id(item) == before:
                     self.index = position
                     return
-            self.status = "the selected item is no longer listed; moved to the nearest row"
+            if self.rows:
+                self.status = "the selected item is no longer listed; moved to the nearest row"
         self.index = max(0, min(old_index, len(self.rows) - 1))
 
     # --- reducer --------------------------------------------------------------------------------
@@ -267,7 +282,8 @@ class State:
         if not self.has_result_file:
             self.status = "o needs --result-file; browse opens nothing itself"
             return []
-        chosen = [i for i in (_row_id(r) for r in self.rows) if i is not None and i in self.marks]
+        listed = (_row_id(r) for r in self.rows)
+        chosen = list(dict.fromkeys(i for i in listed if i is not None and i in self.marks))
         if not chosen:
             selected = self.selected_id
             if selected is None:
@@ -332,7 +348,7 @@ class State:
 
     def _cell(self, name: str, item: Mapping[str, Any]) -> str:
         if name == "id":
-            return cells.cut(_clean(item.get("id")) or "?", ID_WIDTH, left=True)
+            return cells.cut(_row_id(item) or "?", ID_WIDTH, left=True)
         if name == "phase":
             return _clean(item.get("phase")) or "?"
         if name == "attn":

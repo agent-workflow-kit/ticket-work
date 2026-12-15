@@ -14,6 +14,7 @@ DESIGN = ROOT / "docs" / "design" / "browse-tui.md"
 def table_rows() -> list[tuple[str, str]]:
     """The (keys, action) cells of the table under the ``## Keys`` heading, backticks removed."""
     lines = DESIGN.read_text(encoding="utf-8").splitlines()
+    assert "## Keys" in lines, f"no '## Keys' heading in {DESIGN}"
     start = lines.index("## Keys")
     rows: list[tuple[str, str]] = []
     for line in lines[start + 1 :]:
@@ -22,7 +23,9 @@ def table_rows() -> list[tuple[str, str]]:
         if not line.startswith("|") or line.startswith("|---") or line.startswith("| Key "):
             continue
         cells = [c.strip().replace("`", "") for c in line.strip().strip("|").split("|")]
+        assert len(cells) >= 2, f"a row of the key table has fewer than two cells: {line!r}"
         rows.append((cells[0], cells[1]))
+    assert rows, "the key table under '## Keys' has no rows"
     return rows
 
 
@@ -38,8 +41,12 @@ def test_every_key_name_is_bound_once() -> None:
 
 def test_the_keys_of_this_stage_are_the_ones_that_act() -> None:
     available = {n for b in keys.BINDINGS if b.available for n in b.names}
-    assert {"j", "k", "up", "down", "pgup", "pgdn", "home", "end", "g", "G"} <= available
-    assert {"space", "o", "?", "escape", "q"} <= available
-    assert (
-        not {"s", "S", "u", "U", "c", "x", "X", "l", "L", "P", "d", "F", "a", "/", "r"} & available
-    )
+    later = {n for b in keys.BINDINGS if not b.available for n in b.names}
+    assert all(b.stage <= keys.LAST_STAGE_IMPLEMENTED for b in keys.BINDINGS if b.available)
+    assert all(b.stage > keys.LAST_STAGE_IMPLEMENTED for b in keys.BINDINGS if not b.available)
+    assert available and later and not available & later
+    # the keys this stage promises (docs/interface.md, clarification 16) are the available ones
+    assert available == {
+        *("up", "down", "k", "j", "pgup", "pgdn", "home", "end", "g", "G"),
+        *("space", "o", "?", "escape", "q", "ctrl+q", "ctrl+c"),
+    }

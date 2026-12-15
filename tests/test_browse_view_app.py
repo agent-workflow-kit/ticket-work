@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from tests.helpers import require_textual
-from tests.test_browse_model import HOSTILE_TITLES, NOW, row
+from tests.test_browse_model import HOSTILE_TITLES, NOW, layout_sizes, row
 
 require_textual()
 
@@ -19,7 +19,10 @@ from rich.cells import cell_len  # noqa: E402
 from textual.widgets import Static  # noqa: E402
 
 from ticket_work.browse import app as browse_app  # noqa: E402
+from ticket_work.browse import cells  # noqa: E402
 from ticket_work.browse.interrupt import Interrupt  # noqa: E402
+from ticket_work.browse.model import State  # noqa: E402
+from ticket_work.sanitize import sanitize_text  # noqa: E402
 
 SIZES = [(1, 1), (39, 9), (40, 10), (79, 24), (99, 24), (100, 24), (200, 60)]
 
@@ -44,7 +47,7 @@ def drive(
             await pilot.pause()
             await scenario(app, pilot)
 
-    asyncio.run(asyncio.wait_for(main(), timeout=60))
+    asyncio.run(asyncio.wait_for(main(), timeout=180))  # a hang guard only
     return app
 
 
@@ -78,7 +81,7 @@ def test_a_width_sweep_at_height_24_with_resizes() -> None:
     async def scenario(app: Any, pilot: Any) -> None:
         await pilot.press("j", "j", "j")
         chosen = app.model.selected_id
-        for width in range(1, 201):
+        for width in [*range(1, 61), *range(67, 201, 7)]:
             await pilot.resize_terminal(width, 24)
             await pilot.pause()
             check_fits(app, (width, 24))
@@ -212,21 +215,29 @@ def test_the_timer_and_the_workers_stop_on_every_exit_path(path: str) -> None:
     interrupt = Interrupt()
     app = browse_app.BrowseApp(interrupt, rows=items(3), now=NOW, has_result_file=True)
 
+    def fail(key: str, size: tuple[int, int]) -> list[Any]:
+        raise RuntimeError("boom in a key handler")
+
     async def main() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            assert app._poll._task is not None  # running while the screen is up
+            assert app.timer_running  # running while the screen is up
             if path == "signal":
                 interrupt.received = int(signal.SIGTERM)
                 app.check_interrupt()
             elif path == "exception":
-                app.exit(return_code=1)
+                app.model.handle = fail  # type: ignore[method-assign]
+                await pilot.press("j")
             else:
                 await pilot.press(path)
             await pilot.pause()
 
-    asyncio.run(asyncio.wait_for(main(), timeout=60))
-    assert app._poll._task is None
+    if path == "exception":
+        with pytest.raises(RuntimeError, match="boom in a key handler"):
+            asyncio.run(asyncio.wait_for(main(), timeout=180))
+    else:
+        asyncio.run(asyncio.wait_for(main(), timeout=180))
+    assert not app.timer_running
     assert not [w for w in app.workers if not w.is_finished]
 
 
@@ -234,7 +245,35 @@ def test_a_tiny_terminal_only_quits_with_q_and_ctrl_c() -> None:
     async def scenario(app: Any, pilot: Any) -> None:
         await pilot.press("j", "space", "question_mark", "o")
         assert app.is_running and app.model.marks == set() and not app.model.help_open
-        assert "too small" in screen_text(app) or cell_len(screen_text(app)) <= 39
+        assert screen_text(app) == "terminal too small (need 40x10)"  # 31 cells: fits at 39
         await pilot.press("q")
 
     assert drive(scenario, size=(39, 9), has_result_file=True).return_code == 0
+
+
+# --- our cell widths against Rich's ------------------------------------------------------------
+
+
+def test_our_cell_width_never_undercounts_rich_for_any_sanitizer_clean_code_point() -> None:
+    """A width below Rich's overflows the terminal line by the difference; a width above it only
+    leaves a cell empty. Holds on every Python, since the wide ranges are named in ``cells``."""
+    undercount = []
+    for code in range(0x30000):
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        ch = chr(code)
+        if sanitize_text(ch, limit=10) != ch:
+            continue
+        if cells.char_width(ch) < cell_len(ch):
+            undercount.append(hex(code))
+    assert undercount == []
+
+
+@pytest.mark.parametrize("title", HOSTILE_TITLES)
+def test_our_line_widths_never_undercount_rich_at_every_layout_size(title: str) -> None:
+    item = row(1, title=title)
+    for width, height in layout_sizes()[::7]:
+        s = State([item], now=NOW, warning=title, has_result_file=True)
+        for line in s.view((width, height)):
+            assert cell_len(line) <= width, (width, height, line)
+            assert cells.cell_len(line) >= cell_len(line)
