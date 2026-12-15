@@ -78,7 +78,7 @@ ticket-work sync
 ticket-work start [KEY] [--auto] [--board B] [--skill S] [--mode interactive|headless] [--sandbox LEVEL] [--dry-run] [--yes]
 ticket-work resume KEY [--mode interactive|headless] [--prompt-file F]
 ticket-work sync [KEY | --early]
-ticket-work list [--board B] [--phase P]... [--needs-attention] [--label k=v]... [--pr PR] [--all]
+ticket-work list [--board B] [--phase P]... [--needs-attention] [--label k=v]... [--pr PR] [--all] [--query Q | --query-file F]
 ticket-work show KEY
 ticket-work stop KEY
 ticket-work link KEY PR

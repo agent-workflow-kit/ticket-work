@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, TextIO
 
-from . import attention_store, durations
+from . import attention_store, durations, listquery, query
 from .audit import AUDIT_FILE, MAX_RECORD_BYTES
 from .keys import normalize_key
 from .leases import Leases
@@ -556,16 +556,27 @@ def list_items(args: argparse.Namespace) -> Output:
     for label in args.label or []:
         if _LABEL_RE.fullmatch(label) is None:
             raise usage(f"--label {label!r} is not k=v")
-    context = args.context
-    store = context.open_store_if_exists()
-    items: list[dict[str, Any]] = []
-    if store is not None:
-        with store:
-            items = _list(store, args)
+    try:
+        parsed = listquery.resolve(args)  # before the store is opened: a bad query prints nothing
+        context = args.context
+        store = context.open_store_if_exists()
+        items: list[dict[str, Any]] = []
+        if store is not None:
+            with store:
+                items = _list(store, args, parsed)
+    except query.QueryError as exc:
+        details = {} if exc.position is None else {"position": exc.position}
+        raise CommandError(
+            2, "invalid_argument", str(exc), reason=exc.reason, details=details
+        ) from exc
     return Output({"items": items, "count": len(items)}, [] if args.json else render_list(items))
 
 
-def _list(store: Store, args: argparse.Namespace) -> list[dict[str, Any]]:
+def _list(
+    store: Store, args: argparse.Namespace, parsed: query.Query | None
+) -> list[dict[str, Any]]:
+    """The rows ``list`` shows: the age rule and the flags, then the query (ANDed with them: a
+    query only narrows, and only ``--all`` lifts the age rule), in the query's order."""
     conn = store.conn
     moment = durations.now()
     now_ts = durations.format_ts(moment)
@@ -590,8 +601,10 @@ def _list(store: Store, args: argparse.Namespace) -> list[dict[str, Any]]:
             _link_matches(link, args.pr) for link in _links(conn, row["id"])
         ):
             continue
+        if parsed is not None and not query.matches(parsed, summary, moment):
+            continue
         items.append(summary)
-    return items
+    return query.sort_rows(items, parsed or query.Query(None), moment)
 
 
 def _line(value: object) -> str:

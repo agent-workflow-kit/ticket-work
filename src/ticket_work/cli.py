@@ -24,6 +24,7 @@ from . import (
     job,
     jobspec,
     linkcmd,
+    listquery,
     pending,
     pendingcmd,
     prune,
@@ -227,6 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", action="append", metavar="k=v")
     p.add_argument("--pr", metavar="PR")
     p.add_argument("--all", action="store_true")
+    p.add_argument("--query", action="append", metavar="Q", help="a query (see docs/interface.md)")
+    p.add_argument("--query-file", action="append", metavar="F", help="query file, or - (4 KiB)")
 
     p = command("show", "show one work item")
     p.add_argument("key", metavar="KEY")
@@ -302,6 +305,10 @@ def _check_combinations(args: argparse.Namespace) -> None:
             raise UsageError("--start-interval needs --with-start", "invalid_combination")
     if args.command == "prune" and args.item is not None and args.older_than is not None:
         raise UsageError("--item and --older-than cannot be combined", "invalid_combination")
+    if args.command == "list":
+        refusal = listquery.check_sources(args)
+        if refusal is not None:
+            raise UsageError(*refusal)
     # The checks that need the config or the actor (--board, human_only) run in `context`.
 
 
