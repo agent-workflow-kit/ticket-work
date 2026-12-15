@@ -13,7 +13,7 @@ from tests.helpers import require_textual
 
 require_textual()
 
-from textual.widgets import Footer, Header, Static  # noqa: E402
+from textual.widgets import Static  # noqa: E402
 
 from ticket_work.browse import app as browse_app  # noqa: E402
 from ticket_work.browse.interrupt import Interrupt  # noqa: E402
@@ -33,19 +33,17 @@ def drive(scenario: Callable[[Any, Any], Awaitable[None]], **kwargs: Any) -> Any
     return app
 
 
-def test_the_shell_has_a_header_and_a_footer_and_says_what_it_is() -> None:
+def test_the_shell_says_what_it_is_and_how_to_quit() -> None:
     seen: dict[str, Any] = {}
 
     async def scenario(app: Any, pilot: Any) -> None:
         await pilot.pause()
-        seen["header"] = len(app.query(Header))
-        seen["footer"] = len(app.query(Footer))
         seen["body"] = str(app.query_one("#body", Static).content)
         await pilot.press("q")
 
     app = drive(scenario)
-    assert seen["header"] == 1 and seen["footer"] == 1
-    assert "ticket-work list" in seen["body"] and "q to quit" in seen["body"]
+    assert "ticket-work browse" in seen["body"] and "q quit" in seen["body"]
+    assert "No work items" in seen["body"]
     assert app.return_code == 0
 
 
@@ -76,8 +74,8 @@ def test_text_that_looks_like_markup_is_drawn_as_plain_text() -> None:
 
     async def scenario(app: Any, pilot: Any) -> None:
         await pilot.pause()
-        seen["status"] = str(app.query_one("#status", Static).content)
-        await pilot.click("#status")
+        seen["status"] = str(app.query_one("#body", Static).content)
+        await pilot.click("#body")
         await pilot.pause()
         seen["running"] = app.is_running
         await pilot.press("q")

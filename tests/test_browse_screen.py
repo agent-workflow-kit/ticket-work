@@ -16,6 +16,9 @@ import pytest
 
 from ticket_work.browse import preflight, screen
 from ticket_work.browse.interrupt import Interrupt
+from ticket_work.browse.model import Quit
+
+ROWS: list[dict[str, Any]] = [{"id": "s:K-1"}]
 
 
 def install_app(
@@ -25,9 +28,13 @@ def install_app(
     made: list[Any] = []
 
     class StubApp:
-        def __init__(self, interrupt: Interrupt, *, warning: str | None = None) -> None:
+        def __init__(
+            self, interrupt: Interrupt, *, warning: str | None = None, **kwargs: Any
+        ) -> None:
             self.interrupt = interrupt
             self.warning = warning
+            self.kwargs = kwargs
+            self.outcome: Quit | None = None
             self.return_code = return_code
             made.append(self)
 
@@ -35,6 +42,7 @@ def install_app(
             assert kwargs == {"mouse": False}  # no mouse reporting is switched on
             behavior(self)
 
+    monkeypatch.setattr(screen.source, "read_rows", lambda context, parsed: ROWS)
     module = types.ModuleType("ticket_work.browse.app")
     module.BrowseApp = StubApp  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ticket_work.browse.app", module)
@@ -181,3 +189,73 @@ def test_columns_and_lines_are_not_given_to_the_app(monkeypatch: pytest.MonkeyPa
     assert screen.run(plan()) == 0
     assert seen == [(None, None)]
     assert os.environ["COLUMNS"] == "200" and os.environ["LINES"] == "50"  # put back
+
+
+def test_the_app_gets_the_rows_the_query_and_whether_there_is_a_result_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    made = install_app(monkeypatch, lambda app: None)
+    assert screen.run(plan(tmp_path / "r.json")) == 0
+    assert made[0].kwargs["rows"] == ROWS and made[0].kwargs["has_result_file"] is True
+    assert made[0].kwargs["query_text"] is None
+    made = install_app(monkeypatch, lambda app: None)
+    assert screen.run(plan()) == 0
+    assert made[0].kwargs["has_result_file"] is False
+
+
+def test_open_writes_the_marked_ids_and_a_quit_writes_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def behavior(app: Any) -> None:
+        app.outcome = Quit("open", ("s:K-1", "s:K-3"))
+
+    install_app(monkeypatch, behavior)
+    target = tmp_path / "r.json"
+    assert screen.run(plan(target)) == 0
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "intent": "open",
+        "selected": ["s:K-1", "s:K-3"],
+    }
+    assert oct(target.stat().st_mode & 0o777) == "0o600"
+    assert [p.name for p in tmp_path.iterdir() if p.name != "home"] == ["r.json"]
+
+
+def test_open_with_a_signal_writes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def behavior(app: Any) -> None:
+        app.outcome = Quit("open", ("s:K-1",))
+        app.interrupt.received = int(signal.SIGTERM)
+
+    install_app(monkeypatch, behavior)
+    target = tmp_path / "r.json"
+    assert screen.run(plan(target)) == 143
+    assert not target.exists()
+
+
+def test_a_query_that_costs_too_much_is_a_warning_and_an_empty_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ticket_work import query
+
+    made = install_app(monkeypatch, lambda app: None)
+
+    def too_expensive(context: Any, parsed: Any) -> list[Any]:
+        raise query.QueryError("too_expensive", "the query costs too much\x1b[2J")
+
+    monkeypatch.setattr(screen.source, "read_rows", too_expensive)
+    assert screen.run(plan()) == 0
+    assert made[0].kwargs["rows"] == []
+    assert "not applied" in made[0].warning and "\x1b" not in made[0].warning
+
+
+def test_a_failing_read_is_exit_1_internal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_app(monkeypatch, lambda app: None)
+
+    def broken(context: Any, parsed: Any) -> list[Any]:
+        raise OSError("disk \x1b[31m gone")
+
+    monkeypatch.setattr(screen.source, "read_rows", broken)
+    assert screen.run(plan()) == 1
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "\x1b" not in err

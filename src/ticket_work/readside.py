@@ -607,6 +607,17 @@ def _list(
     return query.sort_rows(items, parsed or query.Query(None), moment)
 
 
+def list_summaries(
+    store: Store, parsed: query.Query | None = None, *, all_items: bool = False
+) -> list[dict[str, Any]]:
+    """The rows of ``list`` (no other flag) for a caller that holds the store, such as ``browse``:
+    the same function, so the screen can never show a row ``list`` would not."""
+    flags = argparse.Namespace(
+        board=None, phase=None, needs_attention=False, label=None, pr=None, all=all_items
+    )
+    return _list(store, flags, parsed)
+
+
 def _line(value: object) -> str:
     return sanitize_text("" if value is None else str(value))
 
