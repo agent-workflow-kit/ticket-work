@@ -11,20 +11,23 @@ output sanitizer and is cut by cell width.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from .. import query
 from ..sanitize import sanitize_text
-from . import cells, detail
+from . import actions, cells, detail
 from . import panel as panels
 from .keys import BINDINGS, binding_for
 
 if TYPE_CHECKING:
     from .source import Snapshot
 
+ACTION_KEYS = ("l", "L", "P", "U", "d")
+ANSWER_CAP = 4000  # characters of the answer box (at most 16000 bytes, far under 64 KiB)
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
 TOO_SMALL = f"terminal too small (need {MIN_WIDTH}x{MIN_HEIGHT})"
@@ -63,7 +66,11 @@ class Quit:
 
 @dataclass(frozen=True)
 class ReadRows:
-    """Re-read the list now (``r``); the screen runs it in a worker."""
+    """Re-read the list now (``r``); the screen runs it in a worker. ``after_write`` marks the
+    read that follows a write: it is never answered by a read already in flight (that one may
+    have been made before the write)."""
+
+    after_write: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,7 +80,23 @@ class ReadDetail:
     work_id: str
 
 
-Effect = Quit | ReadRows | ReadDetail
+@dataclass(frozen=True)
+class RunAction:
+    """Run this captured command as a child (``token`` names the run: an answer for another token
+    is dropped)."""
+
+    spec: actions.Spec
+    token: int
+
+
+@dataclass(frozen=True)
+class CancelAction:
+    """Stop the child of this run (a dry run or a preview the human walked away from)."""
+
+    token: int
+
+
+Effect = Quit | ReadRows | ReadDetail | RunAction | CancelAction
 
 
 @dataclass(frozen=True)
@@ -253,6 +276,14 @@ class State:
     panel: panels.Panel | None = None
     filter_line: panels.Line | None = None
     history: list[str] = field(default_factory=list)
+    # the captured actions: what every child is given (None: none can run), the open dialog or text
+    # box, the run it waits for, the write in flight (a quit is refused meanwhile) and the clock the
+    # 300 ms rule reads
+    forward: actions.Forward | None = None
+    dialog: actions.Dialog | None = None
+    action_token: int = 0
+    writing: actions.Spec | None = None
+    mono: Callable[[], float] = time.monotonic
 
     def __post_init__(self) -> None:
         self.rows = list(self.rows)
@@ -420,11 +451,13 @@ class State:
     def handle(self, key: str, size: tuple[int, int]) -> list[Effect]:
         width, height = size
         if width < MIN_WIDTH or height < MIN_HEIGHT:
-            return [Quit("back", ())] if key in ("q", "ctrl+c") else []
+            return self._quit() if key in ("q", "ctrl+c") else []
         self.status = ""
         self.changed.clear()
         if key in ("ctrl+q", "ctrl+c"):
-            return [Quit("back", ())]
+            return self._quit()
+        if self.dialog is not None:
+            return self._dialog_key(key)
         if self.panel is not None:
             return self._panel_key(key)
         if self.filter_line is not None:
@@ -436,7 +469,7 @@ class State:
         if binding is None:
             return []
         if key in ("q", "ctrl+q", "ctrl+c"):
-            return [Quit("back", ())]
+            return self._quit()
         if self.help_open:
             return self._help_key(key, height)
         if not binding.available:
@@ -466,10 +499,280 @@ class State:
             self.filter_line = panels.Line(panels.FILTER_CAP, self.text_filter)
         elif key == "a":
             return self._toggle_retention()
+        elif key in ACTION_KEYS:
+            return self._action_key(key)
         elif self.pane_open:
             self._scroll_pane(key, self._body_rows(height))
         else:
             self._move(key, self._body_rows(height))
+        return []
+
+    # --- captured actions -----------------------------------------------------------------------
+
+    def _quit(self) -> list[Effect]:
+        """Quit, except while a captured write runs: it is never cut off (A-6)."""
+        if self.writing is not None:
+            text = "a write is running; quit waits until it returns"
+            self.status = text
+            if self.dialog is not None:
+                self.dialog.note = text
+            return []
+        return [Quit("back", ())]
+
+    def _subject(self, work_id: str) -> str:
+        item: Any = {}
+        for candidate in self.rows:
+            if _row_id(candidate) == work_id:
+                item = candidate
+                break
+        phase = _clean(item.get("phase"), 40) if isinstance(item, Mapping) else ""
+        title = _clean(item.get("title"), 200) if isinstance(item, Mapping) else ""
+        return f"{work_id} [{phase or '?'}] {title}".rstrip()
+
+    def _selected_for_action(self) -> str | None:
+        if self.forward is None:
+            self.status = "no action can run here: browse was started without a command runner"
+            return None
+        selected = self.selected_id
+        if selected is None:
+            self.status = "nothing to act on" if not self.rows else "this item has no id to act on"
+            return None
+        if not actions.work_id_ok(selected):
+            self.status = "this item has an id no command can take"
+            return None
+        return selected
+
+    def _action_key(self, key: str) -> list[Effect]:
+        selected = self._selected_for_action()
+        if selected is None:
+            return []
+        if key in ("l", "L") and not actions.ticket_key_ok(selected):
+            self.status = f"{selected} is not a ticket key: link and unlink take a ticket key"
+            return []
+        subject = self._subject(selected)
+        if key == "l":
+            self.dialog = actions.Dialog(
+                "box",
+                "ticket-work browse - link a pull request",
+                [subject, "type a pull request URL or host/project#N"],
+                purpose="link",
+                subject=subject,
+                line=panels.Line(actions.MAX_REF_CHARS),
+            )
+        elif key == "U":
+            self.dialog = actions.Dialog(
+                "box",
+                "ticket-work browse - answer the agent",
+                [subject, "type the answer; it goes to the agent on standard input"],
+                purpose="answer",
+                subject=subject,
+                line=panels.Line(ANSWER_CAP),
+            )
+        elif key == "L":
+            self._open_picker(selected, subject)
+        elif key == "P":
+            return self._start_check(actions.Spec("prune", selected, dry_run=True), subject)
+        else:  # d
+            return self._start_check(actions.Spec("preview", selected, dry_run=True), subject)
+        return []
+
+    def _open_picker(self, work_id: str, subject: str) -> None:
+        item = next((r for r in self.rows if _row_id(r) == work_id), {})
+        prs = item.get("prs") if isinstance(item, Mapping) else None
+        found: list[tuple[str, str]] = []
+        for entry in prs if isinstance(prs, list) else []:  # pyright: ignore[reportUnknownVariableType]
+            ref = entry.get("pr") if isinstance(entry, Mapping) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            if (
+                isinstance(ref, str)
+                and ref
+                and all(ref != seen for seen, _ in found)
+                and actions.check_pr(ref) == (ref, None)
+            ):
+                state = entry.get("pr_state")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                found.append((ref, _clean(state, 12) if isinstance(state, str) else "unread"))
+        if not found:
+            self.status = f"{work_id} has no linked pull request to unlink"
+            return
+        found = found[:9]
+        lines = [subject, "choose the pull request to unlink (escape cancels):"]
+        lines += [f"{n} {_clean(ref, 200)} ({shown})" for n, (ref, shown) in enumerate(found, 1)]
+        self.dialog = actions.Dialog(
+            "pick",
+            "ticket-work browse - unlink a pull request",
+            lines,
+            purpose="unlink",
+            subject=subject,
+            choices=[ref for ref, _ in found],
+        )
+
+    def _start_check(self, spec: actions.Spec, subject: str) -> list[Effect]:
+        """Open the dialog in its ``check`` state and run the dry run (the command's own answer
+        becomes the dialog)."""
+        self.action_token += 1
+        self.dialog = actions.Dialog(
+            "check",
+            f"ticket-work browse - {spec.command}",
+            [subject, "checking with --dry-run ...", "escape cancels"],
+            subject=subject,
+            dry=spec,
+        )
+        return [RunAction(spec, self.action_token)]
+
+    def _dialog_key(self, key: str) -> list[Effect]:
+        dialog = self.dialog
+        assert dialog is not None
+        if dialog.kind == "box":
+            return self._box_key(dialog, key)
+        if dialog.kind == "pick":
+            if key == "escape":
+                self.dialog = None
+            elif len(key) == 1 and key in "123456789" and int(key) <= len(dialog.choices):
+                selected = self._dialog_item()
+                if selected is not None:
+                    spec = actions.Spec(
+                        "unlink", selected, dialog.choices[int(key) - 1], dry_run=True
+                    )
+                    return self._start_check(spec, dialog.subject)
+            return []
+        if dialog.kind == "check":
+            if key in ("escape", "n"):
+                token = self.action_token
+                self.dialog = None
+                self.action_token += 1  # the late answer is dropped
+                return [CancelAction(token)]
+            return []
+        if dialog.kind == "confirm":
+            if key in ("escape", "n"):
+                self.dialog = None
+            elif key == "y":
+                return self._confirmed(dialog)
+            return []
+        if dialog.kind in ("refused", "info"):
+            if key in ("escape", "n"):
+                self.dialog = None
+            return []
+        if key == "q":  # run: a write is in flight and nothing abandons it
+            return self._quit()
+        return []
+
+    def _dialog_item(self) -> str | None:
+        """The work id the dialog was opened for (its subject starts with it)."""
+        dialog = self.dialog
+        assert dialog is not None
+        word = dialog.subject.split(" ", 1)[0]
+        return word if actions.work_id_ok(word) else None
+
+    def _box_key(self, dialog: actions.Dialog, key: str) -> list[Effect]:
+        line = dialog.line
+        assert line is not None
+        if key == "escape":
+            self.dialog = None
+            return []
+        if key == "enter":
+            return self._box_submit(dialog, line.text)
+        before = line.text
+        if key == "backspace":
+            line.backspace()
+        elif key == "ctrl+u":
+            line.clear()
+        elif key == "space" or len(key) == 1:
+            line.insert(" " if key == "space" else key)
+        if line.text != before:
+            dialog.note = ""
+        return []
+
+    def _box_submit(self, dialog: actions.Dialog, text: str) -> list[Effect]:
+        selected = self._dialog_item()
+        if selected is None:
+            self.dialog = None
+            self.status = "this item has an id no command can take"
+            return []
+        if dialog.purpose == "link":
+            ref, why = actions.check_pr(text)
+            if ref is None:
+                dialog.note = f"not accepted: {why}"
+                return []
+            return self._start_check(
+                actions.Spec("link", selected, ref, dry_run=True), dialog.subject
+            )
+        why = actions.check_answer(text)
+        if why is not None:
+            dialog.note = f"not accepted: {why}"
+            return []
+        spec = actions.Spec("resume", selected, answer=text)
+        forward = self.forward
+        assert forward is not None
+        shown = _clean(text, 300)
+        self.dialog = actions.Dialog(
+            "confirm",
+            "ticket-work browse - answer the agent",
+            [
+                dialog.subject,
+                f"command: {actions.command_line(spec, forward)}",
+                f"the answer ({len(text)} characters) goes on standard input: {shown}",
+                f"contacts: {actions.contacted(spec)}",
+                "no dry run is possible for an answer; y sends it   n or escape cancels",
+            ],
+            run=spec,
+            subject=dialog.subject,
+            opened_at=self.mono(),
+            clip=(2, 3),  # the answer's own line may be clipped, never the command or contacts
+        )
+        return []
+
+    def _confirmed(self, dialog: actions.Dialog) -> list[Effect]:
+        """``y`` on a plan: dropped within 300 ms of the dialog opening, else the write runs."""
+        spec = dialog.run
+        if spec is None:
+            return []
+        if self.mono() - dialog.opened_at < actions.EARLY_Y_SECONDS:
+            dialog.note = "ignored: y came too soon after the dialog opened; press y again"
+            return []
+        forward = self.forward
+        assert forward is not None  # a dialog with a command only opens with a runner
+        self.action_token += 1
+        self.writing = spec
+        self.dialog = actions.Dialog(
+            "run",
+            dialog.title,
+            [
+                dialog.subject,
+                f"running: {actions.command_line(spec, forward)}",
+                "quit waits until it returns",
+            ],
+            subject=dialog.subject,
+        )
+        return [RunAction(spec, self.action_token)]
+
+    def apply_action(
+        self, token: int, outcome: actions.Outcome | None, error: str | None = None
+    ) -> list[Effect]:
+        """The answer of a child. One for a run that was abandoned or replaced is dropped. A dry
+        run becomes the dialog; a write ends with its result on the status line and a read of the
+        list (an action that changes an item is never patched into the rows)."""
+        if token != self.action_token:
+            return []
+        dialog = self.dialog
+        if self.writing is not None:
+            spec, self.writing = self.writing, None
+            self.dialog = None
+            ended = outcome or actions.Outcome(None, "", "", start_error=error or "internal")
+            self.status = actions.result_line(spec, ended)
+            return [ReadRows(after_write=True)]
+        if dialog is None or dialog.kind != "check":
+            return []
+        ended = outcome or actions.Outcome(None, "", "", start_error=error or "internal")
+        dry = dialog.dry
+        if dry is None:
+            return []
+        built = actions.dialog_for(
+            dry,
+            dialog.subject,
+            ended,
+            self.forward,
+        )
+        built.opened_at = self.mono()
+        self.dialog = built
         return []
 
     # --- query panel, filter and retention ------------------------------------------------------
@@ -608,7 +911,11 @@ class State:
     def paste(self, text: str) -> list[Effect]:
         """Pasted text (a bracketed paste): plain characters for the open line or filter, with
         every control character dropped; ignored when neither is open."""
-        if self.panel is not None and self.panel.focus == "line":
+        if self.dialog is not None:
+            if self.dialog.kind == "box" and self.dialog.line is not None:
+                self.dialog.line.insert(re.sub(r"[\r\n\t]+", " ", text))  # a one-line box
+                self.dialog.note = ""
+        elif self.panel is not None and self.panel.focus == "line":
             self.panel.line.insert(text)
             self.panel.recall = None
             self.panel.note = ""
@@ -748,6 +1055,8 @@ class State:
             return Screen([cells.cut(TOO_SMALL, width)], None)
         if self.help_open:
             return Screen(self._help(width, height), None)
+        if self.dialog is not None:
+            return Screen(self._dialog_view(width, height), None)
         if self.panel is not None:
             return Screen(self._panel_view(width, height), None)
         return self._list(width, height)
@@ -797,7 +1106,7 @@ class State:
             hints = ["q quit", "? help", "j k move", "enter detail", "space mark", "r refresh"]
             if self.has_result_file:
                 hints.append("o open")
-            hints += ["F query", "/ filter", "a all"]
+            hints += ["F query", "/ filter", "a all", "l L P U d actions"]
         return "  ".join(hints)
 
     def _columns(self, width: int) -> list[tuple[str, int]]:
@@ -975,6 +1284,54 @@ class State:
         out = [head, *window]
         out += [""] * (height - len(out))
         return [cells.cut(line, width) for line in out]
+
+    # --- the dialog and the text boxes ------------------------------------------------------------
+
+    _DIALOG_FOOTERS = {
+        "box": "enter accepts  escape cancels  ctrl+u clears",
+        "pick": "1-9 chooses  escape cancels",
+        "check": "escape cancels the check",
+        "confirm": "y runs it  n or escape cancels",
+        "refused": "escape closes",
+        "info": "escape closes",
+        "run": "running: quit waits until it returns",
+    }
+
+    def _dialog_view(self, width: int, height: int) -> list[str]:
+        dialog = self.dialog
+        assert dialog is not None
+        start, end = dialog.clip
+        wrapped = [_wrap(text, width) for text in dialog.lines]
+        before = [row for piece in wrapped[:start] for row in piece]
+        clipped = [row for piece in wrapped[start:end] for row in piece]
+        footer = self._DIALOG_FOOTERS.get(dialog.kind, "")
+        tail = wrapped[end:]
+        if tail and " ".join(dialog.lines[-1].split()) == " ".join(footer.split()):
+            tail = tail[:-1]  # the footer already shows this hint: show it once
+        after = [row for piece in tail for row in piece]
+        if dialog.kind == "box" and dialog.line is not None:
+            shown = _clean(dialog.line.text, panels.LINE_CAP * 4)
+            after.append("> " + cells.cut(shown, max(1, width - 3), left=True) + "_")
+        if dialog.note:
+            after += _wrap(_clean(dialog.note, 300), width)
+        room = max(0, height - 2)
+        after = after[max(0, len(after) - max(0, room - (1 if clipped else 0))) :]
+        need = 1 if clipped else 0  # one plan row, or a "... n more" row, always stays
+        allowed = max(0, room - len(after) - need)
+        if len(before) > allowed:  # the command gives way before the plan or contacts do
+            before = before[:allowed]
+            if before:
+                before[-1] = cells.cut(before[-1], max(1, width - 1)) + "…"
+        space = room - len(before) - len(after)
+        if len(clipped) > space:  # only the variable lines give way: the rest is always shown
+            keep = max(0, space - 1)
+            hidden = len(clipped) - keep
+            clipped = [*clipped[:keep], f"... {hidden} more"] if space > 0 else []
+        body = [*before, *clipped, *after]
+        rows = body[:room]
+        rows += [""] * (room - len(rows))
+        frame = [dialog.title, *rows, footer]
+        return [cells.cut(line, width) for line in frame]
 
     # --- the query panel ------------------------------------------------------------------------
 

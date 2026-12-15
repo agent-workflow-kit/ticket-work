@@ -10,6 +10,7 @@ anywhere.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -23,8 +24,10 @@ from textual.css.query import NoMatches
 from textual.widgets import Static
 
 from .. import query
+from . import actions
+from .children import Runner
 from .interrupt import Interrupt
-from .model import Effect, Quit, ReadDetail, ReadRows, State
+from .model import CancelAction, Effect, Quit, ReadDetail, ReadRows, RunAction, State
 from .reads import Reads, Result
 from .refresh import Refresher, Signature
 from .source import Settings, Snapshot
@@ -68,6 +71,8 @@ class BrowseApp(App[None]):
         detail_reader: Callable[[str], dict[str, Any] | None] | None = None,
         refresh_seconds: float | None = None,
         stat: Callable[[], Signature] | None = None,
+        forward: actions.Forward | None = None,
+        runner: Runner | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -85,7 +90,11 @@ class BrowseApp(App[None]):
             warning=warning,
             has_result_file=has_result_file,
             focus=focus,
+            forward=forward if runner is not None else None,  # no runner: no action can start
+            mono=clock,
         )
+        self._runner = runner
+        self._cancels: dict[int, threading.Event] = {}
         self._start_effects: list[Effect] = []
         if snapshot is not None:
             self._start_effects = self.model.apply_snapshot(snapshot, started)
@@ -123,6 +132,8 @@ class BrowseApp(App[None]):
         the first answer is kept, so a thread that does not end is waited for once). True when
         none is left running."""
         if self._joined is None:
+            for flag in list(self._cancels.values()):  # a child still running is stopped by group
+                flag.set()
             self._joined = self.reads.stop()
         return self._joined
 
@@ -170,9 +181,15 @@ class BrowseApp(App[None]):
             if isinstance(effect, Quit):
                 ending = effect
             elif isinstance(effect, ReadRows):
-                self.start_rows_read()
+                self.start_rows_read(after_write=effect.after_write)
             elif isinstance(effect, ReadDetail):
                 self.start_detail_read(effect.work_id)
+            elif isinstance(effect, RunAction):
+                self.start_action(effect.spec, effect.token)
+            elif isinstance(effect, CancelAction):
+                flag = self._cancels.get(effect.token)
+                if flag is not None:
+                    flag.set()
         if ending is not None:
             self.outcome = ending
             self._ending = True
@@ -184,12 +201,13 @@ class BrowseApp(App[None]):
     def _retention_key(self) -> str:
         return "all" if self.model.all_items else "age"
 
-    def start_rows_read(self) -> None:
+    def start_rows_read(self, after_write: bool = False) -> None:
         if self._reader is None:
             return
         if self.reads.busy("rows"):
-            # the one in flight answers for the other setting, or it does not (a toggled back)
-            self._reread = self._rows_key != self._retention_key
+            # the one in flight answers for the other setting, or it does not (a toggled back);
+            # after a write it may have been made before the write, so it never answers
+            self._reread = after_write or self._rows_key != self._retention_key
             return
         self.refresher.begin_read(self._clock())
         if self._settings is not None:
@@ -206,6 +224,23 @@ class BrowseApp(App[None]):
             return  # one is already out for this item: its answer shows
         self.reads.submit("detail", lambda: reader(work_id), key=work_id)
 
+    def start_action(self, spec: actions.Spec, token: int) -> None:
+        """Run a captured command in a worker through the runner; the answer is collected by the
+        timer like a read. Anything that cannot start is answered at once with a code."""
+        runner, forward = self._runner, self.model.forward
+        if runner is None or forward is None:
+            self.dispatch(self.model.apply_action(token, None, "internal"))
+            return
+        try:
+            args = actions.argv(spec, forward)
+        except ValueError:  # the model checked every value: this is a bug, shown and not run
+            self.dispatch(self.model.apply_action(token, None, "internal"))
+            return
+        flag = threading.Event()
+        self._cancels[token] = flag
+        stdin = spec.stdin
+        self.reads.submit("action", lambda: runner(args, stdin, flag.is_set), key=str(token))
+
     def collect(self) -> None:
         """Apply the answers the worker has produced (called by the timer, never by a thread)."""
         for result in self.reads.poll():
@@ -215,7 +250,11 @@ class BrowseApp(App[None]):
             self.start_rows_read()
 
     def apply(self, result: Result) -> None:
-        if result.kind == "rows":
+        if result.kind == "action":
+            token = int(result.key) if result.key is not None and result.key.isdigit() else -1
+            self._cancels.pop(token, None)
+            self.dispatch(self.model.apply_action(token, result.value, result.error))
+        elif result.kind == "rows":
             if result.key != self._retention_key:  # made for a setting that has changed since
                 self._reread = True
             elif result.error is not None:

@@ -14,7 +14,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-JOIN_SECONDS = 5.0
+from ..gateway import STOP_GRACE_SECONDS
+
+# longer than the grace a child gets between SIGTERM and SIGKILL, so a child that ignores SIGTERM is
+# killed before the join gives up (and browse exits with no child left behind)
+JOIN_SECONDS = STOP_GRACE_SECONDS + 3.0
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 

@@ -379,7 +379,9 @@ def test_a_thread_that_does_not_end_is_reported_after_the_screen(
     monkeypatch.setattr(stub, "shutdown_reads", lambda self: False)
     assert screen.run(plan()) == 0  # the exit code does not change
     err = capsys.readouterr().err
-    assert err.count("\n") == 1 and "did not end within 5 seconds" in err
+    assert (
+        err.count("\n") == 1 and f"did not end within {screen.reads.JOIN_SECONDS:g} seconds" in err
+    )
 
 
 def test_a_joined_worker_prints_nothing(

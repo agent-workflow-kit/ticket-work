@@ -4,6 +4,9 @@ Textual; every wait is on an event or a bounded poll."""
 
 from __future__ import annotations
 
+import os
+import signal
+import sys
 import threading
 import time
 from typing import Any
@@ -12,6 +15,7 @@ import pytest
 
 from ticket_work import query
 from ticket_work.browse import reads
+from ticket_work.gateway import STOP_GRACE_SECONDS, Gateway
 from ticket_work.statedir import StateError
 
 
@@ -195,3 +199,57 @@ def test_nothing_starts_after_stop() -> None:
 )
 def test_error_codes(exc: Exception, code: str) -> None:
     assert reads.error_code(exc) == code
+
+
+def test_the_shutdown_join_outlasts_the_childs_sigterm_grace() -> None:
+    assert reads.JOIN_SECONDS > STOP_GRACE_SECONDS
+
+
+def test_a_sigterm_ignoring_child_is_killed_before_the_shutdown_join_ends(tmp_path: Any) -> None:
+    """The cancel at shutdown sends SIGTERM, the child ignores it, the gateway's grace ends in
+    SIGKILL, and the join (longer than the grace) sees the thread end: no child outlives it."""
+    code = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(os.environ['PIDFILE'], 'w').write(str(os.getpid()))\n"
+        "time.sleep(300)\n"
+    )
+    pgids: list[int] = []
+    cancel = threading.Event()
+    reader = reads.Reads()
+    pidfile = str(tmp_path / "pid")
+    env = {"PATH": "/nonexistent-dir", "PIDFILE": pidfile}
+
+    def run() -> Any:
+        return Gateway().run_hook(
+            [sys.executable, "-c", code],
+            stdin="",
+            timeout=120.0,
+            env=env,
+            on_group=pgids.append,
+            cancel=cancel.is_set,
+        )
+
+    reader.submit("action", run)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (os.path.exists(pidfile) and open(pidfile).read()):
+        time.sleep(0.01)
+    pid = int(open(pidfile).read())
+    try:
+        cancel.set()
+        assert reader.stop() is True
+        for _ in range(200):  # the killed child is reaped by the group's leader's parent
+            try:
+                os.killpg(pgids[0], 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("the child group is still alive")
+    finally:
+        try:
+            os.killpg(pgids[0], 0)
+            os.killpg(pgids[0], signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, IndexError):
+            pass
+    assert pid > 0
