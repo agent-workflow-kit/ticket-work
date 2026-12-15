@@ -44,13 +44,31 @@ def test_a_failure_is_a_code_never_an_exception() -> None:
     def fail() -> Any:
         raise StateError("state_io", "disk \x1b[31m gone")
 
+    # Each answer is collected before the next read is submitted: two reads of one kind that are
+    # in flight together may legitimately answer newest first, and the older answer is then dropped
+    # (test_an_answer_after_a_newer_one_is_dropped), so submitting them together would be a race.
     reader.submit("rows", fail)
+    (first,) = wait_for(reader)
     reader.submit("detail", lambda: 1 / 0, key="s:K-1")
+    (second,) = wait_for(reader)
     reader.submit("rows", lambda: (_ for _ in ()).throw(query.QueryError("too_expensive", "x")))
-    results = {(r.kind, r.error) for r in wait_for(reader, 3)}
-    assert ("rows", "state_io") in results
-    assert ("detail", "internal") in results
-    assert ("rows", "too_expensive") in results
+    (third,) = wait_for(reader)
+    assert (first.kind, first.error) == ("rows", "state_io")
+    assert (second.kind, second.error) == ("detail", "internal")
+    assert (third.kind, third.error) == ("rows", "too_expensive")
+    reader.stop()
+
+
+def test_the_newest_read_of_a_kind_is_delivered_whatever_order_they_finish_in() -> None:
+    reader = reads.Reads()
+    release_new = threading.Event()
+    old = reader.submit("rows", lambda: "old")
+    (first,) = wait_for(reader)
+    new = reader.submit("rows", lambda: release_new.wait(30) and "new")
+    release_new.set()
+    (second,) = wait_for(reader)
+    assert (first.seq, first.value) == (old, "old")
+    assert (second.seq, second.value) == (new, "new")
     reader.stop()
 
 
