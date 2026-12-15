@@ -134,6 +134,7 @@ def test_a_real_child_of_this_tool_runs_in_its_own_group() -> None:
     finally:
         for pgid in groups:
             try:
+                os.killpg(pgid, 0)  # only a group that still exists is signalled
                 os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass

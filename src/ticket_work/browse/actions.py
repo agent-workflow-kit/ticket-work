@@ -14,11 +14,11 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
-from .. import linking
+from .. import linking, readside
 from ..sanitize import sanitize_text
 from . import panel as panels
 
@@ -42,8 +42,9 @@ TEXT_CAP: Final = 300  # one shown line of a command's text
 DIALOG_LINES: Final = 40  # the most lines of a plan or an error that a dialog carries
 EARLY_Y_SECONDS: Final = 0.3  # a ``y`` sooner than this after the dialog opened is dropped
 
-# a work id of schemas/defs.json, and one that cannot be read as a flag (no leading ``-``)
-_WORK_ID = re.compile(r"[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}")
+# a work id of schemas/defs.json; one that starts with ``-`` is safe because every vector puts the
+# id after ``--`` or inside ``--item=ID`` (B-4)
+_WORK_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _ACTOR = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
@@ -114,6 +115,16 @@ def work_id_ok(value: object) -> bool:
     return isinstance(value, str) and _WORK_ID.fullmatch(value) is not None
 
 
+def ticket_key_ok(work_id: str) -> bool:
+    """Whether ``link`` and ``unlink`` can take this work id: the commands read it as a ticket key
+    (``KEY`` or ``site:KEY``) and fail on anything else, so the TUI refuses before a child runs."""
+    try:
+        readside.parse_typed_key(work_id)
+    except readside.CommandError:
+        return False
+    return True
+
+
 def _flag(name: str, value: str) -> str:
     return f"{name}={value}"  # one word: a value is never read as a flag of its own
 
@@ -165,22 +176,11 @@ def contacted(spec: Spec) -> str:
     return _TOOLS[spec.kind]
 
 
-def command_line(spec: Spec, forward_actor: str | None = None) -> str:
-    """The command line as the human would type it (fixed words and the id; the answer text is
-    never part of it)."""
-    words = ["ticket-work"]
-    if forward_actor:
-        words.append(f"--actor {forward_actor}")
-    words.append(spec.command)
-    if spec.kind in ("link", "unlink"):
-        words += [spec.work_id, spec.arg or ""]
-    elif spec.kind == "prune":
-        words += ["--item", spec.work_id]
-    elif spec.kind == "resume":
-        words += [spec.work_id, "--prompt-file", "-"]
-    else:
-        words += [spec.work_id]
-    return sanitize_text(" ".join(w for w in words if w), limit=TEXT_CAP)
+def command_line(spec: Spec, forward: Forward) -> str:
+    """The command line as the human would type it: ``ticket-work`` and the words of the very
+    vector that runs (the globals and ``--`` included; the answer text is never part of it)."""
+    words = ["ticket-work", *argv(spec, forward)]
+    return sanitize_text(" ".join(words), limit=TEXT_CAP)
 
 
 # --- what the human types ----------------------------------------------------------------------
@@ -292,10 +292,12 @@ def _failure(outcome: Outcome) -> str:
 
 def result_line(spec: Spec, outcome: Outcome) -> str:
     """The status line after a write: built from the parsed envelope and the exit code, never from
-    raw output (A-5)."""
+    raw output (A-5). A write that was stopped part-way may have changed the item."""
     subject = _text(spec.work_id, 80)
     stopped = _stopped(outcome)
     if stopped is not None:
+        if spec.writes and outcome.start_error is None:
+            stopped += "; the item may have changed and the list was re-read"
         return f"{spec.command} {subject}: {stopped}"[:TEXT_CAP]
     if outcome.exit_code != 0:
         return f"{spec.command} {subject}: {_failure(outcome)}"[:TEXT_CAP]
@@ -335,6 +337,7 @@ class Dialog:
     choices: list[str] = field(default_factory=lambda: [])
     line: panels.Line | None = None
     dry: Spec | None = None  # the dry run a ``check`` dialog waits for
+    clip: tuple[int, int] = (0, 0)  # the lines [start, end) that may be cut to fit a small screen
 
 
 def _refusal_lines(spec: Spec, outcome: Outcome) -> list[str]:
@@ -377,12 +380,44 @@ def _object(value: object) -> Mapping[str, Any] | None:
     return cast("Mapping[str, Any]", value) if isinstance(value, dict) else None
 
 
+def _is_str(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _shaped(data: Mapping[str, Any], required: Mapping[str, Callable[[object], bool]]) -> bool:
+    """Whether every key the schema requires is there with a value of the wanted type."""
+    return all(key in data and check(data[key]) for key, check in required.items())
+
+
+_LINK_KEYS: Final[dict[str, Callable[[object], bool]]] = {
+    "pr": _is_str,
+    "repo": _is_str,
+    "tier": _is_str,
+    "state": _is_str,
+}
+_PRUNE_COUNTS: Final[dict[str, Callable[[object], bool]]] = dict.fromkeys(
+    ("work_items", "links", "pending_resolved", "pending_expired"), _is_count
+)
+
+
 def _plan_lines(spec: Spec, data: Mapping[str, Any]) -> list[str] | None:
-    """What the dry run says the command would do (None: an answer of an unexpected shape)."""
+    """What the dry run says the command would do (None: an answer that lacks what the command's
+    schema requires, or holds it with another type)."""
     out: list[str] = []
     if spec.kind == "link":
         link = _object(data.get("link"))
-        if link is None:
+        if link is None or not _shaped(link, _LINK_KEYS):
+            return None
+        shape = {"work": _is_str, "changed": _is_bool, "promoted": _is_bool}
+        if not _shaped(data, shape) or not isinstance(data.get("applied"), list):
             return None
         out.append(f"pull request: {_text(link.get('pr'), 200)} in {_text(link.get('repo'), 200)}")
         out.append(f"tier {_text(link.get('tier'), 40)}, state {_text(link.get('state'), 40)}")
@@ -394,7 +429,11 @@ def _plan_lines(spec: Spec, data: Mapping[str, Any]) -> list[str] | None:
             else "the link is recorded (tier manual) and the pr label is added to the agent"
         )
     elif spec.kind == "unlink":
-        out.append(f"pull request: {_text(spec.arg, 200)} (id {_text(data.get('pr_id'), 80)})")
+        shape = {"work": _is_str, "changed": _is_bool, "ignored": _is_bool}
+        pr_id = data.get("pr_id", 0)
+        if not _shaped(data, shape) or not (pr_id is None or isinstance(pr_id, str)):
+            return None
+        out.append(f"pull request: {_text(spec.arg, 200)} (id {_text(pr_id, 80)})")
         out.append(
             "nothing to change: there is no such link"
             if data.get("changed") is False
@@ -402,7 +441,9 @@ def _plan_lines(spec: Spec, data: Mapping[str, Any]) -> list[str] | None:
         )
     elif spec.kind == "prune":
         counts = _object(data.get("removed"))
-        if counts is None:
+        if counts is None or not _shaped(counts, _PRUNE_COUNTS):
+            return None
+        if not _is_count(data.get("skipped")) or not isinstance(data.get("warnings"), list):
             return None
         out.append(
             "would delete "
@@ -424,7 +465,7 @@ def _plan_lines(spec: Spec, data: Mapping[str, Any]) -> list[str] | None:
 
 
 def _preview_lines(data: Mapping[str, Any]) -> list[str] | None:
-    if not isinstance(data.get("items"), list):
+    if not isinstance(data.get("items"), list) or not isinstance(data.get("errors"), list):
         return None
     out: list[str] = []
     for item in _objects(data.get("items"), 20):
@@ -441,7 +482,12 @@ def _preview_lines(data: Mapping[str, Any]) -> list[str] | None:
     return out or ["no event would be evaluated"]
 
 
-def dialog_for(spec: Spec, subject: str, outcome: Outcome, actor: str | None = None) -> Dialog:
+_NO_FORWARD: Final = Forward(actor="human:unknown")  # only for a caller with no run context
+
+
+def dialog_for(
+    spec: Spec, subject: str, outcome: Outcome, forward: Forward | None = None
+) -> Dialog:
     """The dialog built from the answer of a dry run (``spec`` is the dry spec): a plan with ``y``
     (``confirm``), a refusal with no ``y`` (``refused``) or, for the preview, information
     (``info``). ``subject`` is the item's id, phase and title, already sanitized."""
@@ -454,16 +500,31 @@ def dialog_for(spec: Spec, subject: str, outcome: Outcome, actor: str | None = N
             if plan is not None:
                 lines = [*head, *plan[:DIALOG_LINES], f"contacts: {contacted(spec)}"]
                 if spec.kind == "preview":
-                    return Dialog("info", title, [*lines, "escape closes"], subject=subject)
+                    return Dialog(
+                        "info",
+                        title,
+                        [*lines, "escape closes"],
+                        subject=subject,
+                        clip=(1, 1 + len(plan[:DIALOG_LINES])),
+                    )
                 write = Spec(spec.kind, spec.work_id, spec.arg)
                 lines = [
                     *head,
-                    f"command: {command_line(write, actor)}",
+                    f"command: {command_line(write, forward or _NO_FORWARD)}",
                     *plan[:DIALOG_LINES],
                     f"contacts: {contacted(write)}",
                     "y runs it   n or escape cancels",
                 ]
-                return Dialog("confirm", title, lines, run=write, subject=subject)
+                return Dialog(
+                    "confirm",
+                    title,
+                    lines,
+                    run=write,
+                    subject=subject,
+                    clip=(2, 2 + len(plan[:DIALOG_LINES])),
+                )
     reason = _refusal_lines(spec, outcome)
     lines = [*head, "refused:", *reason[:DIALOG_LINES], "escape closes"]
-    return Dialog("refused", title, lines, subject=subject)
+    return Dialog(
+        "refused", title, lines, subject=subject, clip=(2, 2 + len(reason[:DIALOG_LINES]))
+    )

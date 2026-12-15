@@ -207,6 +207,47 @@ def test_quitting_stops_a_dry_run_that_is_still_out() -> None:
     )  # the child was stopped, the thread joined
 
 
+def test_escape_during_a_dry_run_stops_the_child() -> None:
+    source, clock = Source(1), Clock()
+    runner = FakeRunner()
+    runner.hold(0)  # never released: only the cancel flag ends it
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("d")
+        await until(app, pilot, lambda: runner.started_event(0).is_set())
+        await pilot.press("escape")
+        await until(app, pilot, lambda: runner.stopped == [0])
+        assert app.model.dialog is None
+        await pilot.press("q")
+
+    app = drive(make(source, clock, runner), scenario)
+    assert app.return_code == 0 and runner.stopped == [0]
+
+
+def test_a_write_that_ends_while_a_list_read_is_in_flight_reads_the_list_again() -> None:
+    source, clock = Source(1), Clock()
+    runner = FakeRunner(done(0, PRUNE_PLAN), done(0, {"dry_run": False}))
+    gate = threading.Event()
+    source.list_gate = gate
+
+    async def scenario(app: Any, pilot: Any) -> None:
+        await pilot.press("r")  # a list read is out and held at its gate
+        await until(app, pilot, lambda: source.list_calls == 1)
+        await pilot.press("P")
+        await until(
+            app, pilot, lambda: app.model.dialog is not None and app.model.dialog.kind == "confirm"
+        )
+        clock.advance(1.0)
+        await pilot.press("y")
+        await until(app, pilot, lambda: app.model.writing is None)  # the write ended
+        assert source.list_calls == 1  # the read in flight was not joined by a second one
+        gate.set()
+        await until(app, pilot, lambda: source.list_calls == 2)  # the list is read again after it
+        await pilot.press("q")
+
+    drive(make(source, clock, runner), scenario)
+
+
 def test_a_signal_stops_a_running_write_and_ends_the_screen() -> None:
     source, clock = Source(1), Clock()
     runner = FakeRunner(done(0, PRUNE_PLAN))
@@ -279,11 +320,12 @@ def hostile_session(title: str) -> FakeRunner:
     return runner
 
 
-def test_hostile_title_never_in_argv_or_env() -> None:
+def test_hostile_title_never_in_argv_or_stdin() -> None:
     for title in HOSTILE_TITLES:
         runner = hostile_session(title)
-        for args, _ in runner.calls:
-            joined = json.dumps(args, ensure_ascii=False)
+        for args, stdin in runner.calls:
+            joined = json.dumps([*args, stdin], ensure_ascii=False)
             if title.strip():
                 assert title not in joined
             assert "[@click" not in joined
+            assert stdin is None  # prune sends nothing on standard input

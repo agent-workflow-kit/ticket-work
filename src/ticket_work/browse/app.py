@@ -181,7 +181,7 @@ class BrowseApp(App[None]):
             if isinstance(effect, Quit):
                 ending = effect
             elif isinstance(effect, ReadRows):
-                self.start_rows_read()
+                self.start_rows_read(after_write=effect.after_write)
             elif isinstance(effect, ReadDetail):
                 self.start_detail_read(effect.work_id)
             elif isinstance(effect, RunAction):
@@ -201,12 +201,13 @@ class BrowseApp(App[None]):
     def _retention_key(self) -> str:
         return "all" if self.model.all_items else "age"
 
-    def start_rows_read(self) -> None:
+    def start_rows_read(self, after_write: bool = False) -> None:
         if self._reader is None:
             return
         if self.reads.busy("rows"):
-            # the one in flight answers for the other setting, or it does not (a toggled back)
-            self._reread = self._rows_key != self._retention_key
+            # the one in flight answers for the other setting, or it does not (a toggled back);
+            # after a write it may have been made before the write, so it never answers
+            self._reread = after_write or self._rows_key != self._retention_key
             return
         self.refresher.begin_read(self._clock())
         if self._settings is not None:

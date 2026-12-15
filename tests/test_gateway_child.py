@@ -35,6 +35,7 @@ def groups() -> Iterator[Groups]:
     yield recorded
     for pgid in recorded.ids:
         try:
+            os.killpg(pgid, 0)  # only a group that still exists is signalled
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass

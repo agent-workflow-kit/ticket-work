@@ -66,7 +66,11 @@ class Quit:
 
 @dataclass(frozen=True)
 class ReadRows:
-    """Re-read the list now (``r``); the screen runs it in a worker."""
+    """Re-read the list now (``r``); the screen runs it in a worker. ``after_write`` marks the
+    read that follows a write: it is never answered by a read already in flight (that one may
+    have been made before the write)."""
+
+    after_write: bool = False
 
 
 @dataclass(frozen=True)
@@ -542,6 +546,9 @@ class State:
         selected = self._selected_for_action()
         if selected is None:
             return []
+        if key in ("l", "L") and not actions.ticket_key_ok(selected):
+            self.status = f"{selected} is not a ticket key: link and unlink take a ticket key"
+            return []
         subject = self._subject(selected)
         if key == "l":
             self.dialog = actions.Dialog(
@@ -575,7 +582,12 @@ class State:
         found: list[tuple[str, str]] = []
         for entry in prs if isinstance(prs, list) else []:  # pyright: ignore[reportUnknownVariableType]
             ref = entry.get("pr") if isinstance(entry, Mapping) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            if isinstance(ref, str) and ref and actions.check_pr(ref) == (ref, None):
+            if (
+                isinstance(ref, str)
+                and ref
+                and all(ref != seen for seen, _ in found)
+                and actions.check_pr(ref) == (ref, None)
+            ):
                 state = entry.get("pr_state")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                 found.append((ref, _clean(state, 12) if isinstance(state, str) else "unread"))
         if not found:
@@ -688,14 +700,15 @@ class State:
             dialog.note = f"not accepted: {why}"
             return []
         spec = actions.Spec("resume", selected, answer=text)
-        actor = self.forward.actor if self.forward is not None else None
+        forward = self.forward
+        assert forward is not None
         shown = _clean(text, 300)
         self.dialog = actions.Dialog(
             "confirm",
             "ticket-work browse - answer the agent",
             [
                 dialog.subject,
-                f"command: {actions.command_line(spec, actor)}",
+                f"command: {actions.command_line(spec, forward)}",
                 f"the answer ({len(text)} characters) goes on standard input: {shown}",
                 f"contacts: {actions.contacted(spec)}",
                 "no dry run is possible for an answer; y sends it   n or escape cancels",
@@ -703,6 +716,7 @@ class State:
             run=spec,
             subject=dialog.subject,
             opened_at=self.mono(),
+            clip=(2, 3),  # the answer's own line may be clipped, never the command or contacts
         )
         return []
 
@@ -714,6 +728,8 @@ class State:
         if self.mono() - dialog.opened_at < actions.EARLY_Y_SECONDS:
             dialog.note = "ignored: y came too soon after the dialog opened; press y again"
             return []
+        forward = self.forward
+        assert forward is not None  # a dialog with a command only opens with a runner
         self.action_token += 1
         self.writing = spec
         self.dialog = actions.Dialog(
@@ -721,7 +737,7 @@ class State:
             dialog.title,
             [
                 dialog.subject,
-                f"running: {actions.command_line(spec)}",
+                f"running: {actions.command_line(spec, forward)}",
                 "quit waits until it returns",
             ],
             subject=dialog.subject,
@@ -742,7 +758,7 @@ class State:
             self.dialog = None
             ended = outcome or actions.Outcome(None, "", "", start_error=error or "internal")
             self.status = actions.result_line(spec, ended)
-            return [ReadRows()]
+            return [ReadRows(after_write=True)]
         if dialog is None or dialog.kind != "check":
             return []
         ended = outcome or actions.Outcome(None, "", "", start_error=error or "internal")
@@ -753,7 +769,7 @@ class State:
             dry,
             dialog.subject,
             ended,
-            self.forward.actor if self.forward is not None else None,
+            self.forward,
         )
         built.opened_at = self.mono()
         self.dialog = built
@@ -897,7 +913,7 @@ class State:
         every control character dropped; ignored when neither is open."""
         if self.dialog is not None:
             if self.dialog.kind == "box" and self.dialog.line is not None:
-                self.dialog.line.insert(text)
+                self.dialog.line.insert(re.sub(r"[\r\n\t]+", " ", text))  # a one-line box
                 self.dialog.note = ""
         elif self.panel is not None and self.panel.focus == "line":
             self.panel.line.insert(text)
@@ -1284,15 +1300,23 @@ class State:
     def _dialog_view(self, width: int, height: int) -> list[str]:
         dialog = self.dialog
         assert dialog is not None
-        body: list[str] = []
-        for text in dialog.lines:
-            body += _wrap(text, width)
+        start, end = dialog.clip
+        wrapped = [_wrap(text, width) for text in dialog.lines]
+        before = [row for piece in wrapped[:start] for row in piece]
+        clipped = [row for piece in wrapped[start:end] for row in piece]
+        after = [row for piece in wrapped[end:] for row in piece]
         if dialog.kind == "box" and dialog.line is not None:
             shown = _clean(dialog.line.text, panels.LINE_CAP * 4)
-            body.append("> " + cells.cut(shown, max(1, width - 3), left=True) + "_")
+            after.append("> " + cells.cut(shown, max(1, width - 3), left=True) + "_")
         if dialog.note:
-            body += _wrap(_clean(dialog.note, 300), width)
+            after += _wrap(_clean(dialog.note, 300), width)
         room = max(0, height - 2)
+        space = room - len(before) - len(after)
+        if len(clipped) > space:  # only the variable lines give way: the rest is always shown
+            keep = max(0, space - 1)
+            hidden = len(clipped) - keep
+            clipped = [*clipped[:keep], f"... {hidden} more"] if space > 0 else []
+        body = [*before, *clipped, *after]
         rows = body[:room]
         rows += [""] * (room - len(rows))
         frame = [dialog.title, *rows, self._DIALOG_FOOTERS.get(dialog.kind, "")]

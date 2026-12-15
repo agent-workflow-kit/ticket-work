@@ -103,7 +103,7 @@ def test_with_nothing_selected_no_action_opens() -> None:
 
 def test_a_row_with_an_id_a_command_cannot_take_runs_nothing() -> None:
     bad = row(1)
-    bad["id"] = "-x"
+    bad["id"] = "jira:A B"
     state, _ = make(bad)
     for key in "lLPUd":
         assert press(state, key) == [] and state.dialog is None
@@ -136,7 +136,7 @@ def test_prune_runs_a_dry_run_first_then_the_write_after_y() -> None:
     assert run.token != dry.token
 
     effects = answer(state, run, done(0, {**PRUNE_PLAN, "dry_run": False}))
-    assert effects == [ReadRows()]  # the list is read again, never patched
+    assert effects == [ReadRows(after_write=True)]  # the list is read again, never patched
     assert state.dialog is None and state.writing is None
     assert "pruned" in state.status
 
@@ -265,7 +265,11 @@ def test_a_write_that_failed_to_start_still_reads_the_list_again() -> None:
     answer(state, dry, done(0, PRUNE_PLAN))
     run = only_run(confirm(state, clock))
     effects = answer(state, run, Outcome(None, "", "", timed_out=True))
-    assert effects == [ReadRows()] and "timed out" in state.status and state.writing is None
+    assert (
+        effects == [ReadRows(after_write=True)]
+        and "timed out" in state.status
+        and state.writing is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -374,7 +378,7 @@ def test_L_picks_a_link_then_dry_runs_then_asks() -> None:
     dry = only_run(press(state, "2"))
     assert dry.spec == Spec("unlink", ID, b, dry_run=True)
     answer(state, dry, done(0, UNLINK_PLAN))
-    assert f"unlink {ID} {b}" in text_of(state)
+    assert f"unlink -- {ID} {b}" in "\n".join(state.dialog.lines)
     run = only_run(confirm(state, clock))
     assert run.spec == Spec("unlink", ID, b)
 
@@ -439,6 +443,7 @@ def test_U_answer_with_a_hostile_text_stays_off_argv_and_is_drawn_plain() -> Non
     run = only_run(confirm(state, clock))
     words = actions.argv(run.spec, FORWARD)
     assert typed not in "\x00".join(words) and run.spec.answer == typed
+    assert "end second" in typed  # the newline became one space
 
 
 def test_U_text_is_checked_by_the_tui_before_it_runs() -> None:
@@ -499,3 +504,79 @@ def test_every_dialog_state_draws_at_every_size_without_raising() -> None:
             lines = state.view((width, height))
             assert all(model.cells.cell_len(line) <= width for line in lines)
             assert len(lines) <= height
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+
+
+def test_a_pasted_newline_cr_and_tab_become_one_space_each_run() -> None:
+    state, _ = make()
+    press(state, "U")
+    state.paste("a\nb\r\nc\td\n\ne")
+    assert state.dialog is not None and state.dialog.line is not None
+    assert state.dialog.line.text == "a b c d e"
+
+
+@pytest.mark.parametrize("key", ["l", "L"])
+@pytest.mark.parametrize("work_id", ["-x", "--yes", "a.b", "jira:PROJ"])
+def test_link_and_unlink_refuse_a_work_id_that_is_not_a_ticket_key(key: str, work_id: str) -> None:
+    item = row(1, prs=links("git.example.com/g/p#1"))
+    item["id"] = work_id
+    state, _ = make(item)
+    assert press(state, key) == [] and state.dialog is None
+    assert "ticket key" in state.status
+
+
+def test_the_other_actions_still_take_a_work_id_that_is_not_a_ticket_key() -> None:
+    item = row(1)
+    item["id"] = "-x"
+    state, _ = make(item)
+    assert only_run(press(state, "P")).spec == Spec("prune", "-x", dry_run=True)
+
+
+def test_the_picker_lists_a_pull_request_once() -> None:
+    a, b = "git.example.com/group/proj#12", "git.example.com/group/proj#13"
+    state, _ = make(row(1, prs=links(a, b, a, b, a)))
+    press(state, "L")
+    assert state.dialog is not None and state.dialog.choices == [a, b]
+
+
+def prune_dialog(state: State, clock: Clock, warnings: int) -> None:
+    plan = {
+        **PRUNE_PLAN,
+        "warnings": [
+            {"code": "agent_left", "message": f"agent a{n} was left", "board": None, "tool": None}
+            for n in range(warnings)
+        ],
+    }
+    answer(state, only_run(press(state, "P")), done(0, plan))
+    assert state.dialog is not None and state.dialog.kind == "confirm"
+
+
+@pytest.mark.parametrize("size", [(40, 10), (80, 24), (60, 12)])
+def test_a_long_plan_is_clipped_but_the_command_contacts_and_hint_stay(
+    size: tuple[int, int],
+) -> None:
+    state, clock = make()
+    prune_dialog(state, clock, 20)
+    lines = state.view(size)
+    text = "\n".join(lines)
+    assert "ticket-work" in text and "contacts:" in text and "y runs it" in text, text
+    assert "... " in text and " more" in text, text
+    assert len(lines) == size[1] and all(model.cells.cell_len(x) <= size[0] for x in lines)
+
+
+def test_a_short_plan_is_shown_whole_without_a_more_line() -> None:
+    state, clock = make()
+    prune_dialog(state, clock, 2)
+    text = "\n".join(state.view((80, 24)))
+    assert "more" not in text and text.count("warning agent_left") == 2
+
+
+def test_the_confirm_dialog_of_u_keeps_contacts_and_the_hint_at_a_small_size() -> None:
+    state, _ = make()
+    press(state, "U")
+    type_text(state, "x " * 400)
+    press(state, "enter")
+    text = "\n".join(state.view((40, 10)))
+    assert "contacts:" in text and "sends it" in text

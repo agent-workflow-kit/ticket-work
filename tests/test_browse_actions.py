@@ -44,6 +44,13 @@ def test_argv_goldens() -> None:
     lines.append(f"forwarded: {json.dumps(actions.argv(Spec('prune', ID), full))}")
     quiet = Forward(actor="human:me", quiet=True)
     lines.append(f"quiet: {json.dumps(actions.argv(Spec('link', ID, REF, dry_run=True), quiet))}")
+    for hostile in (
+        "-x",
+        "--yes",
+    ):  # a leading - is a legal work id: it stays after -- or in --item=
+        for name, spec in specs().items():
+            same = Spec(spec.kind, hostile, spec.arg, spec.dry_run, spec.answer)
+            lines.append(f"{hostile} {name}: {json.dumps(actions.argv(same, FORWARD))}")
     assert_golden("browse_actions_argv.txt", "\n".join(lines) + "\n")
 
 
@@ -122,7 +129,7 @@ def test_a_command_outside_the_set_cannot_be_built() -> None:
 
 @pytest.mark.parametrize(
     "work_id",
-    ["", "-x", "--yes", "jira:A B", "jira:A\nB", "a/b", "x" * 129, "é:K-1", "jira:K-1;ls", "$(id)"],
+    ["", "jira:A B", "jira:A\nB", "a/b", "x" * 129, "é:K-1", "jira:K-1;ls", "$(id)"],
 )
 def test_a_bad_work_id_never_reaches_argv(work_id: str) -> None:
     assert not actions.work_id_ok(work_id)
@@ -130,9 +137,25 @@ def test_a_bad_work_id_never_reaches_argv(work_id: str) -> None:
         actions.argv(Spec("prune", work_id), FORWARD)
 
 
-@pytest.mark.parametrize("work_id", ["jira:PROJ-1", "s:K-2", "a", "x" * 128, "a.b_c:D-10"])
+@pytest.mark.parametrize(
+    "work_id", ["jira:PROJ-1", "s:K-2", "a", "x" * 128, "a.b_c:D-10", "-x", "--yes", "-"]
+)
 def test_a_work_id_of_the_grammar_is_accepted(work_id: str) -> None:
     assert actions.work_id_ok(work_id)
+
+
+@pytest.mark.parametrize("hostile", ["-x", "--yes", "-", "--"])
+@pytest.mark.parametrize("name", list(specs()))
+def test_a_work_id_with_a_leading_dash_is_never_read_as_a_flag(name: str, hostile: str) -> None:
+    spec = specs()[name]
+    words = actions.argv(Spec(spec.kind, hostile, spec.arg, spec.dry_run, spec.answer), FORWARD)
+    if spec.kind == "prune":
+        assert f"--item={hostile}" in words
+    else:
+        assert words[words.index("--") + 1] == hostile  # after the end of options
+    parsed = cli.build_parser().parse_args(words)
+    assert parsed.yes is False
+    assert (parsed.item if spec.kind == "prune" else parsed.key) == hostile
 
 
 def test_a_bad_actor_is_refused_not_passed() -> None:
@@ -321,8 +344,8 @@ def test_a_good_dry_run_makes_a_dialog_with_y(name: str, plan: Any, expected: li
 
 
 def test_the_dialog_shows_the_exact_command_line_without_the_dry_run() -> None:
-    dialog = actions.dialog_for(specs()["link dry"], SUBJECT, done(0, LINK_PLAN))
-    assert f"ticket-work link {ID} {REF}" in "\n".join(dialog.lines)
+    dialog = actions.dialog_for(specs()["link dry"], SUBJECT, done(0, LINK_PLAN), FORWARD)
+    assert f"ticket-work --actor={ACTOR} --json link -- {ID} {REF}" in "\n".join(dialog.lines)
     assert "--dry-run" not in "\n".join(dialog.lines)
 
 
@@ -428,3 +451,65 @@ def test_the_result_line_never_shows_raw_output() -> None:
     assert "RAW-OUTPUT" not in text and "\x1b" not in text
     text = actions.result_line(specs()["link"], done(1, raw, raw))
     assert "\x1b" not in text
+
+
+def test_the_command_line_is_the_vector_that_runs_with_globals_and_the_separator() -> None:
+    full = Forward(actor=ACTOR, config_path="/etc/tw.yaml", decision_ids=("d1",), verbose=True)
+    for spec in (Spec("prune", ID), Spec("resume", ID, answer="x"), Spec("link", ID, REF)):
+        line = actions.command_line(spec, full)
+        assert line == "ticket-work " + " ".join(actions.argv(spec, full))
+    assert "--config=/etc/tw.yaml --decision-id=d1 --verbose --actor=human:alex --json" in line
+    assert " -- " in line
+
+
+# --- the shape of a dry run's answer --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "plan"),
+    [
+        ("unlink dry", {"dry_run": True}),
+        ("unlink dry", {k: v for k, v in UNLINK_PLAN.items() if k != "ignored"}),
+        ("unlink dry", {**UNLINK_PLAN, "changed": "yes"}),
+        ("unlink dry", {**UNLINK_PLAN, "pr_id": 5}),
+        ("unlink dry", {**UNLINK_PLAN, "work": None}),
+        ("prune dry", {"dry_run": True, "removed": {}}),
+        ("prune dry", {**PRUNE_PLAN, "removed": {**PRUNE_PLAN["removed"], "links": True}}),
+        ("prune dry", {**PRUNE_PLAN, "removed": {**PRUNE_PLAN["removed"], "links": -1}}),
+        ("prune dry", {k: v for k, v in PRUNE_PLAN.items() if k != "skipped"}),
+        ("prune dry", {**PRUNE_PLAN, "skipped": True}),
+        ("prune dry", {**PRUNE_PLAN, "warnings": "none"}),
+        ("link dry", {k: v for k, v in LINK_PLAN.items() if k != "changed"}),
+        ("link dry", {**LINK_PLAN, "link": {**LINK_PLAN["link"], "tier": None}}),
+        ("link dry", {**LINK_PLAN, "promoted": 1}),
+        ("preview", {"dry_run": True, "items": []}),
+        ("preview", {**SYNC_PLAN, "errors": None}),
+    ],
+)
+def test_an_answer_that_lacks_the_schemas_keys_or_types_is_a_refusal(name: str, plan: Any) -> None:
+    dialog = actions.dialog_for(specs()[name], SUBJECT, done(0, plan), FORWARD)
+    assert dialog.kind == "refused" and dialog.run is None
+    assert "unexpected shape" in "\n".join(dialog.lines)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        Outcome(None, "", "", timed_out=True),
+        Outcome(None, "", "", cancelled=True),
+        Outcome(None, "", "", too_large=True),
+    ],
+)
+@pytest.mark.parametrize("name", ["link", "unlink", "prune", "resume answer"])
+def test_a_stopped_write_says_the_item_may_have_changed_and_the_list_was_read(
+    name: str, outcome: Outcome
+) -> None:
+    text = actions.result_line(specs()[name], outcome)
+    assert "may have changed" in text and "list was re-read" in text and len(text) <= 300
+
+
+def test_a_write_that_never_started_does_not_claim_a_change() -> None:
+    text = actions.result_line(
+        specs()["link"], Outcome(None, "", "", start_error="FileNotFoundError")
+    )
+    assert "may have changed" not in text
