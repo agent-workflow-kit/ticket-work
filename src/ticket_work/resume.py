@@ -47,7 +47,7 @@ from .gateway import LowerFailure, LowerResult
 from .job import MODES, parse_snapshot
 from .jobspec import JobSpecError, build_spec, job_matches, ours
 from .launchpending import LAUNCH_PHASES
-from .readside import CommandError, resolve_one
+from .readside import CommandError, parse_typed_key, resolve_one
 from .readside import work_item as render_work_item
 from .repair import stored_agent_id
 from .restore import JOB_ID_RE
@@ -219,6 +219,7 @@ class Resume:
     def _run(self) -> StartOutput:
         store = self.svc.store
         if store is None or self.svc.leases is None:
+            parse_typed_key(self.req.key)  # a value that is not a key is exit 2, not exit 10
             raise CommandError(10, "not_found", "there is no work item store")
         work_id = resolve_one(store.conn, self.req.key)
         if not self.req.dry_run:
