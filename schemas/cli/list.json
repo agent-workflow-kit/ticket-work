@@ -19,6 +19,6 @@
     "items",
     "count"
   ],
-  "description": "Ordered by updated descending.",
+  "description": "Ordered by updated descending (ties on the work id), or by the ORDER BY of --query.",
   "title": "list --json"
 }

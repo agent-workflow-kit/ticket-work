@@ -1,0 +1,2238 @@
+{
+ "pin": "v0.37.7",
+ "now": "2026-12-07T12:00:00Z",
+ "base_row": {
+  "id": "s:AB-1",
+  "site": "s",
+  "key": "AB-1",
+  "board": "main",
+  "title": "Fix the Parser",
+  "phase": "working",
+  "needs_attention": true,
+  "repo": "host/o/r",
+  "branch": "feat/ab-1",
+  "job": null,
+  "agent": null,
+  "pending": [],
+  "merge_wait": null,
+  "labels": [
+   "Backend",
+   "urgent"
+  ],
+  "created": "2026-11-27T09:00:00Z",
+  "updated": "2026-12-07T11:30:00Z",
+  "attention": [],
+  "prs": []
+ },
+ "rows": {
+  "T": {},
+  "UNK": {
+   "title": 3,
+   "labels": "x",
+   "created": "nope",
+   "phase": null
+  },
+  "EMPTY": {
+   "labels": [],
+   "job": null
+  },
+  "STRASSE": {
+   "title": "Stra\u00dfe \u0130stanbul \u00c9COLE"
+  },
+  "KELVIN": {
+   "title": "\u212a"
+  },
+  "LONG600": {
+   "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "A512B": {
+   "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+  }
+ },
+ "parse": [
+  {
+   "q": "",
+   "ok": true,
+   "from": "test_query_parser::test_blank_query_matches_everything"
+  },
+  {
+   "q": "   ",
+   "ok": true,
+   "from": "test_query_parser::test_blank_query_matches_everything",
+   "note": "spaces only; the sibling also takes tab and newline, see differences"
+  },
+  {
+   "q": "needs_attention OR foreground AND NOT needs_attention",
+   "ok": true,
+   "from": "test_query_parser::test_precedence_not_over_and_over_or",
+   "note": "blocked/claimed/pinned mapped to needs_attention/foreground"
+  },
+  {
+   "q": "PHASE = 'Open' and Not NEEDS_ATTENTION",
+   "ok": true,
+   "from": "test_query_parser::test_keywords_and_fields_are_case_insensitive",
+   "note": "status/blocked mapped"
+  },
+  {
+   "q": "needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention",
+   "ok": true,
+   "from": "test_query_parser::test_and_or_chains_are_flat"
+  },
+  {
+   "q": "pending = 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending != 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending <> 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending < 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending <= 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending > 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "pending >= 3",
+   "ok": true,
+   "from": "test_query_parser::test_comparison_operators_and_diamond",
+   "note": "estimate mapped to pending"
+  },
+  {
+   "q": "title = 'it''s'",
+   "ok": true,
+   "from": "test_query_parser::test_string_escape_and_case"
+  },
+  {
+   "q": "title = ''",
+   "ok": true,
+   "from": "test_query_parser::test_string_escape_and_case"
+  },
+  {
+   "q": "title = 'a\\b'",
+   "ok": true,
+   "from": "test_query_parser::test_backslash_is_literal_in_strings"
+  },
+  {
+   "q": "age < 1w2d",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "age < 90m",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "age < 12h30m",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "age < -2d",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "age < 0d",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "age < 1w1d1h1m",
+   "ok": true,
+   "from": "test_query_parser::test_duration_literals",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "pending = -3.25",
+   "ok": true,
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "needs_attention = true",
+   "ok": true,
+   "from": "test_query_parser::test_boolean_fields_bare_and_compared"
+  },
+  {
+   "q": "needs_attention = false",
+   "ok": true,
+   "from": "test_query_parser::test_boolean_fields_bare_and_compared"
+  },
+  {
+   "q": "needs_attention != true",
+   "ok": true,
+   "from": "test_query_parser::test_boolean_fields_bare_and_compared"
+  },
+  {
+   "q": "needs_attention <> false",
+   "ok": true,
+   "from": "test_query_parser::test_boolean_fields_bare_and_compared"
+  },
+  {
+   "q": "NOT needs_attention",
+   "ok": true,
+   "from": "test_query_parser::test_boolean_fields_bare_and_compared"
+  },
+  {
+   "q": "key NOT IN ('A-1', 'b-2')",
+   "ok": true,
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "labels in ('x')",
+   "ok": true,
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9', 'k10', 'k11', 'k12', 'k13', 'k14', 'k15', 'k16', 'k17', 'k18', 'k19', 'k20', 'k21', 'k22', 'k23', 'k24', 'k25', 'k26', 'k27', 'k28', 'k29', 'k30', 'k31', 'k32', 'k33', 'k34', 'k35', 'k36', 'k37', 'k38', 'k39', 'k40', 'k41', 'k42', 'k43', 'k44', 'k45', 'k46', 'k47', 'k48', 'k49')",
+   "ok": true,
+   "from": "test_query_parser::test_in_list_cap_is_50"
+  },
+  {
+   "q": "key NOT IN ('ABCD-1000', 'ABCD-1001', 'ABCD-1002', 'ABCD-1003', 'ABCD-1004', 'ABCD-1005', 'ABCD-1006', 'ABCD-1007', 'ABCD-1008', 'ABCD-1009', 'ABCD-1010', 'ABCD-1011', 'ABCD-1012', 'ABCD-1013', 'ABCD-1014', 'ABCD-1015', 'ABCD-1016', 'ABCD-1017', 'ABCD-1018')",
+   "ok": true,
+   "from": "test_query_parser::test_ticketwork_shape_19_keys_fits_the_caps"
+  },
+  {
+   "q": "age IS NULL",
+   "ok": true,
+   "from": "test_query_parser::test_is_null",
+   "note": "due mapped to age"
+  },
+  {
+   "q": "job is not null",
+   "ok": true,
+   "from": "test_query_parser::test_is_null",
+   "note": "assignee mapped to job"
+  },
+  {
+   "q": "title LIKE 'a%'",
+   "ok": true,
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "title NOT LIKE 'a%'",
+   "ok": true,
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "text LIKE '%x%'",
+   "ok": true,
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "labels LIKE 'x%'",
+   "ok": true,
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "title LIKE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+   "ok": true,
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE '%a%a%a%a'",
+   "ok": true,
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE '\\%\\%\\%\\%\\%\\%'",
+   "ok": true,
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE 'a\\_b\\%c\\\\d'",
+   "ok": true,
+   "from": "test_query_parser::test_like_escapes_compile"
+  },
+  {
+   "q": "((((((((((((((((((((needs_attention))))))))))))))))))))",
+   "ok": true,
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT needs_attention",
+   "ok": true,
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "((((((((((NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT needs_attention))))))))))",
+   "ok": true,
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "((((((((((((((((((((key NOT IN ('a') AND title NOT LIKE 'x'))))))))))))))))))))",
+   "ok": true,
+   "from": "test_query_parser::test_not_in_and_not_like_do_not_count_toward_nesting"
+  },
+  {
+   "q": "needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention",
+   "ok": true,
+   "from": "test_query_parser::test_condition_cap_is_50"
+  },
+  {
+   "q": "title = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+   "ok": true,
+   "from": "test_query_parser::test_word_and_string_cap_200"
+  },
+  {
+   "q": "needs_attention                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         ",
+   "ok": true,
+   "from": "test_query_parser::test_length_cap_1000"
+  },
+  {
+   "q": "age < 999999d",
+   "ok": true,
+   "from": "test_query_parser::test_digit_runs_are_capped"
+  },
+  {
+   "q": "title = '\u00e9\u4e2d\ud83d\ude00'",
+   "ok": true,
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "title = ''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''",
+   "ok": true,
+   "from": "test_query_parser::test_quoted_doubled_quote_run_at_cap"
+  },
+  {
+   "q": "phase = 'a' ORDER BY age DESC, key, updated asc",
+   "ok": true,
+   "from": "test_query_order::test_parse_keys_and_directions",
+   "note": "status/score/due mapped"
+  },
+  {
+   "q": "order by Pending desc",
+   "ok": true,
+   "from": "test_query_order::test_order_by_alone_and_case_insensitive"
+  },
+  {
+   "q": "ORDER BY id, key, site, board, phase, title, repo, branch",
+   "ok": true,
+   "from": "test_query_order::test_nine_keys_refused_eight_fine"
+  },
+  {
+   "q": "title = 'abc",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_unterminated_string",
+   "position": 8
+  },
+  {
+   "q": "age < 1d1w",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1d1d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1h2h",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1m1h",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1x",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1.5d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1d2",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < --2d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "age < 1D",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_bad_duration_literals",
+   "position": 6
+  },
+  {
+   "q": "pending = 1e3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = +1",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = .5",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = 5.",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = 1.2.3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = 0x10",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "pending = 1_0",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_literals"
+  },
+  {
+   "q": "age < 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_against_duration_field_and_vice_versa",
+   "position": 6
+  },
+  {
+   "q": "age > 1.5",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_against_duration_field_and_vice_versa",
+   "position": 6
+  },
+  {
+   "q": "pending > 3d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_number_against_duration_field_and_vice_versa",
+   "position": 10
+  },
+  {
+   "q": "phase = 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "phase = true",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "pending = 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "needs_attention = 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "needs_attention = 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "labels = 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_type_mismatches"
+  },
+  {
+   "q": "phase < 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_relational_only_on_numbers_and_durations"
+  },
+  {
+   "q": "labels < 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_relational_only_on_numbers_and_durations"
+  },
+  {
+   "q": "needs_attention < true",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_relational_only_on_numbers_and_durations"
+  },
+  {
+   "q": "text = 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_relational_only_on_numbers_and_durations"
+  },
+  {
+   "q": "text < 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_relational_only_on_numbers_and_durations"
+  },
+  {
+   "q": "phase",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_boolean_field_needs_an_operator"
+  },
+  {
+   "q": "phase AND needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_boolean_field_needs_an_operator"
+  },
+  {
+   "q": "pending",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_boolean_field_needs_an_operator"
+  },
+  {
+   "q": "key IN ()",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN 'a'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN ('a',)",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN ('a' 'b')",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN (1)",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN ('a'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_and_not_in"
+  },
+  {
+   "q": "key IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9', 'k10', 'k11', 'k12', 'k13', 'k14', 'k15', 'k16', 'k17', 'k18', 'k19', 'k20', 'k21', 'k22', 'k23', 'k24', 'k25', 'k26', 'k27', 'k28', 'k29', 'k30', 'k31', 'k32', 'k33', 'k34', 'k35', 'k36', 'k37', 'k38', 'k39', 'k40', 'k41', 'k42', 'k43', 'k44', 'k45', 'k46', 'k47', 'k48', 'k49', 'k50')",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_in_list_cap_is_50"
+  },
+  {
+   "q": "age IS",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_is_null"
+  },
+  {
+   "q": "age IS 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_is_null"
+  },
+  {
+   "q": "text IS NULL",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_is_null"
+  },
+  {
+   "q": "title LIKE 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "title LIKE phase",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "pending LIKE '1%'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "needs_attention LIKE 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like"
+  },
+  {
+   "q": "title LIKE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE '%a%a%a%a%'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE 'abc\\'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "title LIKE 'a\\bc'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_like_pattern_limits"
+  },
+  {
+   "q": "phase = foo",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_unknown_words_and_fields"
+  },
+  {
+   "q": "phase = 'x' ANDD needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_unknown_words_and_fields"
+  },
+  {
+   "q": "phase = 'x' AND",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position",
+   "position": 15
+  },
+  {
+   "q": "(phase = 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position",
+   "position": 12
+  },
+  {
+   "q": "phase = 'x') ",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position",
+   "position": 11
+  },
+  {
+   "q": "= 3",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "AND needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "needs_attention AND",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "needs_attention OR OR foreground",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "phase == 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "phase = 'x' 'y'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "()",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "phase = ;",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "phase = 'x';",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "phase = 'x' -- c",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_syntax_errors_carry_position"
+  },
+  {
+   "q": "(((((((((((((((((((((needs_attention)))))))))))))))))))))",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "((((((((((NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT NOT needs_attention))))))))))",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_nesting_depth_20"
+  },
+  {
+   "q": "needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention AND needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_condition_cap_is_50"
+  },
+  {
+   "q": "title = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_word_and_string_cap_200",
+   "position": 8
+  },
+  {
+   "q": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = 1",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_word_and_string_cap_200",
+   "position": 0
+  },
+  {
+   "q": "needs_attention                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_length_cap_1000",
+   "position": 1000
+  },
+  {
+   "q": "pending = 9999999999999999999999999999999999999999",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_digit_runs_are_capped",
+   "position": 10
+  },
+  {
+   "q": "age < 9999999d",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_digit_runs_are_capped",
+   "position": 6
+  },
+  {
+   "q": "phas\u00e9 = 'x'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "\u212a = 1",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "\uff11 = 1",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "pending = \u0661",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "title = \u2019x\u2019",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_non_ascii_words_refused_but_non_ascii_strings_allowed"
+  },
+  {
+   "q": "ORDER BY nosuch",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY desc",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY asc",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY true",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY false",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY and",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY or",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY not",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY me",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY by",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY null",
+   "reason": "unknown_field",
+   "from": "test_query_order::test_unknown_key_is_unknown_field",
+   "position": 9
+  },
+  {
+   "q": "ORDER BY \u00e9",
+   "reason": "bad_query",
+   "from": "test_query_order::test_unknown_key_is_unknown_field"
+  },
+  {
+   "q": "ORDER BY age, key, AGE DESC",
+   "reason": "bad_query",
+   "from": "test_query_order::test_repeated_key_refused",
+   "position": 19
+  },
+  {
+   "q": "ORDER BY id, key, site, board, phase, title, repo, branch, job",
+   "reason": "bad_query",
+   "from": "test_query_order::test_nine_keys_refused_eight_fine",
+   "position": 59
+  },
+  {
+   "q": "ORDER",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER age",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age,",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY ,",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY 3",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY 'age'",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age DESC DESC",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age ASC DESC",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age phase",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age AND needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age ORDER BY key",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY (age)",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "needs_attention ORDER BY age WHERE needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "phase = 'x' ORDER",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER = 1",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "(ORDER BY age)",
+   "reason": "bad_query",
+   "from": "test_query_order::test_syntax_errors_after_order"
+  },
+  {
+   "q": "ORDER BY age\u0000",
+   "reason": "bad_query",
+   "from": "test_query_order::test_order_by_text_cap_still_applies",
+   "position": 12
+  },
+  {
+   "q": "needs_attention\u0000",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u0000b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u0000needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u0001",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u0001b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u0001needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u0007",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u0007b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u0007needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u001b",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u001bb'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u001bneeds_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u007f",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u007fb'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u007fneeds_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u0085",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u0085b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u0085needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u2028",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u2028b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u2028needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u2029",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u2029b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u2029needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u202e",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u202eb'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u202eneeds_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u2066",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u2066b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u2066needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\u200b",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\u200bb'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\u200bneeds_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\ufeff",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\ufeffb'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\ufeffneeds_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\udc80",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\udc80b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\udc80needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  },
+  {
+   "q": "needs_attention\ud800",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 15
+  },
+  {
+   "q": "title = 'a\ud800b'",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 10
+  },
+  {
+   "q": "\ud800needs_attention",
+   "reason": "bad_query",
+   "from": "test_query_parser::test_control_and_format_characters_refused_everywhere",
+   "position": 0
+  }
+ ],
+ "eval": [
+  {
+   "q": "labels = 'BACKEND'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "labels != 'backend'",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "labels IN ('x', 'URGENT')",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "labels NOT IN ('x', 'y')",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "labels LIKE 'back%'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "labels NOT LIKE 'back%'",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "text LIKE '%parser%'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "text LIKE '%urgent'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "text LIKE '%nothing%'",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "title LIKE 'fix _he%'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "title LIKE 'FIX THE PARSER'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "age > 10d",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "age < 10d3h",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "age = 10d3h",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "age > -1w",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "age >= 10d3h",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "key NOT IN ('ab-1')",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "key NOT IN ('AB-2', 'AB-3')",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "key = 'ab-1'",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "(needs_attention OR foreground) AND NOT (pending > 5)",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "needs_attention = false",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "NOT needs_attention OR foreground",
+   "row": "T",
+   "expect": false,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "",
+   "row": "T",
+   "expect": true,
+   "from": "test_query_eval::CORPUS",
+   "note": "labels, title, key, text, age are the fields both tools have"
+  },
+  {
+   "q": "title = 'x'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title != 'x'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "NOT title = 'x'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title = 'x' AND needs_attention",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title = 'x' AND NOT needs_attention",
+   "row": "UNK",
+   "expect": false,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title = 'x' OR needs_attention",
+   "row": "UNK",
+   "expect": true,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title = 'x' OR NOT needs_attention",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "NOT (title = 'x' AND NOT needs_attention)",
+   "row": "UNK",
+   "expect": true,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title IS NULL",
+   "row": "UNK",
+   "expect": true,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "title IS NOT NULL",
+   "row": "UNK",
+   "expect": false,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels IS NULL",
+   "row": "UNK",
+   "expect": true,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels = 'a'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels != 'a'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels IN ('a')",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels NOT IN ('a')",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels LIKE 'a%'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "NOT labels LIKE 'a%'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "labels NOT LIKE 'a%'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "age < 1d",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "age IS NULL",
+   "row": "UNK",
+   "expect": true,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "text LIKE 'a%'",
+   "row": "UNK",
+   "expect": null,
+   "from": "test_query_eval::test_unknown_values",
+   "note": "title/labels/age unknown (the row has a shape this version cannot read)"
+  },
+  {
+   "q": "job = 'x'",
+   "row": "EMPTY",
+   "expect": false,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "job != 'x'",
+   "row": "EMPTY",
+   "expect": true,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "job IS NULL",
+   "row": "EMPTY",
+   "expect": true,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "job IS NOT NULL",
+   "row": "EMPTY",
+   "expect": false,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "job LIKE '%'",
+   "row": "EMPTY",
+   "expect": false,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "job NOT LIKE '%'",
+   "row": "EMPTY",
+   "expect": true,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "labels IS NULL",
+   "row": "EMPTY",
+   "expect": true,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "labels != 'x'",
+   "row": "EMPTY",
+   "expect": true,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "labels = 'x'",
+   "row": "EMPTY",
+   "expect": false,
+   "from": "test_query_eval::test_known_absent_values",
+   "note": "job null and labels empty are known absent"
+  },
+  {
+   "q": "title = 'STRA\u00dfE \u0130stanbul \u00c9COLE'",
+   "row": "STRASSE",
+   "expect": true,
+   "from": "test_query_eval::test_ascii_case_insensitive_only"
+  },
+  {
+   "q": "title = 'STRASSE \u0130stanbul \u00c9COLE'",
+   "row": "STRASSE",
+   "expect": false,
+   "from": "test_query_eval::test_ascii_case_insensitive_only"
+  },
+  {
+   "q": "title = 'Stra\u00dfe \u0130stanbul \u00e9cole'",
+   "row": "STRASSE",
+   "expect": false,
+   "from": "test_query_eval::test_ascii_case_insensitive_only"
+  },
+  {
+   "q": "title = 'k'",
+   "row": "KELVIN",
+   "expect": false,
+   "from": "test_query_eval::test_ascii_case_insensitive_only",
+   "note": "the Kelvin sign does not fold to k"
+  },
+  {
+   "q": "title LIKE '%a'",
+   "row": "A512B",
+   "expect": true,
+   "from": "test_query_eval::test_compared_text_is_first_512_chars"
+  },
+  {
+   "q": "title LIKE '%b'",
+   "row": "A512B",
+   "expect": false,
+   "from": "test_query_eval::test_compared_text_is_first_512_chars"
+  },
+  {
+   "q": "title LIKE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+   "row": "LONG600",
+   "expect": false,
+   "from": "test_query_eval::test_compared_text_is_first_512_chars"
+  }
+ ],
+ "order": [
+  {
+   "q": "ORDER BY phase",
+   "rows": [
+    {
+     "id": "s:A-10",
+     "site": "s",
+     "key": "A-10"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2"
+    },
+    {
+     "id": "s:TJ-10",
+     "site": "s",
+     "key": "TJ-10"
+    },
+    {
+     "id": "s:TJ-9",
+     "site": "s",
+     "key": "TJ-9"
+    },
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1"
+    },
+    {
+     "id": "s:B-3",
+     "site": "s",
+     "key": "B-3"
+    },
+    {
+     "id": "s:A-9",
+     "site": "s",
+     "key": "A-9"
+    }
+   ],
+   "expect": [
+    "s:A-1",
+    "s:A-2",
+    "s:A-9",
+    "s:A-10",
+    "s:B-3",
+    "s:TJ-9",
+    "s:TJ-10"
+   ],
+   "from": "test_query_order::test_ident_key_sorts_project_then_numeric_suffix"
+  },
+  {
+   "q": "ORDER BY phase DESC",
+   "rows": [
+    {
+     "id": "s:A-10",
+     "site": "s",
+     "key": "A-10"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2"
+    },
+    {
+     "id": "s:TJ-10",
+     "site": "s",
+     "key": "TJ-10"
+    },
+    {
+     "id": "s:TJ-9",
+     "site": "s",
+     "key": "TJ-9"
+    },
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1"
+    },
+    {
+     "id": "s:B-3",
+     "site": "s",
+     "key": "B-3"
+    },
+    {
+     "id": "s:A-9",
+     "site": "s",
+     "key": "A-9"
+    }
+   ],
+   "expect": [
+    "s:A-1",
+    "s:A-2",
+    "s:A-9",
+    "s:A-10",
+    "s:B-3",
+    "s:TJ-9",
+    "s:TJ-10"
+   ],
+   "from": "test_query_order::test_multiple_keys_mixed_directions_and_final_ident_tie",
+   "note": "the ident tie ascends in both directions"
+  },
+  {
+   "q": "ORDER BY phase",
+   "rows": [
+    {
+     "id": "s2:A-1",
+     "site": "s2",
+     "key": "A-1"
+    },
+    {
+     "id": "s1:B-2",
+     "site": "s1",
+     "key": "B-2"
+    },
+    {
+     "id": "s1:A-9",
+     "site": "s1",
+     "key": "A-9"
+    }
+   ],
+   "expect": [
+    "s1:A-9",
+    "s1:B-2",
+    "s2:A-1"
+   ],
+   "from": "test_query_order::test_ident_tuple_site_then_key"
+  },
+  {
+   "q": "ORDER BY title",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "title": "banana"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "title": "Apple"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "title": "apple"
+    },
+    {
+     "id": "s:A-4",
+     "site": "s",
+     "key": "A-4",
+     "title": "Cherry"
+    },
+    {
+     "id": "s:A-5",
+     "site": "s",
+     "key": "A-5",
+     "title": null
+    },
+    {
+     "id": "s:A-6",
+     "site": "s",
+     "key": "A-6",
+     "title": 7
+    }
+   ],
+   "expect": [
+    "s:A-2",
+    "s:A-3",
+    "s:A-1",
+    "s:A-4",
+    "s:A-5",
+    "s:A-6"
+   ],
+   "from": "test_query_order::test_text_is_ascii_case_insensitive",
+   "note": "an absent or unreadable title sorts last"
+  },
+  {
+   "q": "ORDER BY title DESC",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "title": "banana"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "title": "Apple"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "title": "apple"
+    },
+    {
+     "id": "s:A-4",
+     "site": "s",
+     "key": "A-4",
+     "title": "Cherry"
+    },
+    {
+     "id": "s:A-5",
+     "site": "s",
+     "key": "A-5",
+     "title": null
+    },
+    {
+     "id": "s:A-6",
+     "site": "s",
+     "key": "A-6",
+     "title": 7
+    }
+   ],
+   "expect": [
+    "s:A-4",
+    "s:A-1",
+    "s:A-2",
+    "s:A-3",
+    "s:A-5",
+    "s:A-6"
+   ],
+   "from": "test_query_order::test_text_is_ascii_case_insensitive"
+  },
+  {
+   "q": "ORDER BY title",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "title": "\u00c9"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "title": "\u00e9"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "title": "z"
+    }
+   ],
+   "expect": [
+    "s:A-3",
+    "s:A-1",
+    "s:A-2"
+   ],
+   "from": "test_query_order::test_text_non_ascii_not_folded_and_compared_by_code_point"
+  },
+  {
+   "q": "ORDER BY title",
+   "rows": [
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb"
+    },
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxz"
+    }
+   ],
+   "expect": [
+    "s:A-1",
+    "s:A-2"
+   ],
+   "from": "test_query_order::test_text_cut_to_512_characters"
+  },
+  {
+   "q": "ORDER BY needs_attention",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "needs_attention": true
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "needs_attention": false
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "needs_attention": null
+    }
+   ],
+   "expect": [
+    "s:A-2",
+    "s:A-1",
+    "s:A-3"
+   ],
+   "from": "test_query_order::test_booleans_false_before_true_and_unknown_last",
+   "note": "an unreadable boolean sorts last"
+  },
+  {
+   "q": "ORDER BY needs_attention DESC",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "needs_attention": true
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "needs_attention": false
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "needs_attention": null
+    }
+   ],
+   "expect": [
+    "s:A-1",
+    "s:A-2",
+    "s:A-3"
+   ],
+   "from": "test_query_order::test_booleans_false_before_true_and_unknown_last"
+  }
+ ],
+ "differences": [
+  {
+   "kind": "parse",
+   "q": "assignee = me",
+   "sibling": {
+    "ok": true
+   },
+   "ours": {
+    "reason": "unknown_field",
+    "position": 0
+   },
+   "why": "a work item has no assignee, and `me` is not a word of this dialect (BT-4)"
+  },
+  {
+   "kind": "parse",
+   "q": "status = 'x'",
+   "sibling": {
+    "ok": true
+   },
+   "ours": {
+    "reason": "unknown_field",
+    "position": 0
+   },
+   "why": "the fields are the columns of list --json (Q-2)"
+  },
+  {
+   "kind": "parse",
+   "q": "foo = 1",
+   "sibling": {
+    "reason": "bad_query",
+    "position": 0
+   },
+   "ours": {
+    "reason": "unknown_field",
+    "position": 0
+   },
+   "why": "a word that is not a field is unknown_field here (Q-4); the sibling uses it only after ORDER BY"
+  },
+  {
+   "kind": "parse",
+   "q": "key = 'AB-1'\tAND\nboard = 'x'",
+   "sibling": {
+    "ok": true
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 12
+   },
+   "why": "a tab, CR or LF is a control character here, not a separator (Q-1)"
+  },
+  {
+   "kind": "parse",
+   "q": "needs_attention\n",
+   "sibling": {
+    "ok": true
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 15
+   },
+   "why": "the same: only a query file may end in one newline, and the reader removes it"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY labels",
+   "sibling": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "ours": {
+    "reason": "order_by_not_allowed",
+    "position": 9
+   },
+   "why": "a non-scalar sort key has its own reason (Q-4)"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY text",
+   "sibling": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "ours": {
+    "reason": "order_by_not_allowed",
+    "position": 9
+   },
+   "why": "a non-scalar sort key has its own reason (Q-4)"
+  },
+  {
+   "kind": "order",
+   "q": "ORDER BY age",
+   "sibling": {
+    "expect": [
+     "s:A-2",
+     "s:A-3",
+     "s:A-1"
+    ]
+   },
+   "ours": {
+    "expect": [
+     "s:A-1",
+     "s:A-3",
+     "s:A-2"
+    ]
+   },
+   "why": "ORDER BY age sorts on the created timestamp (BT-18): ASC is oldest first; the sibling sorts the duration, youngest first",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "created": "2026-12-04T12:00:00Z",
+     "updated": "2026-12-06T12:00:00Z"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "created": "2026-12-06T12:00:00Z",
+     "updated": "2026-12-04T12:00:00Z"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "created": "2026-12-05T12:00:00Z",
+     "updated": "2026-12-05T12:00:00Z"
+    }
+   ]
+  },
+  {
+   "kind": "order",
+   "q": "ORDER BY age DESC",
+   "sibling": {
+    "expect": [
+     "s:A-1",
+     "s:A-3",
+     "s:A-2"
+    ]
+   },
+   "ours": {
+    "expect": [
+     "s:A-2",
+     "s:A-3",
+     "s:A-1"
+    ]
+   },
+   "why": "DESC is newest first (BT-18)",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "created": "2026-12-04T12:00:00Z",
+     "updated": "2026-12-06T12:00:00Z"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "created": "2026-12-06T12:00:00Z",
+     "updated": "2026-12-04T12:00:00Z"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "created": "2026-12-05T12:00:00Z",
+     "updated": "2026-12-05T12:00:00Z"
+    }
+   ]
+  },
+  {
+   "kind": "order",
+   "q": "ORDER BY updated",
+   "sibling": {
+    "expect": [
+     "s:A-1",
+     "s:A-3",
+     "s:A-2"
+    ]
+   },
+   "ours": {
+    "expect": [
+     "s:A-2",
+     "s:A-3",
+     "s:A-1"
+    ]
+   },
+   "why": "ORDER BY updated sorts on the updated timestamp (BT-18)",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "created": "2026-12-04T12:00:00Z",
+     "updated": "2026-12-06T12:00:00Z"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "created": "2026-12-06T12:00:00Z",
+     "updated": "2026-12-04T12:00:00Z"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "created": "2026-12-05T12:00:00Z",
+     "updated": "2026-12-05T12:00:00Z"
+    }
+   ]
+  },
+  {
+   "kind": "order",
+   "q": "ORDER BY updated DESC",
+   "sibling": {
+    "expect": [
+     "s:A-2",
+     "s:A-3",
+     "s:A-1"
+    ]
+   },
+   "ours": {
+    "expect": [
+     "s:A-1",
+     "s:A-3",
+     "s:A-2"
+    ]
+   },
+   "why": "DESC is newest first; this is the order list has today",
+   "rows": [
+    {
+     "id": "s:A-1",
+     "site": "s",
+     "key": "A-1",
+     "created": "2026-12-04T12:00:00Z",
+     "updated": "2026-12-06T12:00:00Z"
+    },
+    {
+     "id": "s:A-2",
+     "site": "s",
+     "key": "A-2",
+     "created": "2026-12-06T12:00:00Z",
+     "updated": "2026-12-04T12:00:00Z"
+    },
+    {
+     "id": "s:A-3",
+     "site": "s",
+     "key": "A-3",
+     "created": "2026-12-05T12:00:00Z",
+     "updated": "2026-12-05T12:00:00Z"
+    }
+   ]
+  },
+  {
+   "kind": "eval",
+   "q": "text LIKE 'ab-%'",
+   "sibling": {
+    "expect": true
+   },
+   "ours": {
+    "expect": false
+   },
+   "why": "text covers title, id and labels; the id is site:KEY, so a bare key prefix does not match",
+   "row": "T"
+  },
+  {
+   "kind": "eval",
+   "q": "text LIKE 's:ab-%'",
+   "sibling": {
+    "expect": false
+   },
+   "ours": {
+    "expect": true
+   },
+   "why": "the same row matches through its id",
+   "row": "T"
+  }
+ ]
+}
