@@ -233,3 +233,37 @@ def test_a_piped_stdin_or_stdout_is_refused(tmp_path: Path, piped: str) -> None:
         os.close(slave)
     assert done.returncode == 2, done
     assert b"no_terminal" in done.stderr
+
+
+def seed_two_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A store with two items in the state directory the pty child will use, and a config file
+    that names its instance. Returns the config path."""
+    from tests.storefix import add_item, open_store
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    with open_store() as store:
+        add_item(store, "s:K-1", title="first title")
+        add_item(store, "s:K-2", title="second title")
+    config = tmp_path / "config.yaml"
+    config.write_text("instance: t\n", encoding="utf-8")
+    return config
+
+
+def test_the_list_draws_and_o_writes_the_marked_items(
+    started: list[PtySession], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = seed_two_items(tmp_path, monkeypatch)
+    target = tmp_path / "out.json"
+    session = start(started, tmp_path, "--config", str(config), "--result-file", str(target))
+    session.read_until(b"first title")
+    session.send(b"j")
+    session.send(b" ")
+    session.read_until(b"1 marked")
+    session.send(b"o")
+    assert session.wait() == 0
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert document == {"intent": "open", "selected": ["s:K-2"]}
+    validate_against("cli/browse-result.json", document)
+    assert oct(target.stat().st_mode & 0o777) == "0o600"
+    session.drain()
+    assert session.attributes_after() == session.before
