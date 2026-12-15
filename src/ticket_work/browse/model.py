@@ -27,6 +27,14 @@ if TYPE_CHECKING:
     from .source import Snapshot
 
 ACTION_KEYS = ("l", "L", "P", "U", "d")
+TERMINAL_KEYS = {
+    "s": "sync",
+    "S": "restart",
+    "u": "resume",
+    "x": "stop",
+    "c": "confirm",
+    "X": "reject",
+}  # the terminal children (A-4): the key and the kind of ``actions.TerminalSpec``
 ANSWER_CAP = 4000  # characters of the answer box (at most 16000 bytes, far under 64 KiB)
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -96,7 +104,16 @@ class CancelAction:
     token: int
 
 
-Effect = Quit | ReadRows | ReadDetail | RunAction | CancelAction
+@dataclass(frozen=True)
+class RunTerminal:
+    """Run this command on the terminal with the screen suspended (A-4). It is synchronous: the
+    screen asks nothing and reads no key until the child and its pause line are over, and the list
+    is read again after it (``apply_terminal``)."""
+
+    spec: actions.TerminalSpec
+
+
+Effect = Quit | ReadRows | ReadDetail | RunAction | CancelAction | RunTerminal
 
 
 @dataclass(frozen=True)
@@ -283,6 +300,7 @@ class State:
     dialog: actions.Dialog | None = None
     action_token: int = 0
     writing: actions.Spec | None = None
+    terminals: bool = False  # whether a terminal runner exists (the keys ``s S u c x X`` need it)
     mono: Callable[[], float] = time.monotonic
 
     def __post_init__(self) -> None:
@@ -501,6 +519,8 @@ class State:
             return self._toggle_retention()
         elif key in ACTION_KEYS:
             return self._action_key(key)
+        elif key in TERMINAL_KEYS:
+            return self._terminal_key(key)
         elif self.pane_open:
             self._scroll_pane(key, self._body_rows(height))
         else:
@@ -576,6 +596,66 @@ class State:
             return self._start_check(actions.Spec("preview", selected, dry_run=True), subject)
         return []
 
+    def _terminal_key(self, key: str) -> list[Effect]:
+        """``s S u c x X``: the command runs on the terminal and asks its own question (BT-2), so
+        no dialog of the TUI stands in front of it. ``c`` and ``X`` need a pending record of the
+        item: one runs at once, several are chosen from a picker, none says so and runs nothing."""
+        selected = self._selected_for_action()
+        if selected is None:
+            return []
+        if not self.terminals:
+            self.status = "no terminal command can run here: browse was started without a runner"
+            return []
+        kind = TERMINAL_KEYS[key]
+        if kind not in ("confirm", "reject"):
+            return self._run_terminal(actions.TerminalSpec(kind, selected))
+        item = next((r for r in self.rows if _row_id(r) == selected), {})
+        listed = item.get("pending") if isinstance(item, Mapping) else None
+        records: list[str] = []
+        for entry in listed if isinstance(listed, list) else []:  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(entry, str) and entry not in records:
+                records.append(entry)
+        records = [r for r in records if actions.pending_id_ok(r)]
+        if not records:
+            self.status = f"{selected} has no open pending record to {kind}"
+            return []
+        if len(records) == 1:
+            return self._run_terminal(actions.TerminalSpec(kind, selected, records[0]))
+        shown = records[:9]
+        subject = self._subject(selected)
+        lines = [subject, f"choose the pending record to {kind} (escape cancels):"]
+        lines += [f"{n} {_clean(record, 40)}" for n, record in enumerate(shown, 1)]
+        self.dialog = actions.Dialog(
+            "pick",
+            f"ticket-work browse - {kind}",
+            lines,
+            purpose=kind,
+            subject=subject,
+            choices=shown,
+        )
+        return []
+
+    def _run_terminal(self, spec: actions.TerminalSpec) -> list[Effect]:
+        forward = self.forward
+        assert forward is not None  # _selected_for_action checked it
+        try:
+            self.status = actions.terminal_notice(spec, forward)
+        except ValueError:  # a value of the wrong grammar: shown and not run
+            self.status = "this item cannot be passed to a command"
+            return []
+        return [RunTerminal(spec)]
+
+    def apply_terminal(
+        self, spec: actions.TerminalSpec, outcome: actions.TerminalOutcome
+    ) -> list[Effect]:
+        """After a terminal child: the status line says what it did and the list is read again
+        (an item the command may have changed is never patched into the rows). When a signal
+        ended the child there is nothing to show: the screen ends with that signal."""
+        if outcome.interrupted is not None:
+            return []
+        self.status = actions.terminal_result_line(spec, outcome)
+        return [ReadRows(after_write=True)]
+
     def _open_picker(self, work_id: str, subject: str) -> None:
         item = next((r for r in self.rows if _row_id(r) == work_id), {})
         prs = item.get("prs") if isinstance(item, Mapping) else None
@@ -628,6 +708,12 @@ class State:
                 self.dialog = None
             elif len(key) == 1 and key in "123456789" and int(key) <= len(dialog.choices):
                 selected = self._dialog_item()
+                if selected is not None and dialog.purpose in ("confirm", "reject"):
+                    chosen = dialog.choices[int(key) - 1]
+                    self.dialog = None
+                    return self._run_terminal(
+                        actions.TerminalSpec(dialog.purpose, selected, chosen)
+                    )
                 if selected is not None:
                     spec = actions.Spec(
                         "unlink", selected, dialog.choices[int(key) - 1], dry_run=True

@@ -15,13 +15,26 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
 from ..gateway import Gateway, GatewayError
-from .actions import CHILD_SECONDS, OUTPUT_CAP, Outcome
+from .actions import CHILD_SECONDS, OUTPUT_CAP, Outcome, TerminalOutcome
 
 
 class Runner(Protocol):
     def __call__(
         self, args: Sequence[str], stdin: str | None, cancelled: Callable[[], bool]
     ) -> Outcome: ...
+
+
+class TerminalRunner(Protocol):
+    """Runs one terminal child (A-4): the arguments, the fixed word of the pause line, the notice
+    line and the poll for a signal that reached the browse meanwhile."""
+
+    def __call__(
+        self,
+        args: Sequence[str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> TerminalOutcome: ...
 
 
 def gateway_runner(
@@ -59,5 +72,29 @@ def gateway_runner(
                 cancelled=ran.cancelled,
             )
         return Outcome(ran.exit_code, ran.stdout, ran.stderr)
+
+    return run
+
+
+def gateway_terminal_runner(gateway: Gateway, env: Mapping[str, str]) -> TerminalRunner:
+    """A terminal runner over the gateway's terminal entry (the second entry that starts this tool;
+    ``run_self`` is the captured one). ``env`` is the whole environment of every child."""
+    fixed = dict(env)
+
+    def run(
+        args: Sequence[str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> TerminalOutcome:
+        try:
+            ran = gateway.run_self_terminal(
+                args, env=fixed, label=label, notice=notice, pending_signal=pending_signal
+            )
+        except (FileNotFoundError, PermissionError, NotADirectoryError, GatewayError) as exc:
+            return TerminalOutcome(None, start_error=type(exc).__name__)
+        except Exception as exc:  # anything else: the screen is suspended here, so never raise
+            return TerminalOutcome(None, start_error=type(exc).__name__)
+        return TerminalOutcome(ran.exit_code, ran.term_signal, ran.interrupted)
 
     return run

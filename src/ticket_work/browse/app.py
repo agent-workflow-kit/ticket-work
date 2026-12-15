@@ -18,16 +18,25 @@ from typing import Any
 
 from rich.text import Text
 from textual import events
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.widgets import Static
 
 from .. import query
 from . import actions
-from .children import Runner
+from .children import Runner, TerminalRunner
 from .interrupt import Interrupt
-from .model import CancelAction, Effect, Quit, ReadDetail, ReadRows, RunAction, State
+from .model import (
+    CancelAction,
+    Effect,
+    Quit,
+    ReadDetail,
+    ReadRows,
+    RunAction,
+    RunTerminal,
+    State,
+)
 from .reads import Reads, Result
 from .refresh import Refresher, Signature
 from .source import Settings, Snapshot
@@ -73,6 +82,7 @@ class BrowseApp(App[None]):
         stat: Callable[[], Signature] | None = None,
         forward: actions.Forward | None = None,
         runner: Runner | None = None,
+        terminal: TerminalRunner | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -90,10 +100,13 @@ class BrowseApp(App[None]):
             warning=warning,
             has_result_file=has_result_file,
             focus=focus,
-            forward=forward if runner is not None else None,  # no runner: no action can start
+            # no runner: no action can start
+            forward=forward if runner is not None or terminal is not None else None,
+            terminals=terminal is not None,
             mono=clock,
         )
         self._runner = runner
+        self._terminal = terminal
         self._cancels: dict[int, threading.Event] = {}
         self._start_effects: list[Effect] = []
         if snapshot is not None:
@@ -186,6 +199,8 @@ class BrowseApp(App[None]):
                 self.start_detail_read(effect.work_id)
             elif isinstance(effect, RunAction):
                 self.start_action(effect.spec, effect.token)
+            elif isinstance(effect, RunTerminal):
+                self.run_terminal(effect.spec)
             elif isinstance(effect, CancelAction):
                 flag = self._cancels.get(effect.token)
                 if flag is not None:
@@ -240,6 +255,36 @@ class BrowseApp(App[None]):
         self._cancels[token] = flag
         stdin = spec.stdin
         self.reads.submit("action", lambda: runner(args, stdin, flag.is_set), key=str(token))
+
+    def run_terminal(self, spec: actions.TerminalSpec) -> None:
+        """Run a command on the terminal (A-4): the screen is suspended (Textual leaves the
+        alternate screen and raw mode and stops reading input), the gateway runs the child and
+        waits for it, and the screen comes back and re-reads the list. The event loop is blocked
+        meanwhile, so no key of this screen can arrive (typeahead is discarded by the gateway), a
+        SIGINT sent to this process does nothing and SIGHUP and SIGTERM are forwarded to the child's
+        group by the gateway's wait and then end this screen through ``check_interrupt``."""
+        runner, forward = self._terminal, self.model.forward
+        if runner is None or forward is None:
+            self.model.status = "no terminal command can run here"
+            return
+        try:
+            args = actions.terminal_argv(spec, forward)
+            notice = actions.terminal_notice(spec, forward)
+        except ValueError:  # the model checked every value: this is a bug, shown and not run
+            self.model.status = "this item cannot be passed to a command"
+            return
+        try:
+            with self.suspend(), self._interrupt.child_running():
+                outcome = runner(
+                    args, actions.terminal_label(spec), notice, self._interrupt.pending
+                )
+        except SuspendNotSupported:
+            self.model.status = "this terminal cannot suspend the screen; nothing was run"
+            return
+        self.check_interrupt()  # a signal that ended the child ends the screen with its code
+        self._drawn = None  # the screen is repainted whole, whatever the child left on it
+        self.refresh(layout=True)
+        self.dispatch(self.model.apply_terminal(spec, outcome))
 
     def collect(self) -> None:
         """Apply the answers the worker has produced (called by the timer, never by a thread)."""

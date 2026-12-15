@@ -128,6 +128,23 @@ class WritesNothing:
         return done(0, PRUNE_PLAN if "--dry-run" in args else {"dry_run": False})
 
 
+class TerminalWritesNothing:
+    """The terminal runner of the session: a fake child that touches nothing and ends with 0."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self,
+        args: Sequence[str],
+        label: str,
+        notice: str,
+        pending_signal: Callable[[], int | None],
+    ) -> actions.TerminalOutcome:
+        self.calls.append(list(args))
+        return actions.TerminalOutcome(0)
+
+
 @contextlib.contextmanager
 def no_writes_through_python() -> Iterator[list[str]]:
     """Make every ``open`` for writing fail while the session runs and list the attempts, so a
@@ -149,7 +166,11 @@ def no_writes_through_python() -> Iterator[list[str]]:
         yield attempts
 
 
-def session(timeout: float = 120, runner: WritesNothing | None = None) -> browse_app.BrowseApp:
+def session(
+    timeout: float = 120,
+    runner: WritesNothing | None = None,
+    terminal: TerminalWritesNothing | None = None,
+) -> browse_app.BrowseApp:
     """Press every key against the real read path (``a`` reads with the retention setting, as
     ``screen.run`` wires it), then a refresh, then quit."""
     context = Context()
@@ -162,7 +183,9 @@ def session(timeout: float = 120, runner: WritesNothing | None = None) -> browse
         detail_reader=lambda work_id: source.read_detail(context, work_id),
         forward=actions.Forward(actor="human:alex"),
         runner=runner or WritesNothing(),
+        terminal=terminal or TerminalWritesNothing(),
     )
+    app.suspend = lambda: contextlib.nullcontext()  # type: ignore[method-assign]  # headless
     ticks = itertools.count(1000, 1)  # a clock that runs one second per look: no 300 ms wait
     app.model.mono = lambda: float(next(ticks))
 
@@ -237,8 +260,12 @@ def test_b2_read_only_session(tmp_path: Path) -> None:
     home = files_of(tmp_path / "home")
     watched = files_of(tmp_path / "watched")  # the working and temporary directories
     runner = WritesNothing()
-    app = session(runner=runner)
+    terminal = TerminalWritesNothing()
+    app = session(runner=runner, terminal=terminal)
     assert app.return_code == 0 and app.reads.alive == 0
+    ran = {call[call.index("--") - 1] for call in terminal.calls}  # the terminal children ran
+    assert {"sync", "start", "resume", "stop"} <= ran
+    assert all("--yes" not in call and "--json" not in call for call in terminal.calls)
     assert any("--dry-run" not in call and "prune" in call for call in runner.calls)  # a write ran
     assert any("--prompt-file=-" in call for call in runner.calls)
     assert files_of(tmp_path / "watched") == watched == {}

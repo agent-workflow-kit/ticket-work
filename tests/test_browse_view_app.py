@@ -160,8 +160,8 @@ def test_keys_move_mark_and_help() -> None:
         assert app.model.marks == {"jira:PROJ-3"}  # a list key does nothing in the help
         await pilot.press("escape")
         assert not app.model.help_open
-        await pilot.press("s")
-        assert "not available" in screen_text(app)
+        await pilot.press("s")  # no runner in this app: the key says so and runs nothing
+        assert "without a command runner" in screen_text(app)
         await pilot.press("q")
 
     assert drive(scenario).return_code == 0

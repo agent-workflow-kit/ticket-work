@@ -46,7 +46,10 @@ class PtySession:
         size: tuple[int, int] = (24, 80),
         extra_env: dict[str, str] | None = None,
         stderr_file: Path | None = None,
+        python_args: list[str] | None = None,
     ) -> None:
+        """``args`` are the arguments of ``python -m ticket_work``; ``python_args`` replaces that
+        whole command line (a driver script of the tests and its arguments)."""
         self.master, self.slave = pty.openpty()
         self._set_size(*size)
         self.before = termios.tcgetattr(self.slave)
@@ -59,7 +62,12 @@ class PtySession:
         self.output = b""
         redirected = None if stderr_file is None else stderr_file.open("wb")
         self.process = subprocess.Popen(
-            [sys.executable, "-c", _WRAPPER, "-m", "ticket_work", *args],
+            [
+                sys.executable,
+                "-c",
+                _WRAPPER,
+                *(python_args if python_args is not None else ["-m", "ticket_work", *args]),
+            ],
             stdin=self.slave,
             stdout=self.slave,
             stderr=self.slave if redirected is None else redirected,
@@ -76,12 +84,13 @@ class PtySession:
     def _set_size(self, rows: int, columns: int) -> None:
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
-    def read_until(self, marker: bytes, timeout: float = DEFAULT_TIMEOUT) -> bytes:
-        """Read terminal output until ``marker`` has appeared (anywhere in the output so far)."""
+    def read_until(self, marker: bytes, timeout: float = DEFAULT_TIMEOUT, after: int = 0) -> bytes:
+        """Read terminal output until ``marker`` has appeared at or after offset ``after`` of the
+        output so far (``len(session.output)`` taken earlier marks a point in time)."""
         deadline = time.monotonic() + timeout
-        while marker not in self.output:
+        while self.output.find(marker, after) < 0:
             if not self._read_some(deadline):
-                if marker in self.output:
+                if self.output.find(marker, after) >= 0:
                     break
                 raise PtyTimeout(f"{marker!r} not seen; output so far: {self.output[-400:]!r}")
         return self.output

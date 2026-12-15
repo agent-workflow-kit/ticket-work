@@ -43,6 +43,8 @@ uv tool install git+https://github.com/agent-workflow-kit/ticket-work
 uv tool install 'ticket-work[tui] @ git+https://github.com/agent-workflow-kit/ticket-work'
 ```
 
+`browse` shows the work items of the local store with one query language (the one of `list --query`) and keys that run the existing commands on the selected item: `s` sync, `S` restart, `u` resume, `c` confirm, `x` stop and `X` reject run on your terminal with the screen suspended, so each command asks its own question and the interface never answers it; `l`, `L` and `P` (link, unlink, prune) and `U` (resume with an answer) show what the command would do first; `d` previews a sync from live data; `?` lists every key. It adds no state of its own, never passes `--yes`, and refuses to start without a terminal (`TERM=dumb` included).
+
 ### Early trigger from pr-watch
 
 Cron stays the guaranteed path. If you also run pr-watch, a merged or closed pull request can start `sync` early (the example wires only those two events; `on-opened` and `on-ready` can be wired the same way), with `sync --early` in pr-watch's own hook configuration (ticket-work never reads that file and never calls pr-watch):
@@ -231,7 +233,8 @@ ticket-work cron uninstall
 - Tool design guide: [`../awkit-docs/design-guide.md`](../awkit-docs/design-guide.md) ([published](https://github.com/agent-workflow-kit/awkit-docs/blob/main/design-guide.md))
 - This tool's design: [`docs/design.md`](docs/design.md)
 - This tool's interface: [`docs/interface.md`](docs/interface.md)
-- The `browse` TUI (1.x, being built stage by stage; the skeleton is in): [`docs/design/browse-tui.md`](docs/design/browse-tui.md)
+- The `browse` TUI (1.x): the keys and the rules are in [`docs/interface.md`](docs/interface.md#browse), the rationale in [`docs/design/browse-tui.md`](docs/design/browse-tui.md)
+- The checks a human runs on macOS before 1.0: [`docs/macos-checklist.md`](docs/macos-checklist.md)
 
 ## License
 

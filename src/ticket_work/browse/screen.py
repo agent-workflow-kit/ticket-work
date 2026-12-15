@@ -108,16 +108,17 @@ def _report_stuck_reads() -> None:
         sys.stderr.flush()
 
 
-def run(plan: Plan) -> int:
-    """Run the screen; a read thread that does not end is reported after it is closed."""
+def run(plan: Plan, gateway: Gateway | None = None) -> int:
+    """Run the screen; a read thread that does not end is reported after it is closed. ``gateway``
+    starts the children (tests plug a gateway with another command for this tool in here)."""
     stuck: list[bool] = []
-    code = _run(plan, stuck)
+    code = _run(plan, stuck, gateway or Gateway())
     if stuck:
         _report_stuck_reads()
     return code
 
 
-def _run(plan: Plan, stuck: list[bool]) -> int:
+def _run(plan: Plan, stuck: list[bool], gateway: Gateway) -> int:
     from .app import BrowseApp  # the one place Textual is imported
 
     interrupt = Interrupt()
@@ -153,7 +154,8 @@ def _run(plan: Plan, stuck: list[bool]) -> int:
                     verbose=plan.verbose,
                     quiet=plan.quiet,
                 ),
-                runner=children.gateway_runner(Gateway(), dict(os.environ)),
+                runner=children.gateway_runner(gateway, dict(os.environ)),
+                terminal=children.gateway_terminal_runner(gateway, dict(os.environ)),
             )
             try:
                 with interrupt.installed():
