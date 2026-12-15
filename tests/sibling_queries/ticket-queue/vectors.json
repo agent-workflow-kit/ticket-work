@@ -778,66 +778,6 @@
    "position": 9
   },
   {
-   "q": "ORDER BY desc",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY asc",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY true",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY false",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY and",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY or",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY not",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY me",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY by",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
-   "q": "ORDER BY null",
-   "reason": "unknown_field",
-   "from": "test_query_order::test_unknown_key_is_unknown_field",
-   "position": 9
-  },
-  {
    "q": "ORDER BY \u00e9",
    "reason": "bad_query",
    "from": "test_query_order::test_unknown_key_is_unknown_field"
@@ -2233,6 +2173,136 @@
    },
    "why": "the same row matches through its id",
    "row": "T"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY desc",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY asc",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY true",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY false",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY and",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY or",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY not",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY me",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY by",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
+  },
+  {
+   "kind": "parse",
+   "q": "ORDER BY null",
+   "sibling": {
+    "reason": "unknown_field",
+    "position": 9
+   },
+   "ours": {
+    "reason": "bad_query",
+    "position": 9
+   },
+   "why": "a reserved word in the place of a sort key is bad_query here, as it is in a condition; the sibling reports unknown_field"
   }
  ]
 }

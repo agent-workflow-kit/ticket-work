@@ -67,10 +67,23 @@ def test_query_orders_the_result_and_ties_end_on_the_id(
     out = run(capsys, "list", "--all", "--query", "ORDER BY title")[1]
     titles = [i["title"].lower() for i in out["items"]]
     assert titles == sorted(titles)
-    out = run(capsys, "list", "--query", "ORDER BY updated")[1]
-    assert ids(out) == sorted(
-        ids(out), key=lambda i: {x["id"]: x["updated"] for x in out["items"]}[i]
-    )
+    # K-6, K-1 and K-2 were last updated at 09:00, 11:00 and 11:30 (distinct values)
+    pick = "key IN ('K-1', 'K-2', 'K-6')"
+    assert ids(run(capsys, "list", "--query", f"{pick} ORDER BY updated")[1]) == [
+        "s:K-6",
+        "s:K-1",
+        "s:K-2",
+    ]
+    assert ids(run(capsys, "list", "--query", f"{pick} ORDER BY updated DESC")[1]) == [
+        "s:K-2",
+        "s:K-1",
+        "s:K-6",
+    ]
+    # K-3, K-4 and K-5 share one timestamp, so they end on the id ascending in both directions
+    old = "key IN ('K-3', 'K-4', 'K-5')"
+    for direction in ("", " DESC"):
+        out = run(capsys, "list", "--all", "--query", f"{old} ORDER BY updated{direction}")[1]
+        assert ids(out) == ["s:K-3", "s:K-4", "s:K-5"]
 
 
 def test_default_order_ties_use_the_key_number_not_the_text(
@@ -141,6 +154,22 @@ def test_pr_state_and_pending_fields_read_the_store(capsys: pytest.CaptureFixtur
     assert ids(run(capsys, "list", "--query", "job = 'running' AND agent = 'live'")[1]) == ["s:K-2"]
     assert ids(run(capsys, "list", "--query", "attention = 'pr_idle'")[1]) == ["s:K-2"]
     assert ids(run(capsys, "list", "--query", "foreground")[1]) == []
+
+
+def test_foreground_reads_the_job_of_the_item(capsys: pytest.CaptureFixture[str]) -> None:
+    seed_mixed()
+    with open_store() as store:
+        add_item(
+            store,
+            "s:K-7",
+            title="foreground job",
+            updated="2026-12-07T10:00:00Z",
+            job=json.dumps({"id": "job-7", "status": "running", "foreground": True}),
+        )
+    assert ids(run(capsys, "list", "--query", "foreground")[1]) == ["s:K-7"]
+    shown = ids(run(capsys, "list", "--query", "NOT foreground")[1])
+    assert "s:K-7" not in shown and shown == ["s:K-2", "s:K-1", "s:K-6", "s:K-4", "s:K-5"]
+    assert ids(run(capsys, "list", "--query", "foreground = true")[1]) == ["s:K-7"]
 
 
 # --- errors --------------------------------------------------------------------------------------
@@ -242,9 +271,12 @@ def test_an_empty_query_file_matches_everything(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seed_mixed()
-    assert ids(run(capsys, "list", "--query-file", write(tmp_path, b""))[1]) == ids(
-        run(capsys, "list")[1]
-    )
+    everything = ids(run(capsys, "list")[1])
+    assert everything
+    assert ids(run(capsys, "list", "--query-file", write(tmp_path, b""))[1]) == everything
+    assert ids(run(capsys, "list", "--query-file", write(tmp_path, b"\n"))[1]) == everything
+    assert ids(run(capsys, "list", "--query", "")[1]) == everything
+    assert ids(run(capsys, "list", "--query", "   ")[1]) == everything
 
 
 def test_query_file_cap_is_4_kib(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -451,8 +483,6 @@ def test_each_flag_gives_the_same_result_as_its_query_form(
     carry = ["--all"] if "--all" in flags else []
     by_query = run(capsys, *boards, "list", *carry, "--query", text)[1]
     assert by_flag == by_query
-    if flags:
-        assert by_flag["count"] >= 0
 
 
 def test_the_flag_equivalence_cases_are_not_all_empty(

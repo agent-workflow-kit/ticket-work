@@ -440,6 +440,8 @@ class _Parser:
             name = str(t.value)
             field = FIELDS.get(name)
             if field is None:
+                if name in _KEYWORDS:
+                    self.unexpected("expected a sort key")
                 fail(f"'{snippet(name)}' is not a field (position {t.pos})", t.pos, "unknown_field")
             if len(keys) >= MAX_ORDER_KEYS:
                 fail(f"ORDER BY takes at most {MAX_ORDER_KEYS} keys", t.pos)
@@ -762,13 +764,19 @@ class Budget:
 
 def like_match(text: str, tokens: tuple[LikeToken, ...], budget: Budget) -> bool:
     """Whole-string match of ``text`` (already ASCII-lowercased) against compiled tokens.
-    Iterative, with backtracking only to the last ``%``; each loop step is one comparison."""
+    Iterative, with backtracking only to the last ``%``; each loop step is one comparison, except
+    that a pattern whose rest is only ``%`` matches at once and costs nothing."""
     text = text[:COMPARED_CHARS]
     n, m = len(text), len(tokens)
+    tail = m  # tokens[tail:] are all "many": a trailing run of '%'
+    while tail > 0 and tokens[tail - 1][0] == "many":
+        tail -= 1
     i = j = 0
     star = -1
     mark = 0
     while i < n:
+        if tail < m and j >= tail:
+            return True
         budget.spend()
         if j < m and tokens[j][0] == "many":
             star = j

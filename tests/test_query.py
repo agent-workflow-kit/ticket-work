@@ -6,7 +6,6 @@ from __future__ import annotations
 import random
 import subprocess
 import sys
-import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -76,6 +75,15 @@ def ev(text: str, r: dict[str, Any] | None = None) -> bool | None:
 def test_blank_query_matches_everything() -> None:
     assert parse("").where is None
     assert ev("") is True
+    assert parse("   ").where is None and parse("   ").order_by == ()
+    assert ev("   ") is True
+
+
+def test_quotes_parentheses_and_operators_need_no_spaces() -> None:
+    assert parse("phase='x'AND phase='y'").where == parse("phase = 'x' AND phase = 'y'").where
+    assert parse("(phase='x')OR(pending>3)").where == parse("(phase = 'x') OR (pending > 3)").where
+    assert parse("phase IN('x','y')").where == parse("phase IN ('x', 'y')").where
+    bad("phase='x'ANDphase='y'")  # two words still need a space
 
 
 def test_precedence_not_over_and_over_or() -> None:
@@ -243,8 +251,10 @@ def test_order_by_reasons() -> None:
         query.OrderKey("phase", False),
     )
     assert bad("ORDER BY nosuch", "unknown_field").position == 9
-    for word in ("desc", "asc", "true", "and", "me", "by", "null"):
-        bad(f"ORDER BY {word}", "unknown_field")
+    for word in sorted(query._KEYWORDS):  # a reserved word in the place of a field
+        assert bad(f"ORDER BY {word}").position == 9
+        assert bad(f"ORDER BY age, {word}").position == 14
+        bad(f"ORDER BY {word.upper()}")
     for name in ("labels", "attention", "pr", "pr_state", "text"):
         assert bad(f"ORDER BY {name}", "order_by_not_allowed").position == 9
     assert bad("ORDER BY age, phase, AGE DESC").position == 21
@@ -395,9 +405,9 @@ PIECES = [
 
 def test_parser_never_raises_fuzz() -> None:
     """Seeded random and mutated texts, hostile Unicode, a 10 MB input, deep nesting and a LIKE
-    ReDoS shape: parse raises only QueryError and the whole test stays inside 5 seconds."""
+    ReDoS shape: parse raises only QueryError, and evaluation either finishes or is refused as
+    too_expensive (the step budget, not the clock, bounds the work)."""
     rng = random.Random(20261214)
-    start = time.monotonic()
     ok = evaluated = 0
     sample = row(
         prs=[
@@ -469,7 +479,6 @@ def test_parser_never_raises_fuzz() -> None:
         except QueryError as exc:
             assert exc.reason == "too_expensive"
     assert ok > 50 and evaluated > 50
-    assert time.monotonic() - start < 5.0
 
 
 def test_parser_respects_bounds() -> None:
@@ -571,28 +580,77 @@ def test_max_size_query() -> None:
     with pytest.raises(QueryError) as info:
         ev(heavy, row(title="a" * 1000))
     assert info.value.reason == "too_expensive" and info.value.position is None
+    # each copy costs 4545 steps on a 512-character title: 22 fit in 100,000, 23 do not
+    one = query.compile_like("%aaaaaaaab")
+    cost = Budget()
+    assert like_match("a" * 512, one, cost) is False and cost.used == 4545
+    assert ev(" OR ".join(["title LIKE '%aaaaaaaab'"] * 22), row(title="a" * 512)) is False
+    with pytest.raises(QueryError):
+        ev(" OR ".join(["title LIKE '%aaaaaaaab'"] * 23), row(title="a" * 512))
 
 
 def test_like_budget_is_exact_and_per_row() -> None:
     tokens = query.compile_like("%b")
     budget = Budget(limit=100)
     assert like_match("aab", tokens, budget) is True
-    assert 0 < budget.used <= 100
+    assert budget.used == 4  # '%', then 'a' and 'a' fail and backtrack, then 'b'
+    assert like_match("aab", tokens, Budget(limit=4)) is True  # exactly the limit is allowed
+    with pytest.raises(QueryError) as info:
+        like_match("aab", tokens, Budget(limit=3))  # one over the limit is refused
+    assert info.value.reason == "too_expensive"
+    # a fresh Budget(limit=N) cap is checked before the spend, so used never passes the limit
+    capped = Budget(limit=2)
     with pytest.raises(QueryError):
-        like_match("a" * 50, tokens, Budget(limit=10))
+        like_match("aab", tokens, capped)
+    assert capped.used == 2
+    # at the evaluate level the steps of one row's conditions add up: 1 step each here
+    three = parse(" AND ".join(["title LIKE 'a'"] * 3))
+    four = parse(" AND ".join(["title LIKE 'a'"] * 4))
+    assert evaluate(three, row(title="a"), NOW, Budget(limit=3)) is True
+    with pytest.raises(QueryError) as info:
+        evaluate(four, row(title="a"), NOW, Budget(limit=3))
+    assert info.value.reason == "too_expensive"
     q = parse("title LIKE '%a%a%a%b'")
     for _ in range(3):  # a fresh budget per row, so the same row never accumulates
         assert evaluate(q, row(title="a" * 100), NOW) is False
 
 
+def test_a_trailing_percent_costs_nothing() -> None:
+    def used(text: str, pattern: str) -> int:
+        budget = Budget()
+        assert like_match(text, query.compile_like(pattern), budget) is True
+        return budget.used
+
+    assert used("x" * 512, "%") == 0
+    assert used("x" * 512, "%%") == 0
+    assert used("aaa", "a%") == 1
+    assert used("aaa", "a%%") == 1
+    assert used("abcdef", "ab%") == 2
+    assert (
+        used("x" * 512, "%x%") == 2
+    )  # the leading '%' and the 'x' cost; the trailing one does not
+    # a pattern that ends in '%' still fails when the part before it does not match
+    assert like_match("xyz", query.compile_like("a%"), Budget()) is False
+    assert like_match("xyz", query.compile_like("x_z%"), Budget()) is True
+    assert like_match("", query.compile_like("%"), Budget(limit=0)) is True
+    many = parse(" AND ".join(["title LIKE '%'"] * 50))
+    assert evaluate(many, row(title="x" * 512), NOW, Budget(limit=0)) is True
+
+
 def test_like_redos_shape_is_bounded() -> None:
-    q = parse("title LIKE '%a%a%a%a" + "a" * 40 + "b'")
-    start = time.monotonic()
-    try:
-        evaluate(q, row(title="a" * 1000), NOW)
-    except QueryError as exc:
-        assert exc.reason == "too_expensive"
-    assert time.monotonic() - start < 1.0
+    """The step count, not the clock, is what bounds a backtracking pattern: the same text and
+    pattern always cost the same, and a row's budget refuses the sixth copy."""
+    pattern = "%a%a%a%a" + "a" * 40 + "b"
+    condition = f"title LIKE '{pattern}'"
+    budget = Budget()
+    assert like_match("a" * 512, query.compile_like(pattern), budget) is False
+    assert budget.used == 19704
+    five = parse(" OR ".join([condition] * 5))
+    assert evaluate(five, row(title="a" * 1000), NOW) is False
+    six = parse(" OR ".join([condition] * 6))
+    with pytest.raises(QueryError) as info:
+        evaluate(six, row(title="a" * 1000), NOW)
+    assert info.value.reason == "too_expensive"
 
 
 # --- three-valued logic --------------------------------------------------------------------------
@@ -865,12 +923,54 @@ def test_multi_key_text_and_boolean_order() -> None:
     ]
     assert ordered("ORDER BY phase, needs_attention DESC", rows) == ["s:A-3", "s:A-1", "s:A-2"]
     assert ordered("ORDER BY needs_attention, id DESC", rows) == ["s:A-3", "s:A-2", "s:A-1"]
-    assert ordered("ORDER BY pending DESC, prs", rows) == ["s:A-1", "s:A-2", "s:A-3"]
+
+
+def test_number_order_with_a_second_key_and_null_last() -> None:
+    def pending(n: int) -> list[dict[str, Any]]:
+        return [{"id": f"p{i}"} for i in range(n)]
+
+    def pr(n: int) -> dict[str, Any]:
+        return {"pr": f"h/p#{n}", "pr_state": "open", "draft": False, "link_state": "linked"}
+
+    rows = [
+        ident_row("s", "A-1", pending=pending(1), prs=[pr(1)]),
+        ident_row("s", "A-2", pending=pending(3), prs=[pr(1), pr(2)]),
+        ident_row("s", "A-3", pending=pending(3), prs=[pr(1)]),
+        ident_row("s", "A-4", pending=pending(0), prs=[pr(1), pr(2), pr(3)]),
+        ident_row("s", "A-5", pending="unreadable", prs=[]),  # unknown sorts last
+    ]
+    assert ordered("ORDER BY pending DESC, prs", rows) == [
+        "s:A-3",
+        "s:A-2",
+        "s:A-1",
+        "s:A-4",
+        "s:A-5",
+    ]
+    assert ordered("ORDER BY pending, prs DESC", rows) == [
+        "s:A-4",
+        "s:A-1",
+        "s:A-2",
+        "s:A-3",
+        "s:A-5",
+    ]
+
+
+def test_boolean_order_puts_false_first_and_unknown_last() -> None:
+    rows = [
+        ident_row("s", "A-1", needs_attention=True),
+        ident_row("s", "A-2", needs_attention=None),
+        ident_row("s", "A-3", needs_attention=False),
+        ident_row("s", "A-4", needs_attention="yes"),  # an unreadable shape
+    ]
+    assert ordered("ORDER BY needs_attention", rows) == ["s:A-3", "s:A-1", "s:A-2", "s:A-4"]
+    assert ordered("ORDER BY needs_attention DESC", rows) == ["s:A-1", "s:A-3", "s:A-2", "s:A-4"]
 
 
 def test_sort_ignores_hostile_ident_members() -> None:
     rows = [row(id="x", site=3, key=None), row(id="y")]
-    assert len(sort_rows(rows, parse(""), NOW)) == 2
+    # an unusable site or key reads as empty, so that row sorts before one with a real key
+    assert [r["id"] for r in sort_rows(rows, parse(""), NOW)] == ["x", "y"]
+    assert [r["id"] for r in sort_rows(rows[::-1], parse(""), NOW)] == ["x", "y"]
 
 
 # --- the module's own rules ----------------------------------------------------------------------
