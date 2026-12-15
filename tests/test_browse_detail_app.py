@@ -262,12 +262,22 @@ def test_the_backstop_reads_after_thirty_seconds_and_a_failure_retries() -> None
         assert source.list_calls == 0
         clock.advance(5)  # 30 s
         app.tick()
-        await until(app, pilot, lambda: source.list_calls == 1)
+        # the read is counted when its thread starts, but only an answer that was collected frees
+        # the worker: a tick while it is out would skip the read, so wait for the answer as well
+        await until(app, pilot, lambda: source.list_calls == 1 and not app.reads.busy("rows"))
         source.fail = "state_io"
         source.signature = ((9, 9), None)
         clock.advance(5)
         app.tick()
-        await until(app, pilot, lambda: source.list_calls == 2 and app.model.stale is not None)
+        await until(
+            app,
+            pilot,
+            lambda: (
+                source.list_calls == 2
+                and app.model.stale is not None
+                and not app.reads.busy("rows")
+            ),
+        )
         clock.advance(5)  # nothing changed again, but the failed read is retried
         app.tick()
         await until(app, pilot, lambda: source.list_calls == 3)
